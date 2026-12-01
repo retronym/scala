@@ -107,7 +107,7 @@ final case class HtmlTag(data: String) extends Inline {
 }
 object HtmlTag {
   private val Pattern = """(?ms)\A<(/?)(.*?)[\s>].*\z""".r
-  private val TagsNotToClose = Set("br", "img")
+  private val TagsNotToClose = HtmlSanitizer.VoidElements
 }
 
 /** The summary of a comment, usually its first sentence. There must be exactly one summary per body. */

@@ -162,47 +162,10 @@ trait CommentFactoryBase { this: MemberLookupBase =>
     }
   }
 
-  /** Attributes a safe tag may carry. */
-  private val SafeAttribute = {
-    val anyValue = raw"""(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+)"""
-
-    // Browsers decode entities (`&#58;`) and drop whitespace before resolving a URL's scheme,
-    // so a URL without a known scheme must not have `:`, `&` or whitespace before any `?` or `#`.
-    def quotedUrl(q: Char) = {
-      val knownScheme = raw"(?i:https?|ftp|mailto):[^$q]*"
-      val noScheme    = raw"[^$q\s:&?#]*(?:[?#][^$q]*)?"
-      s"$q(?:$knownScheme|$noScheme)$q"
-    }
-    val url = s"(?:${quotedUrl('"')}|${quotedUrl('\'')})"
-
-    // Styles may set colours, borders and sizes, but not position elements or load URLs.
-    // Without parentheses, escapes or entities, a value cannot hide `url(...)` or another declaration.
-    val styleDecl = {
-      val property = "color|background-color|border|border-collapse|width|height|padding|text-align|" +
-        "vertical-align|white-space|text-decoration|font-family|font-size|font-style|font-weight"
-      raw"""\s*(?:(?i:$property)\s*:[^;:()\\"'<>&]*)?"""
-    }
-    val style = raw"""(?:"$styleDecl(?:;$styleDecl)*"|'$styleDecl(?:;$styleDecl)*')"""
-
-    val urlAttr   = raw"(?i:href|src)\s*=\s*$url"
-    val styleAttr = raw"(?i:style)\s*=\s*$style"
-    val plainAttr = raw"(?i:alt|title|class|width|height|align|valign|colspan|rowspan|border|target)\s*=\s*$anyValue"
-    raw"\s+(?:$urlAttr|$styleAttr|$plainAttr)"
-  }
-
-  /** Safe HTML tags that can be kept. */
-  private val SafeTags =
-    raw"((&\w+;)|(&#\d+;)|(</?(abbr|acronym|address|area|a|bdo|big|blockquote|br|b|caption|cite|code|col|colgroup|dd|del|dfn|em|hr|img|ins|i|kbd|label|legend|pre|q|samp|small|span|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|tt|var)(?:$SafeAttribute)*\s*/?>))".r
-
-  /** Safe tags are emitted as raw HTML, everything else is escaped. Markers only tell the parser
-    * where tags might be: splitting the comment into lines, sections and code blocks can cut a
-    * tag in two, so the parser checks each piece between markers again with `isSafeTag`. */
-  private def isSafeTag(s: String) = SafeTags.matches(s)
-
+  /** Tags are emitted as raw HTML only after [[HtmlSanitizer]] rewrites them, everything else is escaped.
+    * Markers only tell the parser where tags might be: splitting the comment into lines, sections and code
+    * blocks can cut a tag in two, so the parser sanitizes each piece between markers again. */
   private val safeTagMarker = '\u000E'  // control-N
-
-  /** URL schemes that run script when a reader follows a `[[scheme:...]]` link. */
-  private val ScriptSchemes = Set("javascript", "vbscript", "data")
 
   /** A Scaladoc tag not linked to a symbol and not followed by text */
   private val SingleTagRegex =
@@ -256,7 +219,7 @@ trait CommentFactoryBase { this: MemberLookupBase =>
       val safeComment = DangerousTags.replaceAllIn(strippedComment, { htmlReplacement(_) })
       val javadoclessComment = JavadocTags.replaceAllIn(safeComment, { javadocReplacement(_) })
       val markedTagComment =
-        SafeTags.replaceAllIn(javadoclessComment, { mtch =>
+        HtmlSanitizer.Candidate.replaceAllIn(javadoclessComment, { mtch =>
           quoteReplacement(s"$safeTagMarker${mtch.matched}$safeTagMarker")
         })
       markedTagComment.linesIterator.toList map cleanLine
@@ -883,40 +846,26 @@ trait CommentFactoryBase { this: MemberLookupBase =>
     private def escapeHtmlText(s: String): String =
       s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    val OPEN_TAG = "^<([A-Za-z]+)( [^>]*)?(/?)>$".r
-    val CLOSE_TAG = "^</([A-Za-z]+)>$".r
-    private def readHTMLFrom(begin: HtmlTag): String = {
-      val list = mutable.ListBuffer.empty[String]
-      val stack = mutable.ListBuffer.empty[String]
+    /** The HTML from after the opening tag `name` up to and including its closing tag. Tags that do not
+      * nest are shown as text, and tags still open at the end of the text are closed. */
+    private def readHTMLFrom(name: String): String = {
+      import HtmlSanitizer._
+      val out = new StringBuilder
+      val stack = mutable.Stack(name)
 
-      begin.close match {
-        case Some(HtmlTag(CLOSE_TAG(s))) =>
-          stack += s
-        case _ =>
-          return ""
-      }
-
-      do {
+      while (stack.nonEmpty && char != endOfText) {
         val str = readUntil { char == safeTagMarker || char == endOfText }
         nextChar()
 
-        val safe = isSafeTag(str)
-        list += (if (safe) str else escapeHtmlText(str))
-
-        if (safe) str match {
-          case OPEN_TAG(s, _, standalone) =>
-            if (standalone != "/") {
-              stack += s
-            }
-          case CLOSE_TAG(s) =>
-            if (s == stack.last) {
-              stack.remove(stack.length-1)
-            }
-          case _ => ;
-        }
-      } while (stack.nonEmpty && char != endOfText)
-
-      list mkString ""
+        out ++= (sanitize(str) match {
+          case Some(t @ Open(n, html))                => if (!t.isVoid) stack.push(n); html
+          case Some(t @ Close(n)) if n == stack.top => stack.pop(); t.html
+          case Some(t: Entity)                        => t.html
+          case _                                      => escapeHtmlText(str)
+        })
+      }
+      while (stack.nonEmpty) out ++= s"</${stack.pop()}>"
+      out.toString
     }
 
     def inline(isInlineEnd: => Boolean, textTransform: String => String = identity): Inline = {
@@ -982,8 +931,12 @@ trait CommentFactoryBase { this: MemberLookupBase =>
       jump(safeTagMarker)
       val read = readUntil(safeTagMarker)
       if (char != endOfText) jump(safeTagMarker)
-      if (isSafeTag(read)) HtmlTag(read + readHTMLFrom(HtmlTag(read)))
-      else Text(read)
+      HtmlSanitizer.sanitize(read) match {
+        case Some(t @ HtmlSanitizer.Open(name, html)) if !t.isVoid => HtmlTag(html + readHTMLFrom(name))
+        case Some(t: HtmlSanitizer.Open)                          => HtmlTag(t.html)
+        case Some(t: HtmlSanitizer.Entity)                        => HtmlTag(t.html)
+        case _                                                    => Text(read) // also a closing tag with nothing to close
+      }
     }
 
     def bold(): Inline = {
@@ -1043,7 +996,7 @@ trait CommentFactoryBase { this: MemberLookupBase =>
 
     def link(): Inline = {
       // Only lower-case schemes make a URL. `[[JavaScript:...]]` is resolved as a member link instead.
-      val SchemeUri = """(([a-z]+):.*)""".r
+      val SchemeUri = """([a-z]+:.*)""".r
       jump("[[")
       val parens = 2 + repeatJump('[')
       val stop  = "]" * parens
@@ -1057,8 +1010,8 @@ trait CommentFactoryBase { this: MemberLookupBase =>
       jump(stop)
 
       (target, title) match {
-        case (SchemeUri(uri, scheme), optTitle) =>
-          if (ScriptSchemes(scheme)) optTitle getOrElse Text(uri)
+        case (SchemeUri(uri), optTitle) =>
+          if (!HtmlSanitizer.isSafeUrl(uri)) optTitle getOrElse Text(uri)
           else Link(uri, optTitle getOrElse Text(uri))
         case (qualName, optTitle) =>
           makeEntityLink(optTitle getOrElse Text(target), pos, target, site)

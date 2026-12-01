@@ -49,6 +49,7 @@ val jlineDeps            = Seq(jlineTerminalDep, jlineTerminalJniDep, jlineReade
 val testInterfaceDep     = "org.scala-sbt"                  % "test-interface"                   % "1.0"
 val diffUtilsDep         = "io.github.java-diff-utils"      % "java-diff-utils"                  % "4.18"
 val compilerInterfaceDep = "org.scala-sbt"                  % "compiler-interface"               % "1.13.0"
+val jsoupDep             = "org.jsoup"                      % "jsoup"                            % "1.23.2"                          % Test
 
 val projectFolder = settingKey[String]("subfolder in src when using configureAsSubproject, else the project name")
 
@@ -826,7 +827,7 @@ lazy val junit = project.in(file("test") / "junit")
       "-Ypatmat-exhaust-depth", "40", // despite not caring about patmat exhaustiveness, we still get warnings for this
     ),
     Compile / javacOptions ++= Seq("-Xlint"),
-    libraryDependencies ++= Seq(junitInterfaceDep, jolDep, diffUtilsDep, compilerInterfaceDep),
+    libraryDependencies ++= Seq(junitInterfaceDep, jolDep, diffUtilsDep, compilerInterfaceDep, jsoupDep),
     testOptions += Tests.Argument(TestFrameworks.JUnit, "-a", "-v", "-s"),
     Compile / unmanagedSourceDirectories := Nil,
     Test / unmanagedSourceDirectories := List(baseDirectory.value),
