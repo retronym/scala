@@ -141,8 +141,10 @@ trait Lifter extends ExprBuilder {
       (liftableStatementRefs ++ liftableRefsOfDefTrees).foreach(markForLift)
       liftableMutableSet
     }
+    val lifted = liftableSyms
+    checkLoopCaptures(asyncStates, lifted, symToDefiningState)
     val changer = new ChangeOwnerTraverser(currentTransformState.applySym, currentTransformState.stateMachineClass)
-    liftableSyms.iterator.map(symToTree).map {
+    lifted.iterator.map(symToTree).map {
       t =>
         val sym = t.symbol
         changer.change(sym)
@@ -190,5 +192,87 @@ trait Lifter extends ExprBuilder {
         }
         atPos(t.pos)(treeLifted)
     }.toList
+  }
+
+  /** Reports functions, local methods, classes and objects that refer to a lifted local val or var
+   *  defined in a state on a cycle of the state graph, i.e. in the body of a loop that contains an `await`.
+   *  All iterations of the loop share the field that holds the local, so such a reference observes the
+   *  value from the latest iteration, not from the iteration that created the closure.
+   */
+  private def checkLoopCaptures(asyncStates: List[AsyncState], liftedSyms: collection.Set[Symbol],
+                                symToDefiningState: collection.Map[Symbol, Int]): Unit = {
+    val stateById = asyncStates.iterator.map(s => (s.state, s)).toMap
+    def onCycle(start: Int): Boolean = {
+      val seen = mutable.HashSet[Int]()
+      def successors(i: Int): Iterator[Int] =
+        stateById.get(i).iterator.flatMap(_.nextStates.iterator).filter(_ != StateAssigner.Terminal)
+      var work: List[Int] = successors(start).toList
+      while (work.nonEmpty) {
+        val i = work.head
+        work = work.tail
+        if (i == start) return true
+        if (seen.add(i)) work = successors(i).toList ::: work
+      }
+      false
+    }
+    val cyclicStates = mutable.HashMap[Int, Boolean]()
+    val loopLocals: Set[Symbol] = liftedSyms.iterator.filter { sym =>
+      sym.isTerm && !sym.isMethod && !sym.isModuleOrModuleClass &&
+        cyclicStates.getOrElseUpdate(symToDefiningState(sym), onCycle(symToDefiningState(sym)))
+    }.toSet
+    if (loopLocals.isEmpty) return
+
+    // Local lazy vals and objects are by now a holder val (`x$lzy`, `X$module`) and accessor methods.
+    // A holder in the loop is reported through references to the lazy val or object, not to the holder itself.
+    def isLazyHolder(sym: Symbol) = sym.isArtifact && sym.isLazy
+    val loopLazies: Set[Symbol] = {
+      val result = mutable.HashSet[Symbol]()
+      for (state <- asyncStates; stat <- state.stats; t <- stat) t match {
+        case dd: DefDef if (dd.symbol.isLazy || dd.symbol.isModule) && dd.rhs.exists(r => r.isInstanceOf[Ident] && isLazyHolder(r.symbol) && loopLocals(r.symbol)) =>
+          result += dd.symbol
+        case _ =>
+      }
+      result.toSet
+    }
+    def reportable(sym: Symbol) = (loopLocals(sym) && !isLazyHolder(sym)) || loopLazies(sym)
+
+    object finder extends Traverser {
+      private var capturer: Symbol = NoSymbol
+      private var capturerKind: String = ""
+      private val reported = mutable.HashSet[(Symbol, Symbol)]()
+      override def traverse(tree: Tree): Unit = tree match {
+        case _: LabelDef =>
+          super.traverse(tree)
+        case _: Function | _: DefDef | _: ClassDef if capturer == NoSymbol =>
+          val sym = tree.symbol
+          capturer = sym
+          capturerKind = tree match {
+            case _: Function                                    => "function"
+            case _: DefDef if sym.isDelambdafyTarget            => "function" // the body of a function after uncurry
+            case _: DefDef if sym.isLazy || sym.name.endsWith(nme.LAZY_SLOW_SUFFIX) => "lazy value"
+            case _: DefDef if sym.isModule                      => "local object"
+            case _: DefDef                                      => "local method"
+            case _ if sym.isModuleClass                         => "local object"
+            case _                                              => "local class"
+          }
+          try super.traverse(tree) finally capturer = NoSymbol
+        case _: Ident if capturer != NoSymbol && reportable(tree.symbol) =>
+          val sym = tree.symbol
+          if (reported.add((capturer, sym))) {
+            val what =
+              if (sym.isModule) "local object"
+              else if (sym.isLazy) "lazy value"
+              else if (sym.isMutable) "local variable"
+              else "local value"
+            val name = sym.decodedName
+            reporter.error(tree.pos,
+              s"implementation restriction: $capturerKind refers to $what `$name` that is defined in a loop containing `await`; " +
+              s"all iterations of the loop share one `$name`, so the $capturerKind sees the value from the latest iteration rather than its own")
+          }
+        case _ =>
+          super.traverse(tree)
+      }
+    }
+    asyncStates.foreach(s => s.stats.foreach(finder.traverse))
   }
 }
