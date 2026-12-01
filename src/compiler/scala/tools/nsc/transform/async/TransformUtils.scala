@@ -33,6 +33,9 @@ private[async] trait TransformUtils extends AsyncTransformStates {
 
   def isAwait(fun: Tree): Boolean = fun.symbol == currentTransformState.Async_await
 
+  /** Is `tree` the method of an async block nested in the one being transformed? Its awaits are its own. */
+  def isNestedAsyncMethod(tree: Tree): Boolean
+
   def isBooleanAnd(sym: Symbol): Boolean =
     sym.owner == definitions.BooleanClass && sym == definitions.Boolean_and
   def isBooleanOr(sym: Symbol): Boolean =
@@ -210,7 +213,7 @@ private[async] trait TransformUtils extends AsyncTransformStates {
           stack.foreach(attachContainsAwait)
         else
           attachNoAwait(tree)
-        super.traverse(tree)
+        if (!isNestedAsyncMethod(tree)) super.traverse(tree)
       } finally stack.pop()
     }
   }

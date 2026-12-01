@@ -76,7 +76,7 @@ trait AsyncAnalysis extends TransformUtils  {
     private def reportUnsupportedAwait(tree: Tree, whyUnsupported: String): Boolean = {
       val badAwaits = ListBuffer[Tree]()
       object traverser extends Traverser {
-        override def traverse(tree: Tree): Unit = {
+        override def traverse(tree: Tree): Unit = if (!isNestedAsyncMethod(tree)) {
           super.traverse(tree)
           tree match {
             case rt: RefTree if isAwait(rt) =>
