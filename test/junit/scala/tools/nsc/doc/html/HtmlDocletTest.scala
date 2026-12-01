@@ -28,4 +28,11 @@ class HtmlDocletTest {
     val expect = """<span class="lit">" &lt;foo&gt;bar&lt;/foo&gt; & "</span>"""
     assertEquals(expect, result)
   }
+
+  @Test
+  def escapeCharLiteral(): Unit = {
+    val result = HtmlTags.textOf(SyntaxHigh("'<a b=' x <"))
+    val expect = """<span class="lit">'&lt;a b='</span> x &lt;"""
+    assertEquals(expect, result)
+  }
 }

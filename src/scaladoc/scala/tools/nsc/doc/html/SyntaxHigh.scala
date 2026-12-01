@@ -273,8 +273,8 @@ private[html] object SyntaxHigh {
           parse(" ", i+1)
         case '&' =>
           parse("&amp;", i+1)
-        case '<' if i+1 < buf.length =>
-          val ch = buf(i+1)
+        case '<' =>
+          val ch = if (i+1 < buf.length) buf(i+1) else ' '
           if (ch == '-' || ch == ':' || ch == '%')
             parse("<span class=\"kw\">&lt;"+ch+"</span>", i+2)
           else
@@ -299,7 +299,7 @@ private[html] object SyntaxHigh {
         case '\'' =>
           val s = charlit(i+1)
           if (s.length > 0)
-            parse("<span class=\"lit\">"+s+"</span>", i+s.length)
+            parse("<span class=\"lit\">"+escape(s)+"</span>", i+s.length)
           else
             parse(buf(i).toString, i+1)
         case '"' =>
