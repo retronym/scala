@@ -20,7 +20,7 @@ import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.Path
 import scala.tools.nsc.Reporting.WarningCategory
 import scala.reflect.io.AbstractFile
-import scala.tools.nsc.classpath.CacheKey
+import scala.tools.nsc.classpath.{CacheKey, InMemoryArchive}
 import scala.tools.nsc.util.ClassPath
 import scala.tools.util.PathResolver.Defaults
 
@@ -68,7 +68,7 @@ trait Plugins { global: Global =>
   protected def findPluginClassLoader(classpath: Seq[Path]): ClassLoader = {
     def newLoader = () => {
       val compilerLoader = classOf[Plugin].getClassLoader
-      val urls = classpath map (_.toURL)
+      val urls = classpath map pluginURL
       new ScalaClassLoader.URLClassLoader(urls, compilerLoader) {
         // scala/bug#11666 no parent delegation for plugin.xml to avoid getting plugin.xml from parent classloader
 
@@ -84,7 +84,17 @@ trait Plugins { global: Global =>
       }
     }
 
-    cachedClassLoader(CacheManager.PluginClassLoader, classpath.map(_.toURL), settings.YcachePluginClassLoader.value)(newLoader)
+    cachedClassLoader(CacheManager.PluginClassLoader, classpath.map(pluginURL), settings.YcachePluginClassLoader.value)(newLoader)
+  }
+
+  // Where a class loader reads an entry of `-Xplugin`, which may be a JAR that the build tool holds in memory.
+  private def pluginURL(entry: Path): URL = settings.pathFactory match {
+    case _: FileProviderPathFactory =>
+      settings.pathFactory.getDirectory(entry.path) match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => entry.toURL
+      }
+    case _ => entry.toURL
   }
 
   /**
@@ -102,11 +112,20 @@ trait Plugins { global: Global =>
       closeableRegistry.registerCloseable(loader)
       loader
     }
-    lazy val files = classpath.filterNot(_.getProtocol == "jrt").map(url => url -> AbstractFile.getURL(url))
-    lazy val paths = files.map { case (_, file) => new DiskFile(file.file.toPath) }
+    // The file behind each entry: a JAR that the build tool holds in memory, or a file on disk.
+    lazy val files: Seq[(URL, Option[InputFile])] = classpath.filterNot(_.getProtocol == "jrt").map { url =>
+      url -> InMemoryArchive.ofClassLoaderURL(url).map(_.inputFile).orElse {
+        AbstractFile.getURL(url) match {
+          case null                      => None
+          case file if file.file == null => None
+          case file                      => Some(new DiskFile(file.file.toPath))
+        }
+      }
+    }
+    lazy val paths = files.map(_._2.get)
     if (policy == settings.CachePolicy.None.name) uncached("caching is disabled due to a policy setting")
-    else if (files.exists { case (_, file) => file == null || file.file == null })
-      uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, file) if file == null || file.file == null => url }.mkString(", ")}.")
+    else if (files.exists(_._2.isEmpty))
+      uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, None) => url }.mkString(", ")}.")
     else if (policy == settings.CachePolicy.Always.name)
       // The user asked for the loader to be reused whatever happens to its files, so none is an input to validate.
       closeableRegistry.acquire(kind, CacheKey(paths.map(_.id)), Nil)(newLoader())
@@ -195,7 +214,10 @@ trait Plugins { global: Global =>
       for {
         file <- ClassPath.expandPath(settings.YmacroClasspath.value, expandStar = true)
         af <- Option(settings.pathFactory.getDirectory(file))
-      } yield af.file.toURI.toURL
+      } yield af match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => af.file.toURI.toURL
+      }
     } else global.classPath.asURLs
     def newLoader: () => ScalaClassLoader.URLClassLoader = () => {
       analyzer.macroLogVerbose("macro classloader: initializing from -cp: %s".format(classpath))
