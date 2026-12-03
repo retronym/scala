@@ -264,8 +264,13 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
 
     /** The same elements as `defaultBasis`, in the same order, seen through a `javax.tools.JavaFileManager`. */
     private def fileManagerBasis: List[Iterable[ClassPath]] = {
-      val systemModules = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
-      val jdk = if (settings.javabootclasspath.isSetByUser || systemModules) Nil else jrt
+      val all = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.mode(settings, javaFileManager) == JavaFileManagerClassPath.All
+      val javacPlatform = all && JavacPlatformClassPath.isSupported(settings)
+      val systemModules = all && !javacPlatform && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
+      val jdk =
+        if (javacPlatform) List(JavacPlatformClassPath.create(settings, javaFileManager, closeableRegistry))
+        else if (settings.javabootclasspath.isSetByUser || systemModules) Nil
+        else jrt
       javaFileManager match {
         case Some(fileManager) =>
           // The tool has put the classpath and sourcepath into the file manager.
