@@ -63,7 +63,15 @@ class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry 
       }
     } yield newClassPath(dir)
 
-  private def createSourcePath(file: AbstractFile): ClassPath =
+  private def createSourcePath(file: AbstractFile): ClassPath = file match {
+    case archive: InMemoryArchive =>
+      def load() = new ClassPathFactory.InMemoryClassPath(new VirtualDirectorySourcePath(archive.load(None)))
+      if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
+      else closeableRegistry.acquire(CacheManager.SourcepathJar, CacheKey("in-memory"), archive.inputFile :: Nil)(load()).classPath
+    case _ => createSourcePathOnDisk(file)
+  }
+
+  private def createSourcePathOnDisk(file: AbstractFile): ClassPath =
     if (file.isJarOrZip)
       ZipAndJarSourcePathFactory.create(file, settings, closeableRegistry)
     else if (file.isDirectory)
