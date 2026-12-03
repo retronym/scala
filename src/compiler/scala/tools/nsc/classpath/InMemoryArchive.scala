@@ -28,31 +28,50 @@ import scala.tools.nsc.InputFile
 final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
   import InMemoryArchive._
 
-  /** The contents as seen under `-release`, which selects the entries of a multi-release JAR. */
-  def load(release: Option[String]): VirtualDirectory = {
-    val contents = mutable.LinkedHashMap.empty[String, Array[Byte]]
-    val in = new ZipInputStream(inputFile.open())
-    try {
-      var entry = in.getNextEntry
-      while (entry != null) {
-        if (!entry.isDirectory) contents(entry.getName) = readAll(in)
-        entry = in.getNextEntry
-      }
-    } finally in.close()
+  // One copy of the contents for each way of seeing them, so that the class path and the class loaders made
+  // of this archive share theirs. All releases see the same contents unless the JAR is multi-release.
+  private[this] val loaded = mutable.Map.empty[Option[String], VirtualDirectory]
+  private[this] var loadedVersion: AnyRef = null
+  private[this] var multiRelease = true
 
-    val root = new Directory(this, path, None)
-    for ((name, bytes) <- selectRelease(contents, release)) {
-      val segments = name.split('/').filter(_.nonEmpty)
-      if (segments.nonEmpty) {
-        val dir = segments.init.foldLeft[AbstractFile](root)(_.subdirectoryNamed(_))
-        val out = dir.fileNamed(segments.last).output
-        try out.write(bytes) finally out.close()
-      }
+  /** The contents as seen under `-release`, which selects the entries of a multi-release JAR. */
+  def load(release: Option[String]): VirtualDirectory = synchronized {
+    val version = inputFile.version
+    if (version != loadedVersion) {
+      loaded.clear()
+      loadedVersion = version
+      multiRelease = true
     }
-    root
+    val view = if (multiRelease) release else None
+    loaded.get(view) match {
+      case Some(root) => root
+      case None =>
+        val contents = mutable.LinkedHashMap.empty[String, Array[Byte]]
+        val in = new ZipInputStream(inputFile.open())
+        try {
+          var entry = in.getNextEntry
+          while (entry != null) {
+            if (!entry.isDirectory) contents(entry.getName) = readAll(in)
+            entry = in.getNextEntry
+          }
+        } finally in.close()
+        multiRelease = isMultiRelease(contents)
+
+        val root = new Directory(this, path, None)
+        for ((name, bytes) <- selectRelease(contents, if (multiRelease) release else None)) {
+          val segments = name.split('/').filter(_.nonEmpty)
+          if (segments.nonEmpty) {
+            val dir = segments.init.foldLeft[AbstractFile](root)(_.subdirectoryNamed(_))
+            val out = dir.fileNamed(segments.last).output
+            try out.write(bytes) finally out.close()
+          }
+        }
+        loaded(if (multiRelease) release else None) = root
+        root
+    }
   }
 
-  private lazy val unversioned = load(None)
+  private def unversioned = load(None)
 
   /** Where a `java.net.URLClassLoader` finds the contents, as it would see those of the JAR on disk:
    *  with the entries of a multi-release JAR that apply to the running JVM.
@@ -62,16 +81,16 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
     // Names the archive for a reader of the URL. The handler is what ties the URL to the archive.
     val root = "/" + path.stripPrefix("/").replaceAll("[^A-Za-z0-9._/-]", "_") + "!/"
     val handler = new URLStreamHandler {
-      def openConnection(url: URL): URLConnection = new Connection(InMemoryArchive.this, url) {
+      def openConnection(location: URL): URLConnection = new Connection(InMemoryArchive.this, location) {
         // The class loader escapes the name of the entry that it asks for.
-        private lazy val entryName = new URI(url.getPath.stripPrefix(root)).getPath
+        private lazy val entryName = new URI(location.getPath.stripPrefix(root)).getPath
         private lazy val entry = entryName.split('/').filter(_.nonEmpty).foldLeft[AbstractFile](contents) {
           (dir, name) => if (dir == null || !dir.isDirectory) null else dir.lookupName(name, directory = false) match {
             case null => dir.lookupName(name, directory = true)
             case file => file
           }
         }
-        def connect(): Unit = if (entry == null || entry.isDirectory) throw new FileNotFoundException(url.toString)
+        def connect(): Unit = if (entry == null || entry.isDirectory) throw new FileNotFoundException(location.toString)
         override def getInputStream: InputStream = { connect(); entry.input }
         override def getContentLength: Int = { connect(); entry.sizeOption.getOrElse(-1) }
       }
@@ -149,13 +168,15 @@ object InMemoryArchive {
     out.toByteArray
   }
 
-  // What `java.util.jar.JarFile` shows of a multi-release JAR for a given release.
-  private def selectRelease(contents: collection.Map[String, Array[Byte]], release: Option[String]): collection.Map[String, Array[Byte]] = {
-    def isMultiRelease = contents.get("META-INF/MANIFEST.MF").exists { bytes =>
+  private def isMultiRelease(contents: collection.Map[String, Array[Byte]]): Boolean =
+    contents.keysIterator.exists(_.startsWith(VersionsPrefix)) && contents.get("META-INF/MANIFEST.MF").exists { bytes =>
       "true".equalsIgnoreCase(new Manifest(new ByteArrayInputStream(bytes)).getMainAttributes.getValue(new Attributes.Name("Multi-Release")))
     }
+
+  // What `java.util.jar.JarFile` shows of a multi-release JAR for a given release.
+  private def selectRelease(contents: collection.Map[String, Array[Byte]], release: Option[String]): collection.Map[String, Array[Byte]] = {
     val (versioned, base) = contents.partition(_._1.startsWith(VersionsPrefix))
-    if (release.isEmpty || versioned.isEmpty || !isMultiRelease) base
+    if (release.isEmpty) base
     else {
       val target = release.get.toInt
       val result = mutable.LinkedHashMap.empty[String, Array[Byte]] ++= base

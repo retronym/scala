@@ -100,6 +100,20 @@ class FileProviderTest {
     manager.close()
   }
 
+  @Test def readersOfAJarInMemoryShareOneCopy(): Unit = {
+    val lib = new MemoryFile("/memory/lib.jar", libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
+    val archive = new scala.tools.nsc.classpath.InMemoryArchive(lib)
+    val classes = archive.load(Some("11"))
+    assertSame("not being multi-release, it reads the same under every release", classes, archive.load(None))
+    new java.net.URL(archive.classLoaderURL, "lib/Lib.class").openStream().close()
+    assertNotNull(archive.lookupName("lib", directory = true))
+    assertEquals(1, lib.opened)
+
+    lib.revision += 1
+    assertNotSame("a new version is read again", classes, archive.load(None))
+    assertEquals(2, lib.opened)
+  }
+
   @Test def versionOfAJarOnDiskComesFromTheProvider(): Unit = withTempDir { dir =>
     val jar = Files.write(dir.resolve("lib.jar"), libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
     val out = Files.createDirectory(dir.resolve("out"))
