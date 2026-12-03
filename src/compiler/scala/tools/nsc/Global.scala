@@ -619,24 +619,35 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     val runsRightAfter = Some("erasure")
   } with PostErasure
 
-  // phaseName = "async"
-  object async extends {
+  // phaseName = "asyncanalysis"
+  object asyncAnalysis extends {
     val global: Global.this.type = Global.this
     val runsAfter = List("posterasure")
     val runsRightAfter = None
-  } with AsyncPhase
+    val phaseName = "asyncanalysis"
+  } with SubComponent {
+    override def enabled: Boolean = settings.async.value
+    def newPhase(prev: Phase): Phase = async.newAnalysisPhase(prev, phaseName)
+  }
 
   // phaseName = "lambdalift"
   object lambdaLift extends {
     val global: Global.this.type = Global.this
-    val runsAfter = List("async")
+    val runsAfter = List("asyncanalysis", "posterasure")
     val runsRightAfter = None
   } with LambdaLift
+
+  // phaseName = "async"
+  object async extends {
+    val global: Global.this.type = Global.this
+    val runsAfter = List("lambdalift")
+    val runsRightAfter = None
+  } with AsyncPhase
 
   // phaseName = "constructors"
   object constructors extends {
     val global: Global.this.type = Global.this
-    val runsAfter = List("lambdalift")
+    val runsAfter = List("async", "lambdalift")
     val runsRightAfter = None
   } with Constructors
 
@@ -732,8 +743,9 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
       explicitOuter           -> "this refs to outer pointers",
       erasure                 -> "erase types, add bridge methods",
       postErasure             -> "clean up erased value classes",
-      async                   -> "transform async/await into a state machine",
+      asyncAnalysis           -> "report unsupported await calls",
       lambdaLift              -> "move nested functions to top level",
+      async                   -> "transform async/await into a state machine",
       constructors            -> "move field definitions into constructors",
       mixer                   -> "mixin composition",
       cleanup                 -> "platform-specific cleanups, generate reflective calls",
