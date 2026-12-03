@@ -80,6 +80,26 @@ class FileProviderTest {
     manager.close()
   }
 
+  @Test def findsSourcesInAJarInMemoryOnTheSourcepath(): Unit = withTempDir { out =>
+    val bytes = new ByteArrayOutputStream
+    val jar = new JarOutputStream(bytes)
+    jar.putNextEntry(new JarEntry("lib/Lib.scala"))
+    jar.write("package lib\nobject Lib { def answer: Int = 42 }".getBytes)
+    jar.close()
+    val sources = new MemoryFile("/memory/lib-sources.jar", bytes.toByteArray)
+    val use = new MemoryFile("/memory/Use.scala", "object Use { val x: Int = lib.Lib.answer }".getBytes)
+    val files = List(sources, use)
+    val pathFactory = new FileProviderPathFactory(path => files.find(_.id == path).orNull)
+    val manager = new DefaultCacheManager(deferCloseMillis = -1)
+
+    def compileUse() = compile(out, List(use.id), Nil, pathFactory, manager, _.sourcepath.value = sources.id)
+    assertTrue(compileUse())
+    assertTrue("the source found on the sourcepath is compiled too", Files.exists(out.resolve("lib/Lib.class")))
+    assertTrue(compileUse())
+    assertEquals("the JAR is read once and shared through the cache manager", 1, sources.opened)
+    manager.close()
+  }
+
   @Test def versionOfAJarOnDiskComesFromTheProvider(): Unit = withTempDir { dir =>
     val jar = Files.write(dir.resolve("lib.jar"), libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
     val out = Files.createDirectory(dir.resolve("out"))
