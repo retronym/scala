@@ -28,8 +28,6 @@ function launchChrome() {
   const chrome = spawn(process.env.CHROME || "google-chrome", [
     "--headless", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--log-level=3",
-    // the pages are local files that load stylesheets and scripts from CDNs
-    "--allow-file-access-from-files",
   ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
   let nextId = 1, buffered = "";
   const pending = new Map(), listeners = new Set();
