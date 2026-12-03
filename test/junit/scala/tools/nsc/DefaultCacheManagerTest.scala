@@ -126,6 +126,31 @@ class DefaultCacheManagerTest {
     assertSame(v, manager.get(f).value)
   }
 
+  @Test def failedCreationIsNotCached(): Unit = withFile { f =>
+    val manager = new DefaultCacheManager(deferCloseMillis)
+    def failing() = manager.acquire[Value](Kind, "", new DiskFile(f) :: Nil, () => throw new java.io.IOException("unreadable"))
+    try { failing(); fail() } catch { case _: java.io.IOException => }
+    assertEquals(0, manager.size)
+    assertEquals(0, manager.get(f).value.closed)
+  }
+
+  @Test def valuesForDifferentFilesAreCreatedConcurrently(): Unit = withFile { f =>
+    withFile { other =>
+      val manager = new DefaultCacheManager(deferCloseMillis)
+      val bothCreating = new java.util.concurrent.CountDownLatch(2)
+      def slow(file: Path) = new Thread(() =>
+        manager.acquire[Value](Kind, "", new DiskFile(file) :: Nil, () => {
+          bothCreating.countDown()
+          assertTrue("the other value is created at the same time", bothCreating.await(10, java.util.concurrent.TimeUnit.SECONDS))
+          new Value
+        }))
+      val threads = List(slow(f), slow(other))
+      threads.foreach(_.start())
+      threads.foreach(_.join())
+      assertEquals(2, manager.size)
+    }
+  }
+
   @Test def globalLeasesItsClasspathFromItsManager(): Unit = {
     val acquired = ListBuffer.empty[String]
     val manager = new DefaultCacheManager(deferCloseMillis = -1) {
