@@ -87,7 +87,8 @@ object ClassPathFactory {
         override def asURLs: Seq[java.net.URL] = Seq(archive.classLoaderURL)
       })
       if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
-      else closeableRegistry.acquire(CacheManager.ClasspathJar, CacheKey(release), archive.inputFile :: Nil)(load()).classPath
+      // Keyed apart from a JAR on disk, whose value is of another class.
+      else closeableRegistry.acquire(CacheManager.ClasspathJar, CacheKey(("in-memory", release)), archive.inputFile :: Nil)(load()).classPath
     case _ =>
       if (file.isJarOrZip)
         ZipAndJarClassPathFactory.create(file, settings, closeableRegistry)

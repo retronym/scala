@@ -20,7 +20,9 @@ import scala.util.control.NonFatal
  *
  *  @param cacheManager Where its compiler obtains the resources that can outlive it.
  */
-final class CloseableRegistry(val cacheManager: CacheManager = DefaultCacheManager.global) extends Closeable {
+final class CloseableRegistry(val cacheManager: CacheManager) extends Closeable {
+  def this() = this(DefaultCacheManager.global)
+
   private[this] var closeables: List[AutoCloseable] = Nil
 
   def registerCloseable(c: AutoCloseable): Unit = synchronized {

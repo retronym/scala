@@ -13,7 +13,7 @@
 package scala.tools.nsc.classpath
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, FileNotFoundException, InputStream}
-import java.net.{URL, URLConnection, URLStreamHandler}
+import java.net.{URI, URL, URLConnection, URLStreamHandler}
 import java.util.jar.{Attributes, Manifest}
 import java.util.zip.ZipInputStream
 
@@ -58,11 +58,14 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
    *  with the entries of a multi-release JAR that apply to the running JVM.
    */
   lazy val classLoaderURL: URL = {
-    lazy val contents = load(Some(Runtime.version.feature.toString))
-    val root = "/" + path.stripPrefix("/") + "!/"
+    lazy val contents = load(Some(scala.util.Properties.javaSpecVersion.stripPrefix("1.")))
+    // Names the archive for a reader of the URL. The handler is what ties the URL to the archive.
+    val root = "/" + path.stripPrefix("/").replaceAll("[^A-Za-z0-9._/-]", "_") + "!/"
     val handler = new URLStreamHandler {
       def openConnection(url: URL): URLConnection = new Connection(InMemoryArchive.this, url) {
-        private lazy val entry = url.getPath.stripPrefix(root).split('/').filter(_.nonEmpty).foldLeft[AbstractFile](contents) {
+        // The class loader escapes the name of the entry that it asks for.
+        private lazy val entryName = new URI(url.getPath.stripPrefix(root)).getPath
+        private lazy val entry = entryName.split('/').filter(_.nonEmpty).foldLeft[AbstractFile](contents) {
           (dir, name) => if (dir == null || !dir.isDirectory) null else dir.lookupName(name, directory = false) match {
             case null => dir.lookupName(name, directory = true)
             case file => file
