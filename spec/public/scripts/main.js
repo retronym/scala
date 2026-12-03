@@ -27,7 +27,7 @@ function heading(i, heading, $heading) {
   }
 }
 
-// ignore when using wkhtmltopdf, or it won't work...
+// the PDF has its own table of contents
 if(window.jekyllEnv !== 'spec-pdf') {
   $('#toc').toc(
     {
