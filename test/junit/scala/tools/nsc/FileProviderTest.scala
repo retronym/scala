@@ -73,4 +73,29 @@ class FileProviderTest {
     assertEquals(2, lib.opened)
     manager.close()
   }
+
+  @Test def versionOfAJarOnDiskComesFromTheProvider(): Unit = withTempDir { dir =>
+    val jar = Files.write(dir.resolve("lib.jar"), libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
+    val out = Files.createDirectory(dir.resolve("out"))
+    val use = Files.write(dir.resolve("Use.scala"), "object Use { val x: Int = lib.Lib.answer }".getBytes)
+    var versionsAsked = 0
+    val onDisk = new InputFile {
+      def id = "lib.jar@build-42"
+      def version: AnyRef = { versionsAsked += 1; "sha-of-lib" }
+      def open(): InputStream = Files.newInputStream(jar)
+      override def path = Some(jar)
+    }
+    val pathFactory = new FileProviderPathFactory(path => if (path == jar.toString) onDisk else null)
+    var leased = List.empty[String]
+    val manager = new DefaultCacheManager(deferCloseMillis = -1) {
+      override def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] = {
+        if (kind == CacheManager.ClasspathJar) leased :::= inputs.map(_.id).toList
+        super.acquire(kind, key, inputs, create)
+      }
+    }
+    assertTrue(compile(out, List(use.toString), List(jar.toString), pathFactory, manager))
+    assertTrue("the JAR is leased under the id the tool gave it", leased.contains(onDisk.id))
+    assertTrue("and validated by the version the tool gave it", versionsAsked > 0)
+    manager.close()
+  }
 }
