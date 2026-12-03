@@ -1802,6 +1802,11 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
 
   final lazy val closeableRegistry: CloseableRegistry = new CloseableRegistry(cacheManager)
 
+  /** The file manager to take the classpath from, for a tool that already configures one for javac.
+   *  The tool stays in charge of closing it.
+   */
+  def javaFileManager: Option[javax.tools.JavaFileManager] = None
+
   def close(): Unit = {
     perRunCaches.clearAll()
     closeableRegistry.close()
