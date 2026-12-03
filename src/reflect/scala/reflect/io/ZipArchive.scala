@@ -221,7 +221,7 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
 
   // Reads through the archive's shared ZipFile, which stays open until `close()`. An open ZipFile
   // forbids mutation of the file on Windows. `Global.close` closes it, after a short delay
-  // (FileBasedCache.deferCloseMs) if classpath caching is enabled. Slightly faster than LazyEntry.
+  // (scalac.filebasedcache.defer.close.ms) if classpath caching is enabled. Slightly faster than LazyEntry.
   private[this] class LeakyEntry(
     name: String,
     zipName: String,

@@ -20,7 +20,7 @@ import java.util.Collections
 import scala.jdk.CollectionConverters._
 import scala.reflect.internal.JDK9Reflectors
 import scala.reflect.io.{AbstractFile, PlainFile, PlainNioFile}
-import scala.tools.nsc.CloseableRegistry
+import scala.tools.nsc.{CacheManager, CloseableRegistry}
 import scala.tools.nsc.classpath.PackageNameUtils.{packageContains, separatePkgAndClassNames}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation, EfficientClassPath}
 import scala.util.Properties.{isJavaAtLeast, javaHome}
@@ -138,8 +138,6 @@ trait JFileDirectoryLookup[FileEntryType <: ClassRepresentation] extends Directo
 }
 
 object JrtClassPath {
-  private val jrtClassPathCache = new FileBasedCache[Option[String], JrtClassPath]()
-  private val ctSymClassPathCache = new FileBasedCache[String, CtSymClassPath]()
   def apply(release: Option[String], systemPath: Option[String], unsafe: Option[List[String]], closeableRegistry: CloseableRegistry): List[ClassPath] =
     if (!isJavaAtLeast("9")) Nil
     else {
@@ -171,7 +169,7 @@ object JrtClassPath {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
       else {
-        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(ctSym, v.toInt), closeableRegistry, checkStamps = true)
+        val classPath = closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(v), ctSym :: Nil)(new CtSymClassPath(ctSym, v.toInt))
         List(classPath)
       }
     } catch {
@@ -179,13 +177,13 @@ object JrtClassPath {
     }
   private def createJrt(systemPath: Option[String], closeableRegistry: CloseableRegistry): List[JrtClassPath] =
     try {
-      val classPath = jrtClassPathCache.getOrCreate(systemPath, Nil, () => {
+      val classPath = closeableRegistry.acquire(CacheManager.JrtClasspath, CacheKey(systemPath), Nil) {
         val fs = systemPath match {
           case Some(javaHome) => FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome))
           case None => FileSystems.getFileSystem(URI.create("jrt:/"))
         }
         new JrtClassPath(fs, systemPath.isDefined)
-      }, closeableRegistry, checkStamps = false)
+      }
       List(classPath)
     } catch {
       case _: ProviderNotFoundException | _: FileSystemNotFoundException => Nil

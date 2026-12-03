@@ -16,12 +16,22 @@ import java.io.Closeable
 
 import scala.util.control.NonFatal
 
-/** The resources to close when a `Global` is closed. */
-final class CloseableRegistry extends Closeable {
-  private[this] var closeables: List[Closeable] = Nil
+/** The resources to close when a `Global` is closed.
+ *
+ *  @param cacheManager Where its compiler obtains the resources that can outlive it.
+ */
+final class CloseableRegistry(val cacheManager: CacheManager = DefaultCacheManager.global) extends Closeable {
+  private[this] var closeables: List[AutoCloseable] = Nil
 
-  def registerCloseable(c: Closeable): Unit = synchronized {
+  def registerCloseable(c: AutoCloseable): Unit = synchronized {
     closeables ::= c
+  }
+
+  /** A value from the cache manager, held until this registry is closed. */
+  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[java.nio.file.Path])(create: => V): V = {
+    val lease = cacheManager.acquire[V](kind, key, inputs, () => create)
+    registerCloseable(lease)
+    lease.value
   }
 
   /** Closes the registered resources, most recently registered first. Further resources can be registered and closed afterwards. */

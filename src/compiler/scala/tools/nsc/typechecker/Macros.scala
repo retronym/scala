@@ -923,11 +923,6 @@ trait Macros extends MacroRuntimes with Traces with Helpers {
     }.transform(expandee)
 }
 
-object Macros {
-  final val macroClassLoadersCache =
-    new scala.tools.nsc.classpath.FileBasedCache[Unit, ScalaClassLoader.URLClassLoader]()
-}
-
 trait MacrosStats {
   self: TypesStats with Statistics =>
   val macroExpandCount    = newCounter ("#macro expansions", "typer")
