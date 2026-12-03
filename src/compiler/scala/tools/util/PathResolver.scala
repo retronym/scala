@@ -207,7 +207,9 @@ object PathResolver {
     }
 }
 
-final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistry = new CloseableRegistry) {
+final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistry, javaFileManager: Option[javax.tools.JavaFileManager]) {
+  def this(settings: Settings, closeableRegistry: CloseableRegistry) = this(settings, closeableRegistry, None)
+  def this(settings: Settings) = this(settings, new CloseableRegistry)
 
   private val classPathFactory = new ClassPathFactory(settings, closeableRegistry)
 
@@ -256,7 +258,36 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
     import classPathFactory._
 
     // Assemble the elements!
-    def basis = List[Iterable[ClassPath]](
+    def basis: List[Iterable[ClassPath]] =
+      if (JavaFileManagerClassPath.mode(settings, javaFileManager) != JavaFileManagerClassPath.Off) fileManagerBasis
+      else defaultBasis
+
+    /** The same elements as `defaultBasis`, in the same order, seen through a `javax.tools.JavaFileManager`. */
+    private def fileManagerBasis: List[Iterable[ClassPath]] = {
+      val systemModules = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
+      val jdk = if (settings.javabootclasspath.isSetByUser || systemModules) Nil else jrt
+      javaFileManager match {
+        case Some(fileManager) =>
+          // The tool has put the classpath and sourcepath into the file manager.
+          List(jdk, List(JavaFileManagerClassPath.supplied(fileManager, systemModules)))
+        case None =>
+          val classes =
+            classContainersInPath(javaBootClassPath, expandStar = false) :::
+            classContainersOfDirsInPath(javaExtDirs) :::
+            classContainersInPath(javaUserClassPath, expandStar = true) :::
+            classContainersInPath(scalaBootClassPath, expandStar = false) :::
+            classContainersOfDirsInPath(scalaExtDirs) :::
+            classContainersInPath(userClassPath, expandStar = true)
+          val sources = scala.tools.nsc.util.ClassPath.expandPath(sourcePath, expandStar = false).flatMap(f => Option(settings.pathFactory.getDirectory(f)))
+          List(
+            jdk,
+            JavaFileManagerClassPath.create(classes.distinct, sources, systemModules, settings, closeableRegistry),
+            classesInManifest(useManifestClassPath)
+          )
+      }
+    }
+
+    private def defaultBasis = List[Iterable[ClassPath]](
       if (settings.javabootclasspath.isSetByUser)   // respect explicit `-javabootclasspath rt.jar`
         Nil
       else jrt,                                     // 0. The Java 9+ classpath (backed by the ct.sym or jrt:/ virtual system, if available)
