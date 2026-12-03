@@ -19,7 +19,8 @@ import xsbti.{AnalysisCallback, AnalysisCallback2, Logger, Problem, Reporter, Vi
 import xsbti.compile._
 
 import scala.reflect.io.AbstractFile
-import scala.tools.nsc.{CompilerCommand, Settings}
+import scala.tools.nsc.{CacheManager, CompilerCommand, Settings}
+import scala.tools.nsc.settings.{DefaultPathFactory, PathFactory}
 import Log.debug
 
 import java.io.File
@@ -37,8 +38,25 @@ final class CompilerBridge extends xsbti.compile.CompilerInterface2 {
       delegate: Reporter,
       progress: CompileProgress,
       log: Logger
+  ): Unit =
+    CompilerBridge.run(sources, changes, options, output, callback, delegate, progress, log, null, DefaultPathFactory)
+}
+
+private object CompilerBridge {
+  /** @param cacheManager Where the compiler leases its reusable resources, or null for its own default. */
+  def run(
+      sources: Array[VirtualFile],
+      changes: DependencyChanges,
+      options: Array[String],
+      output: Output,
+      callback: AnalysisCallback,
+      delegate: Reporter,
+      progress: CompileProgress,
+      log: Logger,
+      cacheManager: CacheManager,
+      pathFactory: PathFactory
   ): Unit = {
-    val cached = new CachedCompiler0(options, output, new WeakLog(log, delegate))
+    val cached = new CachedCompiler0(options, output, new WeakLog(log, delegate), cacheManager, pathFactory)
     try {
       cached.run(sources.toList, changes, callback, log, delegate, progress)
     } finally {
@@ -72,7 +90,9 @@ private final class WeakLog(private[this] var log: Logger, private[this] var del
 private final class CachedCompiler0(
     args: Array[String],
     output: Output,
-    initialLog: WeakLog
+    initialLog: WeakLog,
+    cacheManager: CacheManager,
+    pathFactory: PathFactory
 ) extends CachedCompilerCompat
     with java.io.Closeable {
 
@@ -80,7 +100,7 @@ private final class CachedCompiler0(
   //////////////////////////////////// INITIALIZATION CODE ////////////////////////////////////////
   /////////////////////////////////////////////////////////////////////////////////////////////////
 
-  val settings = new Settings(s => initialLog(s))
+  val settings = new Settings(s => initialLog(s), pathFactory)
   output match {
     case multi: MultipleOutput =>
       for (out <- multi.getOutputGroups)
@@ -105,7 +125,7 @@ private final class CachedCompiler0(
   } finally initialLog.clear()
 
   /** Instance of the underlying Zinc compiler. */
-  val compiler: ZincCompiler = newCompiler(command.settings, dreporter, output)
+  val compiler: ZincCompiler = newCompiler(command.settings, dreporter, output, cacheManager)
 
   /////////////////////////////////////////////////////////////////////////////////////////////////
 
