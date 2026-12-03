@@ -53,16 +53,17 @@ class CompilerResourcesTest extends BridgeTesting {
     def input: InputStream = new ByteArrayInputStream(content)
   }
 
-  private def compile(dir: Path, name: String, source: String, classpath: Seq[String], resources: CompilerResources): Path = {
+  private def compile(dir: Path, name: String, source: String, classpath: Seq[String], resources: CompilerResources,
+                      callback: TestCallback = new TestCallback): Path = {
     val out = Files.createDirectories(dir.resolve(s"out-$name"))
     val reporter = mkReporter
     val bridge = ServiceLoader.load(classOf[CompilerInterface3], getClass.getClassLoader).iterator.next()
     val sources = Array[VirtualFile](new StringVirtualFile(s"$name.scala", source))
     val options = Array("-usejavacp", "-cp", (classpath :+ out.toString).mkString(java.io.File.pathSeparator))
     if (resources == null)
-      bridge.run(sources, emptyChanges, options, new TestOutput(out), new TestCallback, reporter, ignoreProgress, TestLogger)
+      bridge.run(sources, emptyChanges, options, new TestOutput(out), callback, reporter, ignoreProgress, TestLogger)
     else
-      bridge.run(sources, emptyChanges, options, new TestOutput(out), new TestCallback, reporter, ignoreProgress, TestLogger, resources)
+      bridge.run(sources, emptyChanges, options, new TestOutput(out), callback, reporter, ignoreProgress, TestLogger, resources)
     assertFalse(reporter.messages.mkString("\n"), reporter.hasErrors)
     out
   }
@@ -100,9 +101,12 @@ class CompilerResourcesTest extends BridgeTesting {
     val library = new InMemoryFile(path, jarOf(compile(dir, "Lib", librarySource, Nil, null)))
     val resources = new Resources(Map(path -> library))
 
-    compile(dir, "A", "object A { val x: Int = lib.Lib.answer }", Seq(path), resources)
+    val callback = new TestCallback
+    compile(dir, "A", "object A { val x: Int = lib.Lib.answer }", Seq(path), resources, callback)
 
     assertFalse(Files.exists(dir.resolve("not-on-disk.jar")))
+    assertTrue("the dependency is attributed to the JAR, by the path Zinc knows it by",
+      callback.binaryDependencies.exists { case (binary, onClass, _, _) => binary.toString == path && onClass == "lib.Lib$" })
     assertEquals(0, resources.openLeases)
   }
 }
