@@ -26,11 +26,13 @@ class FileProviderTest {
     finally Files.walk(dir).iterator.asScala.toList.reverse.foreach(Files.delete)
   }
 
-  private def compile(out: Path, sources: List[String], classpath: List[String], pathFactory: PathFactory, manager: CacheManager): Boolean = {
+  private def compile(out: Path, sources: List[String], classpath: List[String], pathFactory: PathFactory, manager: CacheManager,
+                      configure: Settings => Unit = _ => ()): Boolean = {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg), pathFactory)
     settings.usejavacp.value = true
     settings.outputDirs.setSingleOutput(out.toString)
     if (classpath.nonEmpty) settings.classpath.value = classpath.mkString(java.io.File.pathSeparator)
+    configure(settings)
     val reporter = new StoreReporter(settings)
     val global = new Global(settings, reporter) { override def cacheManager: CacheManager = manager }
     try {
@@ -39,8 +41,8 @@ class FileProviderTest {
     } finally global.close()
   }
 
-  /** The bytes of a JAR of the classes compiled from `source`. */
-  private def libraryJar(source: String): Array[Byte] = withTempDir { dir =>
+  /** The bytes of a JAR of the classes compiled from `source`, and of `resources` by name. */
+  private def libraryJar(source: String, resources: Map[String, String] = Map.empty): Array[Byte] = withTempDir { dir =>
     val src = Files.write(dir.resolve("Lib.scala"), source.getBytes)
     val out = Files.createDirectory(dir.resolve("out"))
     assertTrue(compile(out, List(src.toString), Nil, DefaultPathFactory, DefaultCacheManager.global))
@@ -49,6 +51,10 @@ class FileProviderTest {
     for (file <- Files.walk(out).iterator.asScala.toList if Files.isRegularFile(file)) {
       jar.putNextEntry(new JarEntry(out.relativize(file).iterator.asScala.mkString("/")))
       jar.write(Files.readAllBytes(file))
+    }
+    for ((name, content) <- resources) {
+      jar.putNextEntry(new JarEntry(name))
+      jar.write(content.getBytes)
     }
     jar.close()
     bytes.toByteArray
@@ -97,5 +103,76 @@ class FileProviderTest {
     assertTrue("the JAR is leased under the id the tool gave it", leased.contains(onDisk.id))
     assertTrue("and validated by the version the tool gave it", versionsAsked > 0)
     manager.close()
+  }
+
+  @Test def expandsAMacroFromAJarInMemory(): Unit = withTempDir { out =>
+    val macros = new MemoryFile("/memory/macros.jar", libraryJar(
+      """package lib
+        |import scala.language.experimental.macros
+        |import scala.reflect.macros.blackbox.Context
+        |object Macros {
+        |  def answer: Int = macro impl
+        |  def impl(c: Context): c.Tree = { import c.universe._; q"42" }
+        |}
+        |""".stripMargin))
+    val use = new MemoryFile("/memory/Use.scala", "object Use { val x: Int = lib.Macros.answer }".getBytes)
+    val files = List(macros, use)
+    val pathFactory = new FileProviderPathFactory(path => files.find(_.id == path).orNull)
+    var loaders = List.empty[(Seq[String], AnyRef)]
+    val manager = new DefaultCacheManager(deferCloseMillis = -1) {
+      override def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] = {
+        val lease = super.acquire(kind, key, inputs, create)
+        if (kind == CacheManager.MacroClassLoader) loaders ::= ((inputs.map(_.id), lease.value))
+        lease
+      }
+    }
+    // Only the JAR on the macro class path, as a loader with a directory of the test's class path is not shared.
+    def expand() = compile(out, List(use.id), List(macros.id), pathFactory, manager, { settings =>
+      settings.YmacroClasspath.value = macros.id
+      settings.YcacheMacroClassLoader.value = settings.CachePolicy.LastModified.name
+    })
+
+    assertTrue(expand())
+    assertTrue(expand())
+    assertEquals("the loader is leased by the id of the JAR", List(Seq(macros.id), Seq(macros.id)), loaders.map(_._1))
+    assertSame("and shared between compilers", loaders(0)._2, loaders(1)._2)
+
+    macros.revision += 1
+    assertTrue(expand())
+    assertNotSame("until the JAR changes", loaders(0)._2, loaders(1)._2)
+    manager.close()
+  }
+
+  @Test def loadsAPluginFromAJarInMemory(): Unit = withTempDir { out =>
+    val plugin = new MemoryFile("/memory/plugin.jar", libraryJar(
+      """package memplugin
+        |import scala.tools.nsc.Global
+        |import scala.tools.nsc.plugins.{Plugin, PluginComponent}
+        |class InMemory(val global: Global) extends Plugin {
+        |  val name = "inmemory"
+        |  val description = "records that it was loaded"
+        |  val components: List[PluginComponent] = Nil
+        |  override def init(options: List[String], error: String => Unit): Boolean = {
+        |    System.setProperty("FileProviderTest.plugin", options.mkString(","))
+        |    true
+        |  }
+        |}
+        |""".stripMargin,
+      Map("scalac-plugin.xml" -> "<plugin><name>inmemory</name><classname>memplugin.InMemory</classname></plugin>")))
+    val use = new MemoryFile("/memory/Use.scala", "object Use".getBytes)
+    val files = List(plugin, use)
+    val pathFactory = new FileProviderPathFactory(path => files.find(_.id == path).orNull)
+    val manager = new DefaultCacheManager(deferCloseMillis = -1)
+    System.clearProperty("FileProviderTest.plugin")
+    try {
+      assertTrue(compile(out, List(use.id), Nil, pathFactory, manager, { settings =>
+        settings.plugin.value = List(plugin.id)
+        settings.pluginOptions.value = List("inmemory:ran")
+      }))
+      assertEquals("ran", System.getProperty("FileProviderTest.plugin"))
+    } finally {
+      System.clearProperty("FileProviderTest.plugin")
+      manager.close()
+    }
   }
 }

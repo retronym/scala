@@ -82,7 +82,10 @@ object ClassPathFactory {
     case vd: VirtualDirectory => VirtualDirectoryClassPath(vd)
     case archive: InMemoryArchive =>
       val release = settings.releaseValue
-      def load() = new InMemoryClassPath(VirtualDirectoryClassPath(archive.load(release)))
+      def load() = new InMemoryClassPath(new VirtualDirectoryClassPath(archive.load(release)) {
+        // For the macro class loader, which reads the class path by its URLs.
+        override def asURLs: Seq[java.net.URL] = Seq(archive.classLoaderURL)
+      })
       if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
       else closeableRegistry.acquire(CacheManager.ClasspathJar, CacheKey(release), archive.inputFile :: Nil)(load()).classPath
     case _ =>

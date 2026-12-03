@@ -12,7 +12,8 @@
 
 package scala.tools.nsc.classpath
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, FileNotFoundException, InputStream}
+import java.net.{URL, URLConnection, URLStreamHandler}
 import java.util.jar.{Attributes, Manifest}
 import java.util.zip.ZipInputStream
 
@@ -53,6 +54,28 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
 
   private lazy val unversioned = load(None)
 
+  /** Where a `java.net.URLClassLoader` finds the contents, as it would see those of the JAR on disk:
+   *  with the entries of a multi-release JAR that apply to the running JVM.
+   */
+  lazy val classLoaderURL: URL = {
+    lazy val contents = load(Some(Runtime.version.feature.toString))
+    val root = "/" + path.stripPrefix("/") + "!/"
+    val handler = new URLStreamHandler {
+      def openConnection(url: URL): URLConnection = new Connection(InMemoryArchive.this, url) {
+        private lazy val entry = url.getPath.stripPrefix(root).split('/').filter(_.nonEmpty).foldLeft[AbstractFile](contents) {
+          (dir, name) => if (dir == null || !dir.isDirectory) null else dir.lookupName(name, directory = false) match {
+            case null => dir.lookupName(name, directory = true)
+            case file => file
+          }
+        }
+        def connect(): Unit = if (entry == null || entry.isDirectory) throw new FileNotFoundException(url.toString)
+        override def getInputStream: InputStream = { connect(); entry.input }
+        override def getContentLength: Int = { connect(); entry.sizeOption.getOrElse(-1) }
+      }
+    }
+    newURL(root, handler)
+  }
+
   def name: String = path.substring(path.lastIndexOf('/') + 1)
   def path: String = inputFile.id
   def absolute: AbstractFile = this
@@ -71,6 +94,21 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
 }
 
 object InMemoryArchive {
+  private final val Protocol = "scala-in-memory"
+
+  private abstract class Connection(val archive: InMemoryArchive, url: URL) extends URLConnection(url)
+
+  /** The archive that the entry of a class loader's class path reads, if it is one that is not on disk. */
+  def ofClassLoaderURL(url: URL): Option[InMemoryArchive] =
+    if (url.getProtocol != Protocol) None
+    else url.openConnection() match {
+      case connection: Connection => Some(connection.archive)
+      case _                      => None
+    }
+
+  @annotation.nowarn("cat=deprecation") // The replacement, `URL.of`, came with JDK 20.
+  private def newURL(file: String, handler: URLStreamHandler): URL = new URL(Protocol, null, -1, file, handler)
+
   private val VersionsPrefix = "META-INF/versions/"
 
   private[nsc] def readAll(in: InputStream): Array[Byte] = {
