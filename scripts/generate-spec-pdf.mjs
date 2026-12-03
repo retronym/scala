@@ -3,6 +3,7 @@
 // Each page is loaded so that its scripts typeset the maths and highlight the code, and its
 // rendered content is copied into one document: the title page, a table of contents, then the
 // chapters. Chrome prints that document with page numbers in the footer and a PDF outline.
+// The page numbers in the table of contents are read from the outline of a first print.
 //
 // Only Node's built-in modules are used. Chrome is driven over its DevTools protocol on a pipe.
 //
@@ -103,7 +104,9 @@ function extract(prefix) {
     if (href.startsWith("#")) a.setAttribute("href", "#" + qualify(href.slice(1)));
     else if (m) a.setAttribute("href", "#c" + m[1] + (m[2] ? "-" + m[2] : ""));
   }
-  const headings = [...main.querySelectorAll("h1, h2")].map(h => ({ level: +h.tagName[1], id: h.id, text: h.textContent.trim() }));
+  // numbering.css numbers examples separately from subsections
+  const headings = [...main.querySelectorAll("h1, h2, h3")].filter(h => !(h.tagName === "H3" && h.id.includes("example")))
+    .map(h => ({ level: +h.tagName[1], id: h.id, text: h.textContent.trim() }));
   return {
     html: main.innerHTML,
     numberingCss: [...document.querySelectorAll("head style")].map(s => s.textContent).join("\n"),
@@ -120,13 +123,55 @@ const escapeHtml = s => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", 
 
 function tableOfContents(chapters) {
   const items = chapters.map(({ number, headings }) => {
-    let section = 0;
-    const entries = headings.map(h => h.level === 1
-      ? `<li class="toc-1"><a href="#${h.id}">${number} ${escapeHtml(h.text)}</a></li>`
-      : `<li class="toc-2"><a href="#${h.id}">${number}.${++section} ${escapeHtml(h.text)}</a></li>`);
+    let section = 0, subsection = 0;
+    const entries = headings.map(h => {
+      const n = h.level === 1 ? `${number}`
+        : h.level === 2 ? (subsection = 0, `${number}.${++section}`)
+        : `${number}.${section}.${++subsection}`;
+      // the page number is filled in after a first print; the placeholder keeps the layout
+      return `<li class="toc-${h.level}"><a href="#${h.id}"><span>${n} ${escapeHtml(h.text)}</span><span class="toc-page" data-id="${h.id}">000</span></a></li>`;
+    });
     return entries.join("\n");
   });
   return `<section id="spec-toc"><h1 class="no-numbering">Table of Contents</h1><ol>\n${items.join("\n")}\n</ol></section>`;
+}
+
+// --- the page of each entry of the outline of a PDF that Chrome printed, in document order.
+// Chrome writes the outline and page tree as plain objects, without object streams.
+
+function decodePdfString(s) {
+  let bytes;
+  if (s.startsWith("<")) bytes = Buffer.from(s.slice(1, -1).replace(/\s/g, ""), "hex");
+  else bytes = Buffer.from(s.slice(1, -1).replace(/\\([0-7]{1,3}|.)/gs, (_, e) =>
+    /^[0-7]/.test(e) ? String.fromCharCode(parseInt(e, 8)) : ({ n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" })[e] ?? e), "latin1");
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return Buffer.from(bytes.subarray(2)).swap16().toString("utf16le");
+  return bytes.toString("latin1");
+}
+
+function outlinePages(pdf) {
+  const objects = new Map();
+  for (const m of pdf.toString("latin1").matchAll(/(\d+) 0 obj\b([\s\S]*?)\bendobj/g)) objects.set(+m[1], m[2]);
+  const ref = (body, key) => { const m = body?.match(new RegExp(`/${key}\\s*(\\d+) 0 R`)); return m ? +m[1] : undefined; };
+  const catalog = [...objects.values()].find(b => /\/Type\s*\/Catalog\b/.test(b));
+  const pageNumbers = new Map();
+  const walkPages = n => {
+    const body = objects.get(n);
+    if (/\/Type\s*\/Pages\b/.test(body)) for (const k of body.match(/\/Kids\s*\[([^\]]*)\]/)[1].matchAll(/(\d+) 0 R/g)) walkPages(+k[1]);
+    else pageNumbers.set(n, pageNumbers.size + 1);
+  };
+  walkPages(ref(catalog, "Pages"));
+  const entries = [];
+  const walkOutline = n => {
+    for (; n !== undefined; n = ref(objects.get(n), "Next")) {
+      const body = objects.get(n);
+      const title = body.match(/\/Title\s*(\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>)/);
+      const dest = body.match(/\/Dest\s*\[\s*(\d+) 0 R/);
+      entries.push({ title: title ? decodePdfString(title[1]) : "", page: dest && pageNumbers.get(+dest[1]) });
+      walkOutline(ref(body, "First"));
+    }
+  };
+  walkOutline(ref(objects.get(ref(catalog, "Outlines")), "First"));
+  return entries;
 }
 
 const cdp = launchChrome();
@@ -161,7 +206,8 @@ ${chapters.map(c => scopeCss(c.numberingCss, `#c${String(c.number).padStart(2, "
 #spec-toc li { border-bottom: 1px dashed rgb(200, 200, 200); margin: 4px 0; }
 #spec-toc .toc-1 { font-size: 18px; margin-top: 12px; }
 #spec-toc .toc-2 { font-size: 14px; padding-left: 1.5em; }
-#spec-toc a { text-decoration: none; color: black; }
+#spec-toc .toc-3 { font-size: 12px; padding-left: 3em; margin: 2px 0; }
+#spec-toc a { text-decoration: none; color: black; display: flex; justify-content: space-between; gap: 1em; }
 </style>
 </head>
 <body>
@@ -177,15 +223,37 @@ ${chapters.map(c => `<section class="spec-chapter" id="c${String(c.number).padSt
 
   await page.load(printFile, "document.readyState === 'complete'");
   const footer = `<div style="width: 100%; text-align: center; font-size: 9px; font-family: 'Luxi Sans', sans-serif;"><span class="pageNumber"></span></div>`;
-  const { data } = await page.send("Page.printToPDF", {
+  const print = async () => Buffer.from((await page.send("Page.printToPDF", {
     paperWidth: 8.27, paperHeight: 11.69, // A4
     marginTop: 0.4, marginBottom: 0.6, marginLeft: 0.4, marginRight: 0.4,
     printBackground: true,
     displayHeaderFooter: true, headerTemplate: "<span></span>", footerTemplate: footer,
     generateDocumentOutline: true,
-  });
-  const pdf = Buffer.from(data, "base64");
-  if (pdf.length === 0) throw new Error("Chrome produced an empty PDF");
+  })).data, "base64");
+
+  // Chrome's outline has one entry per rendered heading, in document order
+  const headings = await page.evaluate(() => [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")]
+    .filter(h => h.getClientRects().length > 0 && h.textContent.trim() !== "")
+    .map(h => ({ id: h.id, text: h.textContent.replace(/\s+/g, " ").trim() })));
+  const pagesOf = pdf => {
+    const outline = outlinePages(pdf);
+    // a heading with maths can appear twice over in its outline title
+    const mismatch = headings.findIndex((h, i) => !outline[i]?.title.replace(/\s+/g, " ").includes(h.text));
+    if (outline.length !== headings.length || mismatch >= 0)
+      throw new Error(`the PDF outline does not match the headings: ${outline.length} entries for ${headings.length} headings, ` +
+        `first difference at ${mismatch}: ${JSON.stringify(outline[mismatch]?.title)} for ${JSON.stringify(headings[mismatch]?.text)}`);
+    return Object.fromEntries(headings.map((h, i) => [h.id, outline[i].page]));
+  };
+
+  const first = await print();
+  const pages = pagesOf(first);
+  await page.evaluate(pages => {
+    for (const span of document.querySelectorAll(".toc-page")) span.textContent = pages[span.dataset.id];
+  }, pages);
+  const pdf = await print();
+  // the numbers replace placeholders of the same width, so no heading should have moved
+  const moved = Object.entries(pagesOf(pdf)).filter(([id, p]) => pages[id] !== p);
+  if (moved.length > 0) throw new Error(`headings moved between the two prints: ${moved.map(([id]) => id).join(", ")}`);
   writeFileSync(pdfFile, pdf);
   console.log(`${pdfFile}: ${pdf.length} bytes from ${chapterFiles.length} chapters`);
 } finally {
