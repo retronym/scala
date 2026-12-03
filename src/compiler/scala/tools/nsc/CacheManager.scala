@@ -12,7 +12,6 @@
 
 package scala.tools.nsc
 
-import java.nio.file.Files
 
 /** Decides how long the compiler's expensive, reusable resources live, and which compilers share them.
  *
@@ -53,9 +52,9 @@ trait CacheManager {
    *  upstream project that it will not recompile while compilers that depend on it are open. It is then
    *  responsible for no longer handing out a loader whose entries have changed.
    */
-  def isStable(classPathEntry: InputFile): Boolean = {
-    val id = classPathEntry.id
-    (id.endsWith(".jar") || id.endsWith(".zip")) && classPathEntry.path.forall(Files.isRegularFile(_))
+  def isStable(classPathEntry: InputFile): Boolean = classPathEntry.path match {
+    case Some(file) => io.Jar.isJarOrZip(file.toFile)
+    case None       => scala.reflect.io.Path.isExtensionJarOrZip(classPathEntry.id)
   }
 }
 

@@ -175,4 +175,24 @@ class FileProviderTest {
       manager.close()
     }
   }
+
+  @Test def aClassLoaderReadsAnInMemoryJarLikeOneOnDisk(): Unit = {
+    val bytes = new ByteArrayOutputStream
+    val jar = new JarOutputStream(bytes)
+    for (name <- List("plain.txt", "dir/with space.txt", "dir/caf\u00e9#1.txt")) {
+      jar.putNextEntry(new JarEntry(name))
+      jar.write(name.getBytes("UTF-8"))
+    }
+    jar.close()
+    val archive = new scala.tools.nsc.classpath.InMemoryArchive(new MemoryFile("/memory/odd name?.jar", bytes.toByteArray))
+    val loader = new java.net.URLClassLoader(Array(archive.classLoaderURL), null)
+    for (name <- List("plain.txt", "dir/with space.txt", "dir/caf\u00e9#1.txt")) {
+      val in = loader.getResourceAsStream(name)
+      assertNotNull(name, in)
+      try assertEquals(name, new String(scala.tools.nsc.classpath.InMemoryArchive.readAll(in), "UTF-8")) finally in.close()
+    }
+    assertNull(loader.getResource("missing.txt"))
+    assertNull(loader.getResource("dir"))
+    assertSame(archive, scala.tools.nsc.classpath.InMemoryArchive.ofClassLoaderURL(archive.classLoaderURL).get)
+  }
 }
