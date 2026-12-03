@@ -28,7 +28,7 @@ final class CloseableRegistry(val cacheManager: CacheManager = DefaultCacheManag
   }
 
   /** A value from the cache manager, held until this registry is closed. */
-  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[java.nio.file.Path])(create: => V): V = {
+  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile])(create: => V): V = {
     val lease = cacheManager.acquire[V](kind, key, inputs, () => create)
     registerCloseable(lease)
     lease.value

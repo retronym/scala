@@ -103,16 +103,16 @@ trait Plugins { global: Global =>
       loader
     }
     lazy val files = classpath.filterNot(_.getProtocol == "jrt").map(url => url -> AbstractFile.getURL(url))
-    lazy val paths = files.map(_._2.file.toPath)
+    lazy val paths = files.map { case (_, file) => new DiskFile(file.file.toPath) }
     if (policy == settings.CachePolicy.None.name) uncached("caching is disabled due to a policy setting")
     else if (files.exists { case (_, file) => file == null || file.file == null })
       uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, file) if file == null || file.file == null => url }.mkString(", ")}.")
     else if (policy == settings.CachePolicy.Always.name)
       // The user asked for the loader to be reused whatever happens to its files, so none is an input to validate.
-      closeableRegistry.acquire(kind, CacheKey(paths), Nil)(newLoader())
+      closeableRegistry.acquire(kind, CacheKey(paths.map(_.id)), Nil)(newLoader())
     else {
-      val unstable = files.filterNot { case (_, file) => cacheManager.isStable(file.file.toPath) }
-      if (unstable.nonEmpty) uncached(s"caching is disabled because of the following classpath elements: ${unstable.map(_._1).mkString(", ")}.")
+      val unstable = files.zip(paths).collect { case ((url, _), path) if !cacheManager.isStable(path) => url }
+      if (unstable.nonEmpty) uncached(s"caching is disabled because of the following classpath elements: ${unstable.mkString(", ")}.")
       else closeableRegistry.acquire(kind, CacheKey(()), paths)(newLoader())
     }
   }
