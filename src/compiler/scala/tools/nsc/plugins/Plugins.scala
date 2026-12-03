@@ -19,9 +19,8 @@ import java.util
 import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.Path
 import scala.tools.nsc.Reporting.WarningCategory
-import scala.tools.nsc.classpath.FileBasedCache
-import scala.tools.nsc.plugins.Plugin.pluginClassLoadersCache
-import scala.tools.nsc.typechecker.Macros
+import scala.reflect.io.AbstractFile
+import scala.tools.nsc.classpath.CacheKey
 import scala.tools.nsc.util.ClassPath
 import scala.tools.util.PathResolver.Defaults
 
@@ -85,28 +84,36 @@ trait Plugins { global: Global =>
       }
     }
 
-    cachedClassLoader(pluginClassLoadersCache, classpath.map(_.toURL), settings.YcachePluginClassLoader.value)(newLoader)
+    cachedClassLoader(CacheManager.PluginClassLoader, classpath.map(_.toURL), settings.YcachePluginClassLoader.value)(newLoader)
   }
 
   /**
-   * The classloader for `classpath`, shared with other compilers as far as `policy` allows.
+   * The classloader for `classpath`, obtained from the `CacheManager` as the given kind if `policy` allows,
+   * which by default shares it with other compilers.
    *
    * Sharing avoids repeating the classloading, static initialization and JIT warmup of
    * plugins and macros in each compiler, as measured in https://github.com/scala/scala-dev/issues/458.
    */
-  private def cachedClassLoader(cache: FileBasedCache[Unit, ScalaClassLoader.URLClassLoader], classpath: Seq[URL], policy: String,
-                                onUncacheable: String => Unit = _ => ())
+  private def cachedClassLoader(kind: String, classpath: Seq[URL], policy: String, onUncacheable: String => Unit = _ => ())
                                (newLoader: () => ScalaClassLoader.URLClassLoader): ScalaClassLoader.URLClassLoader = {
-    val disableCache = policy == settings.CachePolicy.None.name
-    val checkStamps = policy == settings.CachePolicy.LastModified.name
-    cache.checkCacheability(classpath, checkStamps, disableCache) match {
-      case Left(reason) =>
-        onUncacheable(reason)
-        val loader = newLoader()
-        closeableRegistry.registerCloseable(loader)
-        loader
-      case Right(paths) =>
-        cache.getOrCreate((), paths, newLoader, closeableRegistry, checkStamps)
+    def uncached(reason: String) = {
+      onUncacheable(reason)
+      val loader = newLoader()
+      closeableRegistry.registerCloseable(loader)
+      loader
+    }
+    lazy val files = classpath.filterNot(_.getProtocol == "jrt").map(url => url -> AbstractFile.getURL(url))
+    lazy val paths = files.map(_._2.file.toPath)
+    if (policy == settings.CachePolicy.None.name) uncached("caching is disabled due to a policy setting")
+    else if (files.exists { case (_, file) => file == null || file.file == null })
+      uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, file) if file == null || file.file == null => url }.mkString(", ")}.")
+    else if (policy == settings.CachePolicy.Always.name)
+      // The user asked for the loader to be reused whatever happens to its files, so none is an input to validate.
+      closeableRegistry.acquire(kind, CacheKey(paths), Nil)(newLoader())
+    else {
+      val unstable = files.filterNot { case (_, file) => cacheManager.isStable(file.file.toPath) }
+      if (unstable.nonEmpty) uncached(s"caching is disabled because of the following classpath elements: ${unstable.map(_._1).mkString(", ")}.")
+      else closeableRegistry.acquire(kind, CacheKey(()), paths)(newLoader())
     }
   }
 
@@ -195,7 +202,7 @@ trait Plugins { global: Global =>
       ScalaClassLoader.fromURLs(classpath, getClass.getClassLoader)
     }
 
-    cachedClassLoader(Macros.macroClassLoadersCache, classpath, settings.YcacheMacroClassLoader.value,
+    cachedClassLoader(CacheManager.MacroClassLoader, classpath, settings.YcacheMacroClassLoader.value,
       onUncacheable = msg => analyzer.macroLogVerbose(s"macro classloader: $msg."))(newLoader)
   }
 }
