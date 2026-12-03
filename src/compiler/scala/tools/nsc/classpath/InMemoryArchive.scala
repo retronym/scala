@@ -18,7 +18,7 @@ import java.util.jar.{Attributes, Manifest}
 import java.util.zip.ZipInputStream
 
 import scala.collection.mutable
-import scala.reflect.io.{AbstractFile, VirtualDirectory}
+import scala.reflect.io.{AbstractFile, VirtualDirectory, VirtualFile}
 import scala.tools.nsc.InputFile
 
 /** A JAR that is not a file on disk. Its contents are read into memory when a class path is made of it.
@@ -40,7 +40,7 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
       }
     } finally in.close()
 
-    val root = new VirtualDirectory(path, None)
+    val root = new Directory(this, path, None)
     for ((name, bytes) <- selectRelease(contents, release)) {
       val segments = name.split('/').filter(_.nonEmpty)
       if (segments.nonEmpty) {
@@ -97,6 +97,30 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
 }
 
 object InMemoryArchive {
+  /** A file in an in-memory JAR, which knows the JAR that it is in so that a dependency on it can be attributed. */
+  final class Entry(val archive: InMemoryArchive, name: String, path: String) extends VirtualFile(name, path)
+
+  // A `VirtualDirectory` whose files are `Entry`s.
+  private final class Directory(archive: InMemoryArchive, name: String, parent: Option[VirtualDirectory]) extends VirtualDirectory(name, parent) {
+    private[this] val members = mutable.LinkedHashMap.empty[String, AbstractFile]
+    override def iterator: Iterator[AbstractFile] = members.values.toList.iterator
+    override def lookupName(name: String, directory: Boolean): AbstractFile =
+      members.get(name).filter(_.isDirectory == directory).orNull
+    override def fileNamed(name: String): AbstractFile =
+      Option(lookupName(name, directory = false)).getOrElse {
+        val file = new Entry(archive, name, path + '/' + name)
+        members(name) = file
+        file
+      }
+    override def subdirectoryNamed(name: String): AbstractFile =
+      Option(lookupName(name, directory = true)).getOrElse {
+        val dir = new Directory(archive, name, Some(this))
+        members(name) = dir
+        dir
+      }
+    override def clear(): Unit = members.clear()
+  }
+
   private final val Protocol = "scala-in-memory"
 
   private abstract class Connection(val archive: InMemoryArchive, url: URL) extends URLConnection(url)
