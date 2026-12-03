@@ -19,8 +19,8 @@ import java.util
 import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.Path
 import scala.tools.nsc.Reporting.WarningCategory
-import scala.tools.nsc.plugins.Plugin.pluginClassLoadersCache
-import scala.tools.nsc.typechecker.Macros
+import scala.reflect.io.AbstractFile
+import scala.tools.nsc.classpath.{CacheKey, InMemoryArchive}
 import scala.tools.nsc.util.ClassPath
 import scala.tools.util.PathResolver.Defaults
 
@@ -66,11 +66,9 @@ trait Plugins { global: Global =>
     * @return
     */
   protected def findPluginClassLoader(classpath: Seq[Path]): ClassLoader = {
-    val policy = settings.YcachePluginClassLoader.value
-    val disableCache = policy == settings.CachePolicy.None.name
     def newLoader = () => {
       val compilerLoader = classOf[Plugin].getClassLoader
-      val urls = classpath map (_.toURL)
+      val urls = classpath map pluginURL
       new ScalaClassLoader.URLClassLoader(urls, compilerLoader) {
         // scala/bug#11666 no parent delegation for plugin.xml to avoid getting plugin.xml from parent classloader
 
@@ -86,23 +84,55 @@ trait Plugins { global: Global =>
       }
     }
 
-    // Create a class loader with the specified locations plus
-    // the loader that loaded the Scala compiler.
-    //
-    // If the class loader has already been created before and the
-    // file stamps are the same, the previous loader is returned to
-    // mitigate the cost of dynamic classloading as it has been
-    // measured in https://github.com/scala/scala-dev/issues/458.
+    cachedClassLoader(CacheManager.PluginClassLoader, classpath.map(pluginURL), settings.YcachePluginClassLoader.value)(newLoader)
+  }
 
-    val cache = pluginClassLoadersCache
-    val checkStamps = policy == settings.CachePolicy.LastModified.name
-    cache.checkCacheability(classpath.map(_.toURL), checkStamps, disableCache) match {
-      case Left(_) =>
-        val loader = newLoader()
-        closeableRegistry.registerCloseable(loader)
-        loader
-      case Right(paths) =>
-        cache.getOrCreate((), paths, newLoader, closeableRegistry, checkStamps)
+  // Where a class loader reads an entry of `-Xplugin`, which may be a JAR that the build tool holds in memory.
+  private def pluginURL(entry: Path): URL = settings.pathFactory match {
+    case _: FileProviderPathFactory =>
+      settings.pathFactory.getDirectory(entry.path) match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => entry.toURL
+      }
+    case _ => entry.toURL
+  }
+
+  /**
+   * The classloader for `classpath`, obtained from the `CacheManager` as the given kind if `policy` allows,
+   * which by default shares it with other compilers.
+   *
+   * Sharing avoids repeating the classloading, static initialization and JIT warmup of
+   * plugins and macros in each compiler, as measured in https://github.com/scala/scala-dev/issues/458.
+   */
+  private def cachedClassLoader(kind: String, classpath: Seq[URL], policy: String, onUncacheable: String => Unit = _ => ())
+                               (newLoader: () => ScalaClassLoader.URLClassLoader): ScalaClassLoader.URLClassLoader = {
+    def uncached(reason: String) = {
+      onUncacheable(reason)
+      val loader = newLoader()
+      closeableRegistry.registerCloseable(loader)
+      loader
+    }
+    // The file behind each entry: a JAR that the build tool holds in memory, or a file on disk.
+    lazy val files: Seq[(URL, Option[InputFile])] = classpath.filterNot(_.getProtocol == "jrt").map { url =>
+      url -> InMemoryArchive.ofClassLoaderURL(url).map(_.inputFile).orElse {
+        AbstractFile.getURL(url) match {
+          case null                      => None
+          case file if file.file == null => None
+          case file                      => Some(new DiskFile(file.file.toPath))
+        }
+      }
+    }
+    lazy val paths = files.map(_._2.get)
+    if (policy == settings.CachePolicy.None.name) uncached("caching is disabled due to a policy setting")
+    else if (files.exists(_._2.isEmpty))
+      uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, None) => url }.mkString(", ")}.")
+    else if (policy == settings.CachePolicy.Always.name)
+      // The user asked for the loader to be reused whatever happens to its files, so none is an input to validate.
+      closeableRegistry.acquire(kind, CacheKey(paths.map(_.id)), Nil)(newLoader())
+    else {
+      val unstable = files.zip(paths).collect { case ((url, _), path) if !cacheManager.isStable(path) => url }
+      if (unstable.nonEmpty) uncached(s"caching is disabled because of the following classpath elements: ${unstable.mkString(", ")}.")
+      else closeableRegistry.acquire(kind, CacheKey(()), paths)(newLoader())
     }
   }
 
@@ -184,25 +214,17 @@ trait Plugins { global: Global =>
       for {
         file <- ClassPath.expandPath(settings.YmacroClasspath.value, expandStar = true)
         af <- Option(settings.pathFactory.getDirectory(file))
-      } yield af.file.toURI.toURL
+      } yield af match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => af.file.toURI.toURL
+      }
     } else global.classPath.asURLs
     def newLoader: () => ScalaClassLoader.URLClassLoader = () => {
       analyzer.macroLogVerbose("macro classloader: initializing from -cp: %s".format(classpath))
       ScalaClassLoader.fromURLs(classpath, getClass.getClassLoader)
     }
 
-    val policy = settings.YcacheMacroClassLoader.value
-    val cache = Macros.macroClassLoadersCache
-    val disableCache = policy == settings.CachePolicy.None.name
-    val checkStamps = policy == settings.CachePolicy.LastModified.name
-    cache.checkCacheability(classpath, checkStamps, disableCache) match {
-      case Left(msg) =>
-        analyzer.macroLogVerbose(s"macro classloader: $msg.")
-        val loader = newLoader()
-        closeableRegistry.registerCloseable(loader)
-        loader
-      case Right(paths) =>
-        cache.getOrCreate((), paths, newLoader, closeableRegistry, checkStamps)
-    }
+    cachedClassLoader(CacheManager.MacroClassLoader, classpath, settings.YcacheMacroClassLoader.value,
+      onUncacheable = msg => analyzer.macroLogVerbose(s"macro classloader: $msg."))(newLoader)
   }
 }

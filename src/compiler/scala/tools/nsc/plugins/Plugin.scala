@@ -17,7 +17,6 @@ import java.util.jar
 import scala.collection.mutable
 import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.{AbstractFile, File, Path}
-import scala.tools.nsc.classpath.FileBasedCache
 import scala.tools.nsc.io.Jar
 import scala.util.{Failure, Success, Try}
 
@@ -110,8 +109,6 @@ abstract class Plugin {
 object Plugin {
 
   val PluginXML = "scalac-plugin.xml"
-
-  private[nsc] val pluginClassLoadersCache = new FileBasedCache[Unit, ScalaClassLoader.URLClassLoader]()
 
   type AnyClass = Class[_]
 
