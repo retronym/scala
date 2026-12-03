@@ -195,4 +195,28 @@ class FileProviderTest {
     assertNull(loader.getResource("dir"))
     assertSame(archive, scala.tools.nsc.classpath.InMemoryArchive.ofClassLoaderURL(archive.classLoaderURL).get)
   }
+
+  @Test def multiReleaseJarInMemoryReadsLikeOneOnDisk(): Unit = withTempDir { dir =>
+    val bytes = new ByteArrayOutputStream
+    val manifest = new java.util.jar.Manifest
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+    manifest.getMainAttributes.put(new java.util.jar.Attributes.Name("Multi-Release"), "true")
+    val jar = new JarOutputStream(bytes, manifest)
+    for ((name, content) <- List("a.txt" -> "base", "META-INF/versions/9/a.txt" -> "nine", "META-INF/versions/9/b.txt" -> "nine", "META-INF/versions/99/a.txt" -> "future")) {
+      jar.putNextEntry(new JarEntry(name))
+      jar.write(content.getBytes)
+    }
+    jar.close()
+    val onDisk = Files.write(dir.resolve("mr.jar"), bytes.toByteArray)
+    val inMemory = new scala.tools.nsc.classpath.InMemoryArchive(new MemoryFile("/memory/mr.jar", bytes.toByteArray))
+
+    def read(file: scala.reflect.io.AbstractFile): String = if (file == null) null else new String(file.toByteArray)
+    for (release <- List(None, Some("17"))) {
+      val reference = new scala.reflect.io.FileZipArchive(onDisk.toFile, release)
+      try
+        for (name <- List("a.txt", "b.txt"))
+          assertEquals(s"$name with release $release", read(reference.iterator.find(_.name == name).orNull), read(inMemory.load(release).lookupName(name, directory = false)))
+      finally reference.close()
+    }
+  }
 }

@@ -167,7 +167,8 @@ object InMemoryArchive {
         version <- rest.substring(0, slash).toIntOption
         if version <= target
       } yield (version, rest.substring(slash + 1), bytes)
-      for ((_, name, bytes) <- applicable.sortBy(_._1)) result(name) = bytes
+      // Like the reader of a JAR on disk, which lists the unversioned entries and reads the version that applies.
+      for ((_, name, bytes) <- applicable.sortBy(_._1) if base.contains(name)) result(name) = bytes
       result
     }
   }
