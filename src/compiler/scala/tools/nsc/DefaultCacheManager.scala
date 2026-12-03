@@ -13,8 +13,7 @@
 package scala.tools.nsc
 
 import java.io.Closeable
-import java.nio.file.{Files, NoSuchFileException, Path}
-import java.nio.file.attribute.{BasicFileAttributes, FileTime}
+import java.nio.file.Path
 import java.util.{Timer, TimerTask}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -27,27 +26,25 @@ import scala.util.control.NonFatal
  *                           Zero closes it at once. A negative value keeps it until `releaseUnused`,
  *                           `invalidate` or `close` is called, which suits a build tool that knows when
  *                           a build ends or a file is about to be overwritten.
- *  @param checkStamps       Whether a value is replaced when the modification time, size or identity of one of
- *                           its input files has changed. A tool whose inputs are immutable can turn this off.
+ *  @param checkStamps       Whether a value is replaced when the version of one of its input files has changed.
+ *                           A tool whose inputs are immutable can turn this off.
  */
 class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) extends CacheManager with Closeable {
   import DefaultCacheManager.timer
 
-  private case class Key(kind: String, key: AnyRef, inputs: Seq[Path])
-  private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
-  private final class Entry(val key: Key, val stamps: Seq[Stamp], val value: AutoCloseable) {
+  private case class Key(kind: String, key: AnyRef, inputs: Seq[String])
+  private final class Entry(val key: Key, val stamps: Seq[AnyRef], val value: AutoCloseable) {
     var leases = 0
     var deferredClose: TimerTask = null
   }
 
   // All state, including that of the entries, is guarded by the monitor of `entries`.
   private val entries = mutable.Map.empty[Key, Entry]
-  private val NoFileKey = new Object
 
-  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[Path], create: () => V): CacheManager.Lease[V] =
+  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] =
     entries.synchronized {
-      val k = Key(kind, key, inputs.toList)
-      val stamps = if (checkStamps) k.inputs.map(stamp) else Nil
+      val k = Key(kind, key, inputs.toList.map(_.id))
+      val stamps = if (checkStamps) inputs.toList.map(_.version) else Nil
       val entry = entries.get(k) match {
         case Some(e) if e.stamps == stamps => e
         case stale =>
@@ -61,13 +58,15 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
       new EntryLease[V](entry)
     }
 
-  /** Stops sharing every value derived from `file`, and closes those that are not leased.
+  /** Stops sharing every value derived from the file with this id, and closes those that are not leased. */
+  def invalidate(id: String): Unit = entries.synchronized {
+    entries.values.filter(_.key.inputs.contains(id)).toList.foreach(retire)
+  }
+
+  /** Stops sharing every value derived from this file on disk, and closes those that are not leased.
    *  To be called before overwriting or deleting the file.
    */
-  def invalidate(file: Path): Unit = entries.synchronized {
-    val target = file.toAbsolutePath.normalize
-    entries.values.filter(_.key.inputs.exists(_.toAbsolutePath.normalize == target)).toList.foreach(retire)
-  }
+  def invalidate(file: Path): Unit = invalidate(new DiskFile(file).id)
 
   /** Closes every value that is not leased. */
   def releaseUnused(): Unit = entries.synchronized {
@@ -81,18 +80,6 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
 
   /** The number of values available for sharing. */
   def size: Int = entries.synchronized(entries.size)
-
-  private def stamp(path: Path): Stamp =
-    try {
-      val attrs = Files.readAttributes(path, classOf[BasicFileAttributes])
-      // The file key is only null on some platforms, where the other attributes have to suffice.
-      val fileKey = attrs.fileKey()
-      Stamp(attrs.lastModifiedTime(), attrs.size(), if (fileKey == null) NoFileKey else fileKey)
-    } catch {
-      case _: NoSuchFileException =>
-        // Equal to no other stamp, so that a value created from a missing file is never reused.
-        Stamp(FileTime.fromMillis(0), -1, new Object)
-    }
 
   private final class EntryLease[V](entry: Entry) extends CacheManager.Lease[V] {
     private[this] val ended = new AtomicBoolean(false)

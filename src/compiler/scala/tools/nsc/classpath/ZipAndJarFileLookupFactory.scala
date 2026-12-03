@@ -18,7 +18,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.reflect.io.{AbstractFile, FileZipArchive, ManifestResources}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
-import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
 
@@ -35,11 +35,12 @@ sealed trait ZipAndJarFileLookupFactory {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
     val release = settings.releaseValue
     if (disabled || !Jar.isJarOrZip(zipFile.file)) {
+      // Includes a JAR without a file, which `ClassPathFactory` handles unless it is a `ManifestResources`.
       val result = createForZipFile(zipFile, release)
       closeableRegistry.registerCloseable(result)
       result
     } else
-      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), zipFile.file.toPath :: Nil)(createForZipFile(zipFile, release))
+      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), new DiskFile(zipFile.file.toPath) :: Nil)(createForZipFile(zipFile, release))
   }
 
   protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable

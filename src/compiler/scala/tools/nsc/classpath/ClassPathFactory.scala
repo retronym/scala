@@ -13,7 +13,7 @@
 package scala.tools.nsc.classpath
 
 import scala.reflect.io.{AbstractFile, VirtualDirectory}
-import scala.tools.nsc.{CloseableRegistry, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
 import FileUtils.AbstractFileOps
 import scala.tools.nsc.util.ClassPath, ClassPath.{expandDir, expandPath}
 
@@ -73,8 +73,18 @@ class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry 
 }
 
 object ClassPathFactory {
+  // The classes of a JAR held in memory, as a value that a `CacheManager` can hold. There is nothing to close.
+  private final class InMemoryClassPath(val classPath: ClassPath) extends AutoCloseable {
+    def close(): Unit = ()
+  }
+
   def newClassPath(file: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry = new CloseableRegistry): ClassPath = file match {
     case vd: VirtualDirectory => VirtualDirectoryClassPath(vd)
+    case archive: InMemoryArchive =>
+      val release = settings.releaseValue
+      def load() = new InMemoryClassPath(VirtualDirectoryClassPath(archive.load(release)))
+      if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
+      else closeableRegistry.acquire(CacheManager.ClasspathJar, CacheKey(release), archive.inputFile :: Nil)(load()).classPath
     case _ =>
       if (file.isJarOrZip)
         ZipAndJarClassPathFactory.create(file, settings, closeableRegistry)

@@ -27,7 +27,7 @@ class DefaultCacheManagerTest {
     Files.setLastModifiedTime(f, FileTime.fromMillis(Files.getLastModifiedTime(f).toMillis + 5000))
 
   private implicit class Ops(manager: DefaultCacheManager) {
-    def get(f: Path, key: String = "") = manager.acquire[Value](Kind, key, f :: Nil, () => new Value)
+    def get(f: Path, key: String = "") = manager.acquire[Value](Kind, key, new DiskFile(f) :: Nil, () => new Value)
   }
 
   @Test def sharedWhileLeasedThenClosedAndEvicted(): Unit = withFile { f =>
@@ -75,7 +75,7 @@ class DefaultCacheManagerTest {
     val release17 = manager.get(f, "17").value
     assertNotSame(release17, manager.get(f, "21").value)
     assertSame(release17, manager.get(f, "17").value)
-    assertNotSame(release17, manager.acquire[Value]("other", "17", f :: Nil, () => new Value).value)
+    assertNotSame(release17, manager.acquire[Value]("other", "17", new DiskFile(f) :: Nil, () => new Value).value)
   }
 
   @Test def keptUntilTheToolReleasesIt(): Unit = withFile { f =>
@@ -129,7 +129,7 @@ class DefaultCacheManagerTest {
   @Test def globalLeasesItsClasspathFromItsManager(): Unit = {
     val acquired = ListBuffer.empty[String]
     val manager = new DefaultCacheManager(deferCloseMillis = -1) {
-      override def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[Path], create: () => V): CacheManager.Lease[V] = {
+      override def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] = {
         acquired += kind
         super.acquire(kind, key, inputs, create)
       }

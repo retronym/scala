@@ -1,0 +1,109 @@
+/*
+ * Scala (https://www.scala-lang.org)
+ *
+ * Copyright EPFL and Lightbend, Inc. dba Akka
+ *
+ * Licensed under Apache License 2.0
+ * (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package scala.tools.nsc.classpath
+
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
+import java.util.jar.{Attributes, Manifest}
+import java.util.zip.ZipInputStream
+
+import scala.collection.mutable
+import scala.reflect.io.{AbstractFile, VirtualDirectory}
+import scala.tools.nsc.InputFile
+
+/** A JAR that is not a file on disk. Its contents are read into memory when a class path is made of it.
+ *
+ *  @param inputFile Where the bytes come from, and what identifies them to the `CacheManager`.
+ */
+final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
+  import InMemoryArchive._
+
+  /** The contents as seen under `-release`, which selects the entries of a multi-release JAR. */
+  def load(release: Option[String]): VirtualDirectory = {
+    val contents = mutable.LinkedHashMap.empty[String, Array[Byte]]
+    val in = new ZipInputStream(inputFile.open())
+    try {
+      var entry = in.getNextEntry
+      while (entry != null) {
+        if (!entry.isDirectory) contents(entry.getName) = readAll(in)
+        entry = in.getNextEntry
+      }
+    } finally in.close()
+
+    val root = new VirtualDirectory(path, None)
+    for ((name, bytes) <- selectRelease(contents, release)) {
+      val segments = name.split('/').filter(_.nonEmpty)
+      if (segments.nonEmpty) {
+        val dir = segments.init.foldLeft[AbstractFile](root)(_.subdirectoryNamed(_))
+        val out = dir.fileNamed(segments.last).output
+        try out.write(bytes) finally out.close()
+      }
+    }
+    root
+  }
+
+  private lazy val unversioned = load(None)
+
+  def name: String = path.substring(path.lastIndexOf('/') + 1)
+  def path: String = inputFile.id
+  def absolute: AbstractFile = this
+  def container: AbstractFile = unsupported()
+  def file: java.io.File = null
+  def create(): Unit = unsupported()
+  def delete(): Unit = unsupported()
+  def isDirectory: Boolean = true
+  override def isVirtual: Boolean = true
+  def lastModified: Long = 0
+  def input: InputStream = inputFile.open()
+  def output: java.io.OutputStream = unsupported()
+  def iterator: Iterator[AbstractFile] = unversioned.iterator
+  def lookupName(name: String, directory: Boolean): AbstractFile = unversioned.lookupName(name, directory)
+  def lookupNameUnchecked(name: String, directory: Boolean): AbstractFile = unsupported()
+}
+
+object InMemoryArchive {
+  private val VersionsPrefix = "META-INF/versions/"
+
+  private[nsc] def readAll(in: InputStream): Array[Byte] = {
+    val out = new ByteArrayOutputStream
+    val buffer = new Array[Byte](8192)
+    var read = in.read(buffer)
+    while (read >= 0) {
+      out.write(buffer, 0, read)
+      read = in.read(buffer)
+    }
+    out.toByteArray
+  }
+
+  // What `java.util.jar.JarFile` shows of a multi-release JAR for a given release.
+  private def selectRelease(contents: collection.Map[String, Array[Byte]], release: Option[String]): collection.Map[String, Array[Byte]] = {
+    def isMultiRelease = contents.get("META-INF/MANIFEST.MF").exists { bytes =>
+      "true".equalsIgnoreCase(new Manifest(new ByteArrayInputStream(bytes)).getMainAttributes.getValue(new Attributes.Name("Multi-Release")))
+    }
+    val (versioned, base) = contents.partition(_._1.startsWith(VersionsPrefix))
+    if (release.isEmpty || versioned.isEmpty || !isMultiRelease) base
+    else {
+      val target = release.get.toInt
+      val result = mutable.LinkedHashMap.empty[String, Array[Byte]] ++= base
+      val applicable = for {
+        (name, bytes) <- versioned.toList
+        rest = name.stripPrefix(VersionsPrefix)
+        slash = rest.indexOf('/')
+        if slash > 0
+        version <- rest.substring(0, slash).toIntOption
+        if version <= target
+      } yield (version, rest.substring(slash + 1), bytes)
+      for ((_, name, bytes) <- applicable.sortBy(_._1)) result(name) = bytes
+      result
+    }
+  }
+}

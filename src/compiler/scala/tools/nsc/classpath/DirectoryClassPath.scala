@@ -20,7 +20,7 @@ import java.util.Collections
 import scala.jdk.CollectionConverters._
 import scala.reflect.internal.JDK9Reflectors
 import scala.reflect.io.{AbstractFile, PlainFile, PlainNioFile}
-import scala.tools.nsc.{CacheManager, CloseableRegistry}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile}
 import scala.tools.nsc.classpath.PackageNameUtils.{packageContains, separatePkgAndClassNames}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation, EfficientClassPath}
 import scala.util.Properties.{isJavaAtLeast, javaHome}
@@ -169,7 +169,7 @@ object JrtClassPath {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
       else {
-        val classPath = closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(v), ctSym :: Nil)(new CtSymClassPath(ctSym, v.toInt))
+        val classPath = closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(v), new DiskFile(ctSym) :: Nil)(new CtSymClassPath(ctSym, v.toInt))
         List(classPath)
       }
     } catch {

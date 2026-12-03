@@ -12,7 +12,7 @@
 
 package scala.tools.nsc
 
-import java.nio.file.{Files, Path}
+import java.nio.file.Files
 
 /** Decides how long the compiler's expensive, reusable resources live, and which compilers share them.
  *
@@ -38,23 +38,24 @@ trait CacheManager {
    *
    *  @param kind   One of the constants of the companion, or a kind added by a later compiler.
    *  @param key    Distinguishes values of one kind derived from the same inputs. Has value equality.
-   *  @param inputs The files whose state decides whether the value is still valid, in an order that is
-   *                part of its identity. Empty if the user asked for the value to be reused regardless.
+   *  @param inputs The files whose ids identify the value and whose versions tell whether it is still valid,
+   *                in an order that is part of its identity. Empty if the user asked for the value to be
+   *                reused regardless.
    *  @param create Creates the value. Called at most once.
    */
-  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[Path], create: () => V): CacheManager.Lease[V]
+  def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V]
 
   /** Whether a class path entry may be part of a class loader that is shared between compilers
-   *  for as long as its attributes are unchanged.
+   *  for as long as its version is unchanged.
    *
-   *  By default only JAR files are stable, as the contents of a directory can change without its
-   *  attributes changing. A tool that knows more can say so, for example for the class directory of an
+   *  By default only JARs are stable, as the contents of a directory can change without its
+   *  version changing. A tool that knows more can say so, for example for the class directory of an
    *  upstream project that it will not recompile while compilers that depend on it are open. It is then
    *  responsible for no longer handing out a loader whose entries have changed.
    */
-  def isStable(classPathEntry: Path): Boolean = {
-    val name = classPathEntry.getFileName
-    name != null && (name.toString.endsWith(".jar") || name.toString.endsWith(".zip")) && Files.isRegularFile(classPathEntry)
+  def isStable(classPathEntry: InputFile): Boolean = {
+    val id = classPathEntry.id
+    (id.endsWith(".jar") || id.endsWith(".zip")) && classPathEntry.path.forall(Files.isRegularFile(_))
   }
 }
 
