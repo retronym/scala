@@ -18,7 +18,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.reflect.io.{AbstractFile, FileZipArchive, ManifestResources}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
-import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, FileProviderPathFactory, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
 
@@ -40,7 +40,13 @@ sealed trait ZipAndJarFileLookupFactory {
       closeableRegistry.registerCloseable(result)
       result
     } else
-      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), new DiskFile(zipFile.file.toPath) :: Nil)(createForZipFile(zipFile, release))
+    {
+      val input = settings.pathFactory match {
+        case files: FileProviderPathFactory => files.inputFile(zipFile.file.toPath)
+        case _                              => new DiskFile(zipFile.file.toPath)
+      }
+      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), input :: Nil)(createForZipFile(zipFile, release))
+    }
   }
 
   protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable

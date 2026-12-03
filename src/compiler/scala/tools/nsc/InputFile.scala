@@ -82,11 +82,22 @@ object DiskFile {
 
 /** Resolves the paths given to the compiler through a `FileProvider`, and through `fallback` for those it does not claim. */
 final class FileProviderPathFactory(provider: FileProvider, fallback: PathFactory = DefaultPathFactory) extends PathFactory {
+  // The file that the provider gave for each file on disk, by its path, for the versions it supplies.
+  private[this] val onDiskFiles = new java.util.concurrent.ConcurrentHashMap[Path, InputFile]
+
+  /** The file to give the `CacheManager` as the input read from `path`. */
+  def inputFile(path: Path): InputFile = onDiskFiles.get(path.toAbsolutePath.normalize) match {
+    case null => new DiskFile(path)
+    case file => file
+  }
+
   override def getDirectory(path: String): AbstractFile = provider.resolve(path) match {
     case null => fallback.getDirectory(path)
     case file => file.path match {
-      case Some(onDisk) => fallback.getDirectory(onDisk.toString)
-      case None         => new InMemoryArchive(file)
+      case Some(onDisk) =>
+        onDiskFiles.put(onDisk.toAbsolutePath.normalize, file)
+        fallback.getDirectory(onDisk.toString)
+      case None => new InMemoryArchive(file)
     }
   }
 
