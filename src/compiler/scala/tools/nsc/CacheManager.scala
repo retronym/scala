@@ -39,7 +39,7 @@ trait CacheManager {
    *  @param key    Distinguishes values of one kind derived from the same inputs. Has value equality.
    *  @param inputs The files whose ids identify the value and whose versions tell whether it is still valid,
    *                in an order that is part of its identity. Empty if the user asked for the value to be
-   *                reused regardless.
+   *                reused regardless. Such a value has no file to be invalidated by.
    *  @param create Creates the value. Called at most once.
    */
   def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V]
