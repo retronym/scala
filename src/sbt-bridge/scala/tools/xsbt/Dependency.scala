@@ -166,6 +166,9 @@ final class Dependency(val global: CallbackGlobal) extends LocateClassFile with 
               if (!ignore)
                 binaryDependency(zip.file.toPath, binaryClassName)
             }
+          case entry: scala.tools.nsc.classpath.InMemoryArchive.Entry =>
+            // The dependency comes from a JAR that Zinc holds in memory, known to it by this path
+            binaryDependency(java.nio.file.Paths.get(entry.archive.path), binaryClassName)
           case pf: ZincCompat.PlainNioFile =>
             // The dependency comes from a class file
             binaryDependency(ZincCompat.unwrapPlainNioFile(pf), binaryClassName)

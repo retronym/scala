@@ -17,6 +17,7 @@ package xsbt
 
 import java.io.PrintWriter
 import xsbti.compile.Output
+import scala.tools.nsc.CacheManager
 import scala.tools.nsc.Global
 import scala.tools.nsc.Settings
 import scala.tools.nsc.interpreter.shell.ReplReporterImpl
@@ -48,6 +49,6 @@ trait ZincGlobalCompat {
 }
 
 private trait CachedCompilerCompat { self: CachedCompiler0 =>
-  def newCompiler(settings: Settings, reporter: DelegatingReporter, output: Output): ZincCompiler =
-    new ZincCompiler(settings, reporter, output)
+  def newCompiler(settings: Settings, reporter: DelegatingReporter, output: Output, cacheManager: CacheManager): ZincCompiler =
+    new ZincCompiler(settings, reporter, output, cacheManager)
 }
