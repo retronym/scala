@@ -366,13 +366,12 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YclasspathFileManager = ChoiceSetting(
     name    = "-Yclasspath-file-manager",
     helpArg = "mode",
-    descr   = "Look up classes through a javax.tools.JavaFileManager, as javac does, instead of the compiler's own handling of JARs and directories.",
-    choices = List("off", "classpath", "all"),
+    descr   = "Look up the classes of the classpath through a javax.tools.JavaFileManager, as javac does, instead of the compiler's own handling of JARs and directories.",
+    choices = List("off", "classpath"),
     default = "off",
     choicesHelp = List(
       "Use the compiler's own classpath implementation.",
-      "Use a file manager for the classpath and sourcepath.",
-      "Also take the classes of the JDK and, under -Yjpms, of the module path from javac (Java 18 and later), which is given -release, -system and the module options."))
+      "Use a file manager for the classpath and sourcepath."))
   // Zinc adds YdisableFlatCpCaching automatically for straight-to-JAR compilation, this is a way to override that choice.
   val YforceFlatCpCaching  = BooleanSetting    ("-Yforce-flat-cp-cache", "Force caching flat classpath representation of classpath elements from jars across compiler instances. Has precedence over: " + YdisableFlatCpCaching.name).internalOnly()
   val YcachePluginClassLoader  = CachePolicy.setting("plugin", "compiler plugins")

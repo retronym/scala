@@ -51,10 +51,8 @@ import com.sun.source.util.JavacTask
  *  @param urls        Where the module path and the patches are, for class loaders of macros.
  */
 final class JavacPlatformClassPath(options: List[String], fileManager: Option[JavaFileManager], urls: Seq[URL] = Nil) extends ClassPath with NoSourcePaths with Closeable {
-  import JavacPlatformClassPath._
-
   private[this] val compiler = ToolProvider.getSystemJavaCompiler match {
-    case null => throw new FatalError("-Yclasspath-file-manager needs the Java compiler (module jdk.compiler) at run time")
+    case null => throw new FatalError("The compiler needs the Java compiler (module jdk.compiler) at run time, to find the classes of the JDK")
     case c => c
   }
   private[this] val ownFileManager = if (fileManager.isEmpty) compiler.getStandardFileManager(null, null, null) else null
@@ -111,7 +109,7 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       })
       new archive.Member(path.toString.stripPrefix("/"), () => obj.openInputStream(), () => obj.getLastModified, () => Files.size(path).toInt)
     }
-    // A class of the JDK image or of `ct.sym`, as `JrtClassPath` and `CtSymClassPath` give it.
+    // A class of the JDK image or of `ct.sym`.
     else new PlainNioFile(path)
   }
 
@@ -379,12 +377,26 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
 }
 
 object JavacPlatformClassPath {
-  /** Whether javac can stand in for `JrtClassPath` and `CtSymClassPath` under these settings.
-   *  Before Java 9 the platform has no modules to ask for packages, and `-Yrelease` has no
-   *  counterpart in javac.
+  /** The classes of the platform: the JDK and, under `-Yjpms`, the module path.
+   *
+   *  A release before Java SE 9 has no modules for javac to say the packages of, and is read from `ct.sym`.
+   *  `-Yrelease` adds packages of the running JDK to those of an older release.
    */
-  def isSupported(settings: Settings): Boolean =
-    settings.releaseValue.forall(_.toInt >= 9) && settings.unsafe.valueSetByUser.isEmpty
+  def platform(settings: Settings, supplied: Option[JavaFileManager], registry: CloseableRegistry): List[ClassPath] = {
+    val older = settings.releaseValue.filter(_.toInt < Runtime.version().feature())
+    val ofRelease = older match {
+      case Some(release) if release.toInt < 9 => CtSymClassPath(release, registry)
+      case _                                  => List(create(settings, supplied, registry))
+    }
+    val unsafe = settings.unsafe.valueSetByUser.getOrElse(Nil)
+    if (older.isEmpty || unsafe.isEmpty) ofRelease
+    else {
+      val running = registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac", AllSystem)), Nil)(new JavacPlatformClassPath(AllSystem, None))
+      ofRelease :+ new FilteringClassPath(running, unsafe: _*)
+    }
+  }
+
+  private val AllSystem = List("--add-modules", "ALL-SYSTEM")
 
   /** The options that javac is given: `-release`, `-system` and, under `-Yjpms`, the options that say which modules
    *  are observable.
@@ -394,12 +406,7 @@ object JavacPlatformClassPath {
    *  compiler does not restrict what is read at all. `--add-exports` and `--add-reads` change what may be
    *  accessed, not what is found, and are likewise left to the `ModuleTable`.
    */
-  def options(settings: Settings): List[String] = options(settings, allObservable = true)
-
-  /** @param allObservable Make every observable module a root. Otherwise the roots are those of javac for code in the
-   *                       unnamed module, and those of `--add-modules`.
-   */
-  def options(settings: Settings, allObservable: Boolean): List[String] = {
+  def options(settings: Settings): List[String] = {
     def option(name: String, value: String) = if (value.isEmpty) Nil else List(name, value)
     val jpms = settings.Yjpms.value
     settings.releaseValue.filter(_.toInt != Runtime.version().feature()).toList.flatMap(List("--release", _)) :::
@@ -409,9 +416,7 @@ object JavacPlatformClassPath {
          option("--upgrade-module-path", settings.upgradeModulePath.value) :::
          option("--limit-modules", settings.limitModules.value.mkString(",")) :::
          settings.patchModule.value.flatMap(option("--patch-module", _))) :::
-      (if (allObservable) List("--add-modules", if (jpms && settings.modulePath.value.nonEmpty) "ALL-SYSTEM,ALL-MODULE-PATH" else "ALL-SYSTEM")
-       else if (jpms) option("--add-modules", settings.addModules.value.mkString(","))
-       else Nil)
+      List("--add-modules", if (jpms && settings.modulePath.value.nonEmpty) "ALL-SYSTEM,ALL-MODULE-PATH" else "ALL-SYSTEM")
   }
 
   /** The files that the options name, if a change to any of them can be told from its attributes. */

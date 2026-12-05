@@ -25,12 +25,9 @@ import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
 
 /** The class path under `-Yjpms`.
  *
- *  Each entry is tagged with the module its classes belong to: the system modules by their `jrt:/modules/<name>`
- *  path, module path entries by their (explicit or automatic) module name, and `--patch-module` directories by the
- *  module they patch, ahead of that module's own classes. Class path entries are in the unnamed module.
- *
- *  With `-Yclasspath-file-manager:all` the system modules, the module path and the patches are instead those that
- *  javac finds for the same options (`JavacPlatformClassPath`), which tags its classes itself.
+ *  The classes of the system modules, of the module path and of `--patch-module` are those that javac finds
+ *  (`JavacPlatformClassPath`), each tagged with its module. Class path entries are in the unnamed module, except
+ *  the output directory, whose classes belong to the module being compiled.
  *
  *  Lookup is flat: a class is found in the first entry that contains it, whether or not the accessing module
  *  can read the module of that entry. Accessibility is checked afterwards against the module graph, which is
@@ -60,37 +57,8 @@ final class ModulePathClassPath private (underlying: AggregateClassPath, resolve
 
 object ModulePathClassPath {
   /** @param containers the ordinary class path of the compilation: the system classes, class path and source path */
-  def apply(settings: Settings, containers: Seq[ClassPath], classPathFactory: ClassPathFactory): ModulePathClassPath = {
-    def tagged(module: String)(cps: Seq[ClassPath]): Seq[ClassPath] = cps.map(new ModuleTaggedClassPath(_, s"module $module", _ => module))
-
-    val javac = containers.collectFirst { case j: JavacPlatformClassPath => j }
+  def apply(settings: Settings, containers: Seq[ClassPath]): ModulePathClassPath = {
     val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
-
-    // The system modules, for resolution. The classes come from the JrtClassPath or CtSymClassPath in `containers`,
-    // or both come from javac: the modules it observes, less those of the module path, whose own descriptors say
-    // which of them are automatic.
-    val currentRelease = Runtime.version.feature
-    val systemFinder = settings.releaseValue.map(_.toInt).filter(_ < currentRelease) match {
-      case Some(release) if release < 9 =>
-        settings.errorFn(s"-release $release cannot be used with -Yjpms: Java SE $release has no module system")
-        ModuleFinder.ofSystem()
-      case release => javac match {
-        case Some(javac) =>
-          val onModulePath = modulePath.flatMap { p =>
-            try ModuleFinder.of(p).findAll().asScala.map(_.descriptor.name) catch { case _: FindException => Nil }
-          }.toSet
-          FixedModuleFinder.newModuleFinder((javac.moduleDescriptors -- onModulePath).values.toList.asJava)
-        case None => release match {
-          case Some(release) => SystemModules.ofRelease(release)
-          case None          => settings.systemPathValue.map(SystemModules.ofJdk).getOrElse(ModuleFinder.ofSystem())
-        }
-      }
-    }
-
-    val patches = JpmsSettings.patches(settings)
-    val patchEntries = if (javac.isDefined) Nil else patches.toSeq.flatMap { case (module, paths) => paths.flatMap(p => tagged(module)(classPathFactory.classesInPath(p))) }
-
-    // Module path elements are modules (JARs or exploded directories) or directories of modules. Earlier ones win.
     // A module path entry that is not a module, such as a jar whose automatic module name can't be derived from
     // its file name (`foo_2.13-1.0.jar`: "2" is not a Java identifier), is an error, as with javac. It is skipped
     // rather than failing the whole module path.
@@ -103,19 +71,18 @@ object ModulePathClassPath {
       }
     }
     val modulePathFinder = ModuleFinder.of(validModulePath: _*)
-    val moduleEntries = if (javac.isDefined) Nil else modulePathFinder.findAll().asScala.toSeq.sortBy(_.descriptor.name).flatMap { ref =>
-      val location = Paths.get(ref.location.get)
-      tagged(ref.descriptor.name)(classPathFactory.classesInPath(location.toString))
-    }
 
-    val (system, rest) = containers.partition {
-      case _: JrtClassPath | _: FilteringJrtClassPath | _: CtSymClassPath | _: JavacPlatformClassPath => true
-      case _                                                                                          => false
+    // The system modules, for resolution: those that javac observes, less those of the module path, whose own
+    // descriptors say which of them are automatic.
+    val systemFinder = containers.collectFirst { case j: JavacPlatformClassPath => j } match {
+      case Some(javac) =>
+        val onModulePath = modulePathFinder.findAll().asScala.map(_.descriptor.name).toSet
+        FixedModuleFinder.newModuleFinder((javac.moduleDescriptors -- onModulePath).values.toList.asJava)
+      case None =>
+        settings.releaseValue.foreach(release => settings.errorFn(s"-release $release cannot be used with -Yjpms: Java SE $release has no module system"))
+        ModuleFinder.ofSystem()
     }
-    val systemEntries = system.map {
-      case j: JavacPlatformClassPath => j
-      case cp                        => new ModuleTaggedClassPath(cp, "system modules", SystemModules.moduleOf)
-    }
+    val patches = JpmsSettings.patches(settings)
 
     // Build tools put the output directory on the class path, so that the compiler sees classes from earlier
     // (incremental) compilations. Those belong to the module being compiled, not to the unnamed module.
@@ -126,11 +93,11 @@ object ModulePathClassPath {
       case null => ""
       case f    => if (outputDirs.exists(JpmsSettings.realPath(f.toPath).startsWith(_))) ModuleTable.CurrentModule else ""
     }
-    val restEntries = rest.map { cp =>
+    val entries = containers.map { cp =>
       if (hasOutputDir(cp)) new ModuleTaggedClassPath(cp, "class output", moduleOfOutput) else cp
     }
 
-    val aggregate = AggregateClassPath((patchEntries ++ systemEntries ++ moduleEntries ++ restEntries).toIndexedSeq)
+    val aggregate = AggregateClassPath(entries.toIndexedSeq)
     val patchRoots: Seq[(Path, String)] = patches.toSeq.flatMap { case (module, paths) => paths.map(p => (Paths.get(p).toAbsolutePath.normalize, module)) }
     val patchModuleOfSource: java.util.function.Function[Path, String] = { path =>
       patchRoots.collectFirst { case (root, module) if path.startsWith(root) => module }.orNull

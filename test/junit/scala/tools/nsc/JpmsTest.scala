@@ -6,18 +6,14 @@ import java.util.jar.Attributes.Name
 import java.util.jar.Manifest
 
 import org.junit.Assert.{assertEquals, assertTrue}
-import org.junit.{After, Assume, Before, Test}
+import org.junit.{After, Before, Test}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.internal.util.SourceFile
 import scala.tools.asm.{ClassWriter, Opcodes}
 import scala.tools.nsc.reporters.StoreReporter
 
-/** Runs the JPMS tests against both class path implementations. */
-class JpmsNativeClassPathTest extends JpmsTest("off")
-class JpmsJavacClassPathTest extends JpmsTest("all")
-
-abstract class JpmsTest(classPathImpl: String) {
+class JpmsTest {
   private var fileFactory: FileFactory = _
 
   @Before def before(): Unit = {
@@ -39,7 +35,7 @@ abstract class JpmsTest(classPathImpl: String) {
   private def newGlobal(outputDir: Path, modulePath: List[Path] = Nil, extraArgs: List[String] = Nil): Global = {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     val fullModulePath = (scalaLibraryModule :: modulePath).mkString(File.pathSeparator)
-    val args = List("-Yjpms", s"-Yclasspath-file-manager:$classPathImpl", "-d", outputDir.toString, "--module-path", fullModulePath, s"--patch-module:scala.library=$libraryClasses") ++ extraArgs
+    val args = List("-Yjpms", "-d", outputDir.toString, "--module-path", fullModulePath, s"--patch-module:scala.library=$libraryClasses") ++ extraArgs
     val (ok, residual) = settings.processArguments(args, processAll = true)
     assertTrue(args.toString, ok && residual.isEmpty)
     new Global(settings, new StoreReporter(settings))
@@ -508,7 +504,7 @@ abstract class JpmsTest(classPathImpl: String) {
     assertNoErrors(compile(code :: fileFactory("module-info.java", "module p1 { requires scala.library; }") :: Nil, fileFactory.tempDir()))
     // With the library on the class path, a named module cannot read it.
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
-    settings.processArguments(List("-Yjpms", s"-Yclasspath-file-manager:$classPathImpl", "-usejavacp", "-d", fileFactory.tempDir().toString), processAll = true)
+    settings.processArguments(List("-Yjpms", "-usejavacp", "-d", fileFactory.tempDir().toString), processAll = true)
     val reporter = new StoreReporter(settings)
     val global = new Global(settings, reporter)
     new global.Run().compileSources(code :: fileFactory("module-info.java", "module p1 { }") :: Nil)

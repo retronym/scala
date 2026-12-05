@@ -13,12 +13,10 @@
 package scala.tools.nsc.classpath
 
 import java.io.{Closeable, File}
-import java.net.{URI, URL}
+import java.net.URL
 import java.nio.file._
-import java.util.Collections
 
 import scala.jdk.CollectionConverters._
-import scala.reflect.internal.JDK9Reflectors
 import scala.reflect.io.{AbstractFile, PlainFile, PlainNioFile}
 import scala.tools.nsc.{CacheManager, CloseableRegistry}
 import scala.tools.nsc.classpath.PackageNameUtils.{packageContains, separatePkgAndClassNames}
@@ -137,60 +135,20 @@ trait JFileDirectoryLookup[FileEntryType <: ClassRepresentation] extends Directo
   def asClassPathStrings: Seq[String] = Seq(dir.getPath)
 }
 
-object JrtClassPath {
-  def apply(release: Option[String], systemPath: Option[String], unsafe: Option[List[String]], closeableRegistry: CloseableRegistry): List[ClassPath] =
-    if (!isJavaAtLeast("9")) Nil
-    else {
-      // TODO escalate errors once we're sure they are fatal
-      // I'm hesitant to do this immediately, because -release will still work for multi-release JARs
-      // even if we're running on a JRE or a non OpenJDK JDK where ct.sym is unavailable.
-      //
-      // Longer term we'd like an official API for this in the JDK
-      // Discussion: https://mail.openjdk.java.net/pipermail/compiler-dev/2018-March/thread.html#11738
-
-      val currentMajorVersion: Int = JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersion()).intValue()
-      release match {
-        case Some(version) if version.toInt < currentMajorVersion =>
-          val ct = createCt(version, closeableRegistry)
-          unsafe match {
-            case Some(pkgs) if pkgs.nonEmpty =>
-              createJrt(systemPath, closeableRegistry) match {
-                case Nil  => ct
-                case jrts => ct.appended(new FilteringJrtClassPath(jrts.head, pkgs: _*))
-              }
-            case _ => ct
-          }
-        case _ =>
-          createJrt(systemPath, closeableRegistry)
-      }
-    }
-  private def createCt(v: String, closeableRegistry: CloseableRegistry): List[ClassPath] =
+object CtSymClassPath {
+  /** The API of an older release of Java SE, as the `ct.sym` of the running JDK describes it. */
+  def apply(release: String, closeableRegistry: CloseableRegistry): List[ClassPath] =
     try {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
-      else {
-        val classPath = closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(v), ctSym :: Nil)(new CtSymClassPath(ctSym, v.toInt))
-        List(classPath)
-      }
+      else List(closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(release), ctSym :: Nil)(new CtSymClassPath(ctSym, release.toInt)))
     } catch {
       case NonFatal(_) => Nil
     }
-  private def createJrt(systemPath: Option[String], closeableRegistry: CloseableRegistry): List[JrtClassPath] =
-    try {
-      val classPath = closeableRegistry.acquire(CacheManager.JrtClasspath, CacheKey(systemPath), Nil) {
-        val fs = systemPath match {
-          case Some(javaHome) => FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome))
-          case None => FileSystems.getFileSystem(URI.create("jrt:/"))
-        }
-        new JrtClassPath(fs, systemPath.isDefined)
-      }
-      List(classPath)
-    } catch {
-      case _: ProviderNotFoundException | _: FileSystemNotFoundException => Nil
-    }
 }
 
-final class FilteringJrtClassPath(delegate: JrtClassPath, allowed: String*) extends ClassPath with NoSourcePaths {
+/** Only the given packages of a class path, and those that enclose them. */
+final class FilteringClassPath(delegate: ClassPath, allowed: String*) extends ClassPath with NoSourcePaths {
   private val allowedPackages = allowed
   private def packagePrefix(p: String, q: String) = p.startsWith(q) && (p.length == q.length || p.charAt(q.length) == '.')
   private def ok(pkg: PackageName) = pkg.dottedString.isEmpty || allowedPackages.exists(packagePrefix(_, pkg.dottedString))
@@ -201,65 +159,6 @@ final class FilteringJrtClassPath(delegate: JrtClassPath, allowed: String*) exte
   private[nsc] def hasPackage(pkg: PackageName) = ok(pkg) && delegate.hasPackage(pkg)
   private[nsc] def list(inPackage: PackageName) = if (ok(inPackage)) delegate.list(inPackage) else ClassPathEntries(Nil, Nil)
   private[nsc] def packages(inPackage: PackageName) = if (ok(inPackage)) delegate.packages(inPackage) else Nil
-}
-
-/**
-  * Implementation `ClassPath` based on the JDK 9 encapsulated runtime modules (JEP-220)
-  *
-  * https://bugs.openjdk.java.net/browse/JDK-8066492 is the most up to date reference
-  * for the structure of the jrt:// filesystem.
-  *
-  * The implementation assumes that no classes exist in the empty package.
-  */
-final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath with NoSourcePaths with Closeable {
-  type F = Path
-  private val dir: Path = fs.getPath("/packages")
-
-  // e.g. "java.lang" -> Seq("/modules/java.base")
-  private val packageToModuleBases: Map[String, Seq[Path]] = {
-    val ps = Files.newDirectoryStream(dir).iterator.asScala
-    def lookup(pack: Path): Seq[Path] = {
-      Files.list(pack).iterator.asScala.map(l => if (Files.isSymbolicLink(l)) Files.readSymbolicLink(l) else l).toList
-    }
-    ps.map(p => (p.toString.stripPrefix("/packages/"), lookup(p))).toMap
-  }
-
-  /** Empty string represents root package */
-  override private[nsc] def hasPackage(pkg: PackageName) = packageToModuleBases.contains(pkg.dottedString)
-  override private[nsc] def packages(inPackage: PackageName): Seq[PackageEntry] = {
-    packageToModuleBases.keysIterator.filter(pack => packageContains(inPackage.dottedString, pack)).map(PackageEntryImpl(_)).toVector
-  }
-  private[nsc] def classes(inPackage: PackageName): Seq[ClassFileEntry] = {
-    if (inPackage.isRoot) Nil
-    else {
-      packageToModuleBases.getOrElse(inPackage.dottedString, Nil).flatMap(x =>
-        Files.list(x.resolve(inPackage.dirPathTrailingSlash)).iterator.asScala.filter(_.getFileName.toString.endsWith(".class"))).map(x =>
-        ClassFileEntryImpl(new PlainNioFile(x))).toVector
-    }
-  }
-
-  override private[nsc] def list(inPackage: PackageName): ClassPathEntries =
-    if (inPackage.isRoot) ClassPathEntries(packages(inPackage), Nil)
-    else ClassPathEntries(packages(inPackage), classes(inPackage))
-
-  def asURLs: Seq[URL] = Seq(new URI("jrt:/").toURL)
-  // We don't yet have a scheme to represent the JDK modules in our `-classpath`.
-  // java models them as entries in the new "module path", we'll probably need to follow this.
-  def asClassPathStrings: Seq[String] = Nil
-
-  def findClassFile(className: String): Option[AbstractFile] = {
-    if (!className.contains(".")) None
-    else {
-      val (inPackage, _) = separatePkgAndClassNames(className)
-      packageToModuleBases.getOrElse(inPackage, Nil).iterator.flatMap { x =>
-        val file = x.resolve(className.replace('.', '/') + ".class")
-        if (Files.exists(file)) new scala.reflect.io.PlainNioFile(file) :: Nil else Nil
-      }.take(1).toList.headOption
-    }
-  }
-
-  def close(): Unit =
-    if (closeFS) fs.close()
 }
 
 /**

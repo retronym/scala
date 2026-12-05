@@ -264,18 +264,11 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
 
     /** The same elements as `defaultBasis`, in the same order, seen through a `javax.tools.JavaFileManager`. */
     private def fileManagerBasis: List[Iterable[ClassPath]] = {
-      val all = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.mode(settings, javaFileManager) == JavaFileManagerClassPath.All
-      val javacPlatform = all && JavacPlatformClassPath.isSupported(settings)
-      // Listed through a file manager, the classes of the JDK do not say which module they are in.
-      val systemModules = all && !javacPlatform && !settings.Yjpms.value && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
-      val jdk =
-        if (javacPlatform) List(JavacPlatformClassPath.create(settings, javaFileManager, closeableRegistry))
-        else if (settings.javabootclasspath.isSetByUser || systemModules) Nil
-        else jrt
+      val jdk = platform
       javaFileManager match {
         case Some(fileManager) =>
           // The tool has put the classpath and sourcepath into the file manager.
-          List(jdk, List(JavaFileManagerClassPath.supplied(fileManager, systemModules)))
+          List(jdk, List(JavaFileManagerClassPath.supplied(fileManager)))
         case None =>
           val classes =
             classContainersInPath(javaBootClassPath, expandStar = false) :::
@@ -287,16 +280,14 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
           val sources = scala.tools.nsc.util.ClassPath.expandPath(sourcePath, expandStar = false).flatMap(f => Option(settings.pathFactory.getDirectory(f)))
           List(
             jdk,
-            JavaFileManagerClassPath.create(classes.distinct, sources, systemModules, settings, closeableRegistry),
+            JavaFileManagerClassPath.create(classes.distinct, sources, settings, closeableRegistry),
             classesInManifest(useManifestClassPath)
           )
       }
     }
 
     private def defaultBasis = List[Iterable[ClassPath]](
-      if (settings.javabootclasspath.isSetByUser)   // respect explicit `-javabootclasspath rt.jar`
-        Nil
-      else jrt,                                     // 0. The Java 9+ classpath (backed by the ct.sym or jrt:/ virtual system, if available)
+      platform,                                     // 0. The JDK and, under -Yjpms, the module path, as javac finds them.
       classesInPath(javaBootClassPath),             // 1. The Java bootstrap class path.
       contentsOfDirsInPath(javaExtDirs),            // 2. The Java extension class path.
       classesInExpandedPath(javaUserClassPath),     // 3. The Java application class path.
@@ -307,7 +298,9 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
       sourcesInPath(sourcePath)                     // 7. The Scala source path.
     )
 
-    private def jrt: List[ClassPath] = JrtClassPath.apply(settings.releaseValue, settings.systemPathValue, settings.unsafe.valueSetByUser, closeableRegistry)
+    private def platform: List[ClassPath] =
+      if (settings.javabootclasspath.isSetByUser) Nil   // respect explicit `-javabootclasspath rt.jar`
+      else JavacPlatformClassPath.platform(settings, javaFileManager, closeableRegistry)
 
     lazy val containers = basis.flatten.distinct
 
@@ -331,7 +324,7 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
 
   def result: ClassPath = {
     if (settings.Yjpms.value) {
-      val cp = scala.tools.nsc.jpms.ModulePathClassPath(settings, containers, classPathFactory)
+      val cp = scala.tools.nsc.jpms.ModulePathClassPath(settings, containers)
       if (settings.Ylogcp.value) Console.println(s"JPMS class path: $cp")
       cp
     } else {

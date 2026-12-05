@@ -41,10 +41,9 @@ import scala.tools.nsc.util.ClassPath
  *
  *  @param classPath     Consult the `CLASS_PATH` location of the file manager. Left unset, that
  *                       location is the classpath of the running JVM.
- *  @param systemModules Consult the modules of its `SYSTEM_MODULES` location.
  *  @param owned         Whether closing this classpath closes the file manager.
  */
-final class JavaFileManagerClassPath(fileManager: JavaFileManager, classPath: Boolean, systemModules: Boolean, owned: Boolean) extends ClassPath with Closeable {
+final class JavaFileManagerClassPath(fileManager: JavaFileManager, classPath: Boolean, owned: Boolean) extends ClassPath with Closeable {
   import JavaFileManagerClassPath._
 
   private[this] val standard: StandardJavaFileManager = fileManager match {
@@ -143,7 +142,7 @@ final class JavaFileManagerClassPath(fileManager: JavaFileManager, classPath: Bo
     packageNamed(ClassPath.RootPackage)
 
     var seq = 0
-    def scan(location: Location, kinds: java.util.Set[Kind], isSource: Boolean, isModule: Boolean): Unit = {
+    def scan(location: Location, kinds: java.util.Set[Kind], isSource: Boolean): Unit = {
       val files = fileManager.list(location, "", kinds, /* recurse = */ true).iterator
       while (files.hasNext) {
         val obj = files.next()
@@ -153,7 +152,7 @@ final class JavaFileManagerClassPath(fileManager: JavaFileManager, classPath: Bo
           else ext == ".class" || ext == ".tasty"
         if (wanted) {
           val binaryName = fileManager.inferBinaryName(location, obj)
-          if (binaryName != null && !(isModule && binaryName == "module-info")) {
+          if (binaryName != null) {
             val (packageName, simpleName) = PackageNameUtils.separatePkgAndClassNames(binaryName)
             val fileName = simpleName + ext
             val listed = new Listed(fileName, obj, seq)
@@ -165,14 +164,11 @@ final class JavaFileManagerClassPath(fileManager: JavaFileManager, classPath: Bo
       }
     }
 
-    if (systemModules)
-      for (modules <- fileManager.listLocationsForModules(StandardLocation.SYSTEM_MODULES).asScala; module <- modules.asScala)
-        scan(module, EnumSet.of(Kind.CLASS), isSource = false, isModule = true)
     if (classPath)
       // TASTy files have no `Kind` of their own.
-      scan(StandardLocation.CLASS_PATH, EnumSet.of(Kind.CLASS, Kind.OTHER), isSource = false, isModule = false)
+      scan(StandardLocation.CLASS_PATH, EnumSet.of(Kind.CLASS, Kind.OTHER), isSource = false)
     if (fileManager.hasLocation(StandardLocation.SOURCE_PATH))
-      scan(StandardLocation.SOURCE_PATH, EnumSet.of(Kind.SOURCE, Kind.OTHER), isSource = true, isModule = false)
+      scan(StandardLocation.SOURCE_PATH, EnumSet.of(Kind.SOURCE, Kind.OTHER), isSource = true)
     packages
   }
 
@@ -227,7 +223,6 @@ object JavaFileManagerClassPath {
   /** The values of `-Yclasspath-file-manager`. */
   final val Off = "off"
   final val ClassPathOnly = "classpath"
-  final val All = "all"
 
   /** How much of the classpath comes from a file manager. A tool that supplies one means it to be used. */
   def mode(settings: Settings, supplied: Option[JavaFileManager]): String = {
@@ -235,15 +230,9 @@ object JavaFileManagerClassPath {
     if (setting == Off && supplied.isDefined) ClassPathOnly else setting
   }
 
-  /** Whether the classes of the JDK also come from the file manager. Its public API cannot select
-   *  the API of an older release, which is left to `CtSymClassPath`.
-   */
-  def coversJdk(settings: Settings, supplied: Option[JavaFileManager]): Boolean =
-    mode(settings, supplied) == All && settings.releaseValue.forall(_.toInt == Runtime.version().feature())
-
   /** The classpath of the file manager supplied by the tool that embeds the compiler, which stays in charge of closing it. */
-  def supplied(fileManager: JavaFileManager, systemModules: Boolean): ClassPath =
-    new JavaFileManagerClassPath(fileManager, classPath = true, systemModules, owned = false)
+  def supplied(fileManager: JavaFileManager): ClassPath =
+    new JavaFileManagerClassPath(fileManager, classPath = true, owned = false)
 
   /** Classpaths for the given entries, in order.
    *
@@ -253,13 +242,12 @@ object JavaFileManagerClassPath {
    *  tells when the listing of a directory is out of date. Entries that are not files keep their
    *  usual classpath.
    */
-  def create(classes: List[AbstractFile], sources: List[AbstractFile], systemModules: Boolean, settings: Settings, registry: CloseableRegistry): List[ClassPath] = {
+  def create(classes: List[AbstractFile], sources: List[AbstractFile], settings: Settings, registry: CloseableRegistry): List[ClassPath] = {
     val release = settings.releaseValue
-    val system = settings.systemPathValue
     val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
 
-    def owned(classes: List[JPath], sources: List[JPath], systemModules: Boolean): ClassPath = {
-      val result = open(classes, sources, release, system, systemModules)
+    def owned(classes: List[JPath], sources: List[JPath]): ClassPath = {
+      val result = open(classes, sources, release)
       registry.registerCloseable(result)
       result
     }
@@ -279,34 +267,27 @@ object JavaFileManagerClassPath {
         val classPaths = k match {
           case Shared =>
             registry.acquire(CacheManager.ClasspathFileManager, CacheKey(release), paths)(
-              open(paths, Nil, release, None, systemModules = false)) :: Nil
-          case Owned => owned(paths, Nil, systemModules = false) :: Nil
+              open(paths, Nil, release)) :: Nil
+          case Owned => owned(paths, Nil) :: Nil
           case _ => run.map(ClassPathFactory.newClassPath(_, settings, registry))
         }
         classPaths ::: runs(rest)
     }
 
-    // The image of a JDK does not change, so its listing has no inputs to validate.
-    val jdk =
-      if (!systemModules) Nil
-      else if (!caching) owned(Nil, Nil, systemModules = true) :: Nil
-      else registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("system-modules", system)), Nil)(
-        open(Nil, Nil, release, system, systemModules = true)) :: Nil
     val sourcePaths = sources.collect { case s if s.file != null => s.file.toPath }
-    jdk ::: runs(classes) ::: (if (sourcePaths.isEmpty) Nil else owned(Nil, sourcePaths, systemModules = false) :: Nil)
+    runs(classes) ::: (if (sourcePaths.isEmpty) Nil else owned(Nil, sourcePaths) :: Nil)
   }
 
-  private def open(classes: List[JPath], sources: List[JPath], release: Option[String], system: Option[String], systemModules: Boolean): JavaFileManagerClassPath = {
+  private def open(classes: List[JPath], sources: List[JPath], release: Option[String]): JavaFileManagerClassPath = {
     val compiler = ToolProvider.getSystemJavaCompiler
     if (compiler == null)
       throw new FatalError("-Yclasspath-file-manager needs the Java compiler (module jdk.compiler) at run time")
     val fileManager = compiler.getStandardFileManager(null, null, null)
     // Without `-release`, the base entries of a multi-release JAR are seen, as with the compiler's own JAR handling.
     release.foreach(r => fileManager.handleOption("--multi-release", java.util.Collections.singletonList(r).iterator))
-    if (systemModules) system.foreach(home => fileManager.handleOption("--system", java.util.Collections.singletonList(home).iterator))
     if (classes.nonEmpty) fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classes.asJava)
     if (sources.nonEmpty) fileManager.setLocationFromPaths(StandardLocation.SOURCE_PATH, sources.asJava)
-    new JavaFileManagerClassPath(fileManager, classes.nonEmpty, systemModules, owned = true)
+    new JavaFileManagerClassPath(fileManager, classes.nonEmpty, owned = true)
   }
 
   /** A file manager names an archive member `archive(member)`, and other files by their path.
