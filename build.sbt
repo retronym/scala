@@ -131,9 +131,9 @@ lazy val commonSettings = instanceSettings ++ clearSourceAndResourceDirectories 
   // on Scala classes
   compileOrder := CompileOrder.JavaThenScala,
   projectFolder := thisProject.value.id, // overridden in configureAsSubproject
-  // JDK 17 is the baseline. `--release 17` would be stricter, but javac then reports uses of `sun.misc.Unsafe` without
+  // JDK 21 is the baseline. `--release 21` would be stricter, but javac then reports uses of `sun.misc.Unsafe` without
   // honouring `@SuppressWarnings("sunapi")`.
-  Compile / javacOptions ++= Seq("-g", "-source", "17", "-target", "17", "-Xlint:unchecked", "-Xlint:-options"),
+  Compile / javacOptions ++= Seq("-g", "-source", "21", "-target", "21", "-Xlint:unchecked", "-Xlint:-options"),
   Compile / unmanagedJars := Seq.empty,  // no JARs in version control!
   Compile / sourceDirectory := baseDirectory.value,
   Compile / unmanagedSourceDirectories := List(baseDirectory.value),

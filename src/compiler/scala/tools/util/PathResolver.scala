@@ -266,7 +266,8 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
     private def fileManagerBasis: List[Iterable[ClassPath]] = {
       val all = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.mode(settings, javaFileManager) == JavaFileManagerClassPath.All
       val javacPlatform = all && JavacPlatformClassPath.isSupported(settings)
-      val systemModules = all && !javacPlatform && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
+      // Listed through a file manager, the classes of the JDK do not say which module they are in.
+      val systemModules = all && !javacPlatform && !settings.Yjpms.value && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
       val jdk =
         if (javacPlatform) List(JavacPlatformClassPath.create(settings, javaFileManager, closeableRegistry))
         else if (settings.javabootclasspath.isSetByUser || systemModules) Nil
@@ -330,10 +331,7 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
 
   def result: ClassPath = {
     if (settings.Yjpms.value) {
-      val cp = settings.YjpmsClassPath.value match {
-        case "javac" => scala.tools.nsc.jpms.JpmsClassPath(settings, Calculated.javaUserClassPath + File.pathSeparator + Calculated.userClassPath)
-        case _       => scala.tools.nsc.jpms.ModulePathClassPath(settings, containers, classPathFactory)
-      }
+      val cp = scala.tools.nsc.jpms.ModulePathClassPath(settings, containers, classPathFactory)
       if (settings.Ylogcp.value) Console.println(s"JPMS class path: $cp")
       cp
     } else {

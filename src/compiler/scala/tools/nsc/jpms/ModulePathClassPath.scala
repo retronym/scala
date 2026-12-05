@@ -23,11 +23,14 @@ import scala.tools.nsc.classpath._
 import scala.tools.nsc.io.AbstractFile
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
 
-/** The class path under `-Yjpms`, built from scalac's own class path implementations.
+/** The class path under `-Yjpms`.
  *
  *  Each entry is tagged with the module its classes belong to: the system modules by their `jrt:/modules/<name>`
  *  path, module path entries by their (explicit or automatic) module name, and `--patch-module` directories by the
  *  module they patch, ahead of that module's own classes. Class path entries are in the unnamed module.
+ *
+ *  With `-Yclasspath-file-manager:all` the system modules, the module path and the patches are instead those that
+ *  javac finds for the same options (`JavacPlatformClassPath`), which tags its classes itself.
  *
  *  Lookup is flat: a class is found in the first entry that contains it, whether or not the accessing module
  *  can read the module of that entry. Accessibility is checked afterwards against the module graph, which is
@@ -67,8 +70,10 @@ object ModulePathClassPath {
       case None          => settings.systemPathValue.map(SystemModules.ofJdk).getOrElse(ModuleFinder.ofSystem())
     }
 
+    val javac = containers.collectFirst { case j: JavacPlatformClassPath => j }
+
     val patches = JpmsSettings.patches(settings)
-    val patchEntries = patches.toSeq.flatMap { case (module, paths) => paths.flatMap(p => tagged(module)(classPathFactory.classesInPath(p))) }
+    val patchEntries = if (javac.isDefined) Nil else patches.toSeq.flatMap { case (module, paths) => paths.flatMap(p => tagged(module)(classPathFactory.classesInPath(p))) }
 
     // Module path elements are modules (JARs or exploded directories) or directories of modules. Earlier ones win.
     val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
@@ -84,23 +89,31 @@ object ModulePathClassPath {
       }
     }
     val modulePathFinder = ModuleFinder.of(validModulePath: _*)
-    val moduleEntries = modulePathFinder.findAll().asScala.toSeq.sortBy(_.descriptor.name).flatMap { ref =>
+    val moduleEntries = if (javac.isDefined) Nil else modulePathFinder.findAll().asScala.toSeq.sortBy(_.descriptor.name).flatMap { ref =>
       val location = Paths.get(ref.location.get)
       tagged(ref.descriptor.name)(classPathFactory.classesInPath(location.toString))
     }
 
     val (system, rest) = containers.partition {
-      case _: JrtClassPath | _: FilteringJrtClassPath | _: CtSymClassPath => true
-      case _                                                              => false
+      case _: JrtClassPath | _: FilteringJrtClassPath | _: CtSymClassPath | _: JavacPlatformClassPath => true
+      case _                                                                                          => false
     }
-    val systemEntries = system.map(new ModuleTaggedClassPath(_, "system modules", SystemModules.moduleOf))
+    val systemEntries = system.map {
+      case j: JavacPlatformClassPath => j
+      case cp                        => new ModuleTaggedClassPath(cp, "system modules", SystemModules.moduleOf)
+    }
 
     // Build tools put the output directory on the class path, so that the compiler sees classes from earlier
     // (incremental) compilations. Those belong to the module being compiled, not to the unnamed module.
+    // One class path of a file manager can cover the output directory together with its neighbours.
     val outputDirs = JpmsSettings.outputDirs(settings)
-    def isOutputDir(cp: ClassPath) = cp.asClassPathStrings.exists(p => outputDirs(Paths.get(p).toAbsolutePath.normalize))
+    def hasOutputDir(cp: ClassPath) = cp.asClassPathStrings.exists(p => outputDirs(JpmsSettings.realPath(Paths.get(p))))
+    def moduleOfOutput(file: AbstractFile): String = file.file match {
+      case null => ""
+      case f    => if (outputDirs.exists(JpmsSettings.realPath(f.toPath).startsWith(_))) ModuleTable.CurrentModule else ""
+    }
     val restEntries = rest.map { cp =>
-      if (isOutputDir(cp)) new ModuleTaggedClassPath(cp, "class output", _ => ModuleTable.CurrentModule) else cp
+      if (hasOutputDir(cp)) new ModuleTaggedClassPath(cp, "class output", moduleOfOutput) else cp
     }
 
     val aggregate = AggregateClassPath((patchEntries ++ systemEntries ++ moduleEntries ++ restEntries).toIndexedSeq)
@@ -159,10 +172,25 @@ private[nsc] object JpmsSettings {
       case arg                          => throw new IllegalArgumentException(s"Unable to parse --patch-module $arg")
     }.groupBy(_._1).view.mapValues(_.flatMap(_._2)).toMap
 
+  /** Where the modules of the module path and the patches are, under `-Yjpms`. */
+  def moduleUrls(s: Settings): Seq[URL] =
+    if (!s.Yjpms.value) Nil
+    else {
+      val modulePath = s.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
+      val modules =
+        try ModuleFinder.of(modulePath: _*).findAll().asScala.toList.sortBy(_.descriptor.name).flatMap(ref => Option(ref.location.orElse(null)).map(_.toURL))
+        catch { case _: FindException => Nil }
+      patches(s).values.flatten.map(Paths.get(_).toUri.toURL).toList ::: modules
+    }
+
   /** The compiler's output directories, as absolute paths. */
   def outputDirs(s: Settings): Set[Path] =
     (s.outputDirs.getSingleOutput.toList ++ s.outputDirs.outputs.map(_._2))
-      .flatMap(f => Option(f.file)).map(_.toPath.toAbsolutePath.normalize).toSet
+      .flatMap(f => Option(f.file)).map(f => realPath(f.toPath)).toSet
+
+  /** A file manager names files by their real path. */
+  def realPath(path: Path): Path =
+    try path.toRealPath() catch { case _: java.io.IOException => path.toAbsolutePath.normalize }
 
   def classOutput(s: Settings): ClassOutput = {
     val singleOutput = s.outputDirs.getSingleOutput.get

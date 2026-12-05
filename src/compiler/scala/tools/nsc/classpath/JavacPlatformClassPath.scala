@@ -16,39 +16,41 @@ import java.io.{ByteArrayInputStream, Closeable, File => JFile}
 import java.net.{URI, URL}
 import java.nio.file.{FileSystem, Files, Path => JPath}
 import java.util.concurrent.ConcurrentHashMap
-import javax.lang.model.element.{Element, ModuleElement, PackageElement, TypeElement}
+import javax.lang.model.element.{ModuleElement, PackageElement, TypeElement}
 import javax.lang.model.util.Elements
-import javax.tools.{Diagnostic, DiagnosticListener, JavaFileManager, JavaFileObject, SimpleJavaFileObject, StandardJavaFileManager, ToolProvider}
+import javax.tools.{Diagnostic, DiagnosticListener, JavaFileManager, JavaFileObject, SimpleJavaFileObject, StandardJavaFileManager, StandardLocation, ToolProvider}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.{AbstractFile, ForeignZipArchive, PlainFile, PlainNioFile, VirtualFile}
 import scala.reflect.internal.FatalError
 import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
+import scala.tools.nsc.jpms.JpmsClassFileEntry
 import scala.tools.nsc.util.ClassPath
 
 import com.sun.source.util.JavacTask
 
-/** The classes of the JDK and of the module path, as javac resolves them for a set of its own options.
+/** The classes of the JDK and of the module path, as javac finds them for a set of its own options.
  *
  *  Which release of the platform is seen (`--release`), which JDK it comes from (`--system`), which
- *  modules are resolved (`--module-path`, `--add-modules`, `--limit-modules`), what they contain
- *  (`--patch-module`) and which of their packages are exported (`exports` in their descriptors,
- *  `--add-exports`) is all decided by javac, so that the options mean here what they mean there.
+ *  modules are observable (`--module-path`, `--upgrade-module-path`, `--limit-modules`) and what they
+ *  contain (`--patch-module`) is decided by javac, so that the options mean here what they mean there.
  *
  *  javac's file manager does not take `--release`, which is implemented by the compiler around it.
  *  This classpath therefore asks a compilation task of javac for its modules, packages and classes,
  *  and for the file each class was read from.
  *
- *  The packages that a module does not export are listed too, because the class files of exported
- *  packages refer to them (`jdk.incubator.vector` to `jdk.internal.vm.vector`). Rejecting a reference
- *  from source to such a package, as javac does, is left to a check that asks `isExported`.
+ *  Every class is tagged with its module, and the packages that a module does not export are listed
+ *  too: the class files of exported packages refer to them (`jdk.incubator.vector` to
+ *  `jdk.internal.vm.vector`), and whether a reference from source is allowed depends on the module
+ *  graph of the run, which `scala.tools.nsc.jpms.ModuleTable` answers.
  *
  *  @param options     Options of javac.
  *  @param fileManager The file manager of the tool that embeds the compiler, if it supplies one. It may
  *                     already hold a module path or a system location, and is not closed here.
+ *  @param urls        Where the module path and the patches are, for class loaders of macros.
  */
-final class JavacPlatformClassPath(options: List[String], fileManager: Option[JavaFileManager]) extends ClassPath with NoSourcePaths with Closeable {
+final class JavacPlatformClassPath(options: List[String], fileManager: Option[JavaFileManager], urls: Seq[URL] = Nil) extends ClassPath with NoSourcePaths with Closeable {
   import JavacPlatformClassPath._
 
   private[this] val compiler = ToolProvider.getSystemJavaCompiler match {
@@ -135,14 +137,22 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       case element => element.getEnclosedElements.asScala.collect { case t: TypeElement => t.getSimpleName.toString -> t }.toMap
     }
 
+    lazy val moduleName: String = element match {
+      case null => ""
+      case element => elements.getModuleOf(element) match {
+        case null => ""
+        case module => module.getQualifiedName.toString
+      }
+    }
+
     lazy val classEntries: Seq[ClassFileEntry] =
-      topLevel.valuesIterator.flatMap(fileOf).map(ClassFileEntryImpl(_)).toVector
+      topLevel.valuesIterator.flatMap(fileOf).map(JpmsClassFileEntry(_, moduleName)).toVector
   }
 
   private[this] val classFiles = mutable.HashMap.empty[TypeElement, Option[AbstractFile]]
 
   private def fileOf(tpe: TypeElement): Option[AbstractFile] = classFiles.getOrElseUpdate(tpe,
-    getFileObjectOf.invoke(elements, tpe) match {
+    elements.getFileObjectOf(tpe) match {
       case obj: JavaFileObject =>
         // The API of an older release is stored in `ct.sym` as `.sig` files.
         val name = obj.getName
@@ -174,15 +184,9 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
           packageNamed(exports.getPackage.getQualifiedName.toString).exportAs(exports.getPackage)
         case _ =>
       }
-      for (module <- modules if !module.isUnnamed; name <- concealedPackages(module)) {
+      for (module <- modules if !module.isUnnamed; name <- concealedPackages(module) ++ locationPackages(module)) {
         val pkg = packageNamed(name)
         if (!pkg.exported && pkg.module == null) pkg.module = module
-      }
-      // javac checks these when it resolves a name, and does not add them to the descriptor of the module.
-      for (AddExports(moduleName, packageName) <- addExports(options)) {
-        val module = elements.getModuleElement(moduleName)
-        val pkg = if (module == null) null else elements.getPackageElement(module, packageName)
-        if (pkg != null) packageNamed(packageName).exportAs(pkg)
       }
     }
     packages
@@ -191,22 +195,60 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
   // All packages of a module are named in its descriptor. That of an older release (`ct.sym`) cannot be
   // read, and holds little but the exported packages.
   private def concealedPackages(module: ModuleElement): Iterable[String] =
-    try getFileObjectOf.invoke(elements, module) match {
+    try elements.getFileObjectOf(module) match {
       case obj: JavaFileObject =>
         val in = obj.openInputStream()
         try java.lang.module.ModuleDescriptor.read(in).packages.asScala finally in.close()
       case _ => Nil
     } catch {
-      case _: java.lang.reflect.InvocationTargetException | _: java.io.IOException | _: java.lang.module.InvalidModuleDescriptorException => Nil
+      // javac throws the NullPointerException for a module of an older release.
+      case _: NullPointerException | _: java.io.IOException | _: java.lang.module.InvalidModuleDescriptorException => Nil
     }
 
-  /** Is the package exported to code on the classpath, by its module or by `--add-exports`? */
-  def isExported(pkg: String): Boolean = synchronized {
-    index.get(pkg) match {
-      case null => false
-      case pkg => pkg.exported
+  // The descriptor of a module need not name the packages it conceals (the `jar` tool adds them, javac does not),
+  // and does not name those that `--patch-module` adds. The modules of the JDK image have complete descriptors.
+  private def locationPackages(module: ModuleElement): Iterable[String] = {
+    val name = module.getQualifiedName.toString
+    List(StandardLocation.PATCH_MODULE_PATH, StandardLocation.UPGRADE_MODULE_PATH, StandardLocation.MODULE_PATH).flatMap { locations =>
+      try {
+        val location = if (usedFileManager.hasLocation(locations)) usedFileManager.getLocationForModule(locations, name) else null
+        if (location == null) Nil
+        else usedFileManager.list(location, "", java.util.EnumSet.of(JavaFileObject.Kind.CLASS), true).asScala.iterator
+          .map(obj => PackageNameUtils.separatePkgAndClassNames(usedFileManager.inferBinaryName(location, obj))._1).toSet
+      } catch {
+        case _: java.io.IOException | _: UnsupportedOperationException | _: IllegalArgumentException => Nil
+      }
     }
   }
+
+  /** The modules that javac observes, with the packages each exports to every module. */
+  def exportedPackages: Map[String, Set[String]] = synchronized {
+    if (elements == null) Map.empty
+    else elements.getAllModuleElements.asScala.iterator.filterNot(_.isUnnamed).map { module =>
+      module.getQualifiedName.toString -> module.getDirectives.asScala.iterator.collect {
+        case exports: ModuleElement.ExportsDirective if exports.getTargetModules == null => exports.getPackage.getQualifiedName.toString
+      }.toSet
+    }.toMap
+  }
+
+  /** The module of a package, or the empty string for a package that javac does not find in a named module. */
+  def moduleOfPackage(pkg: String): String = synchronized {
+    index.get(pkg) match {
+      case null => ""
+      case pkg => pkg.moduleName
+    }
+  }
+
+  /** The names of the top-level classes that javac finds in a package. */
+  def topLevelClassNames(pkg: String): Set[String] = synchronized {
+    index.get(pkg) match {
+      case null => Set.empty
+      case pkg => pkg.topLevel.keySet
+    }
+  }
+
+  /** All packages that javac finds in the observable modules. */
+  def packageNames: Set[String] = synchronized(index.keySet.asScala.toSet - ClassPath.RootPackage)
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = synchronized(index.containsKey(pkg.dottedString))
 
@@ -250,8 +292,8 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
     }
   }
 
-  def asURLs: Seq[URL] = Nil
-  def asClassPathStrings: Seq[String] = Nil
+  def asURLs: Seq[URL] = urls
+  def asClassPathStrings: Seq[String] = urls.flatMap(u => if (u.getProtocol == "file") Some(new JFile(u.toURI).getPath) else None)
 
   def close(): Unit = if (ownFileManager != null) ownFileManager.close()
 
@@ -259,61 +301,57 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
 }
 
 object JavacPlatformClassPath {
-  // Since Java 18. Before that, nothing public says which file a class of a javac task was read from.
-  private val getFileObjectOf: java.lang.reflect.Method =
-    try classOf[Elements].getMethod("getFileObjectOf", classOf[Element])
-    catch { case _: NoSuchMethodException => null }
-
   /** Whether javac can stand in for `JrtClassPath` and `CtSymClassPath` under these settings.
    *  Before Java 9 the platform has no modules to ask for packages, and `-Yrelease` has no
    *  counterpart in javac.
    */
   def isSupported(settings: Settings): Boolean =
-    getFileObjectOf != null && settings.releaseValue.forall(_.toInt >= 9) && settings.unsafe.valueSetByUser.isEmpty
+    settings.releaseValue.forall(_.toInt >= 9) && settings.unsafe.valueSetByUser.isEmpty
 
-  /** The options that javac is given: `-release`, `-system`, and those of `-Yclasspath-javac-options`. */
-  def options(settings: Settings): List[String] =
+  /** The options that javac is given: `-release`, `-system` and, under `-Yjpms`, the options that say which modules
+   *  are observable.
+   *
+   *  Every observable module is made a root. Which modules a compilation unit reads is not known before the
+   *  parser has seen a `module-info.java`, and is decided per run by the `ModuleTable`; without `-Yjpms` the
+   *  compiler does not restrict what is read at all. `--add-exports` and `--add-reads` change what may be
+   *  accessed, not what is found, and are likewise left to the `ModuleTable`.
+   */
+  def options(settings: Settings): List[String] = {
+    def option(name: String, value: String) = if (value.isEmpty) Nil else List(name, value)
+    val jpms = settings.Yjpms.value
     settings.releaseValue.filter(_.toInt != Runtime.version().feature()).toList.flatMap(List("--release", _)) :::
       settings.systemPathValue.toList.flatMap(List("--system", _)) :::
-      settings.YclasspathJavacOptions.value.split("\\s+").toList.filter(_.nonEmpty)
-
-  def create(settings: Settings, supplied: Option[JavaFileManager], registry: CloseableRegistry): ClassPath = {
-    val opts = options(settings)
-    val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
-    val classPath =
-      if (supplied.isEmpty && caching && !opts.exists(namesFiles))
-        // Nothing but the running JDK is read, which does not change.
-        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac", opts)), Nil)(new JavacPlatformClassPath(opts, None))
-      else {
-        val result = new JavacPlatformClassPath(opts, supplied)
-        registry.registerCloseable(result)
-        result
-      }
-    classPath.problems.foreach(problem => settings.errorFn(s"javac does not accept the options ${opts.mkString(" ")}: $problem"))
-    classPath
+      (if (!jpms) Nil
+       else option("--module-path", settings.modulePath.value) :::
+         option("--upgrade-module-path", settings.upgradeModulePath.value) :::
+         option("--limit-modules", settings.limitModules.value.mkString(",")) :::
+         settings.patchModule.value.flatMap(option("--patch-module", _))) :::
+      List("--add-modules", if (jpms && settings.modulePath.value.nonEmpty) "ALL-SYSTEM,ALL-MODULE-PATH" else "ALL-SYSTEM")
   }
 
-  private def namesFiles(option: String): Boolean =
-    List("--system", "--module-path", "-p", "--upgrade-module-path", "--patch-module", "--module-source-path").exists { name =>
-      option == name || option.startsWith(name + "=")
+  /** The files that the options name, if a change to any of them can be told from its attributes. */
+  private def stableInputs(settings: Settings, registry: CloseableRegistry): Option[List[JPath]] =
+    if (settings.systemPathValue.isDefined) None
+    else if (!settings.Yjpms.value) Some(Nil)
+    else {
+      val paths = (settings.modulePath.value :: settings.upgradeModulePath.value :: settings.patchModule.value.map(v => v.substring(v.indexOf('=') + 1)))
+        .flatMap(_.split(JFile.pathSeparator)).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
+      if (paths.forall(registry.cacheManager.isStable)) Some(paths) else None
     }
 
-  private final case class AddExports(module: String, pkg: String)
-
-  /** The packages that `--add-exports` exports to the unnamed module. */
-  private def addExports(options: List[String]): List[AddExports] = {
-    def parse(value: String): Option[AddExports] = {
-      val slash = value.indexOf('/')
-      val eq = value.indexOf('=')
-      if (slash > 0 && eq > slash && value.substring(eq + 1).split(',').contains("ALL-UNNAMED"))
-        Some(AddExports(value.substring(0, slash), value.substring(slash + 1, eq)))
-      else None
+  def create(settings: Settings, supplied: Option[JavaFileManager], registry: CloseableRegistry): JavacPlatformClassPath = {
+    val opts = options(settings)
+    val urls = scala.tools.nsc.jpms.JpmsSettings.moduleUrls(settings)
+    val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
+    val classPath = stableInputs(settings, registry) match {
+      case Some(inputs) if supplied.isEmpty && caching =>
+        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac", opts)), inputs)(new JavacPlatformClassPath(opts, None, urls))
+      case _ =>
+        val result = new JavacPlatformClassPath(opts, supplied, urls)
+        registry.registerCloseable(result)
+        result
     }
-    options match {
-      case "--add-exports" :: value :: rest => parse(value).toList ::: addExports(rest)
-      case option :: rest if option.startsWith("--add-exports=") => parse(option.stripPrefix("--add-exports=")).toList ::: addExports(rest)
-      case _ :: rest => addExports(rest)
-      case Nil => Nil
-    }
+    classPath.problems.foreach(problem => settings.errorFn(s"javac does not accept the options ${opts.mkString(" ")}: $problem"))
+    classPath
   }
 }
