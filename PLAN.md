@@ -153,6 +153,19 @@ A javac task takes about 25 ms once the JVM is warm, and about 90 ms with `--rel
 - A build tool's own `JavaFileManager` (`Global.javaFileManager`) is used for the class path. Whether it should also carry the module path for the task is untested.
 - Not run: Zinc, Windows.
 
+## `module-info.java` with less of our own code
+
+Today scalac parses `module-info.java` itself (`JavaParsers`, with `Jpms` trees added to scala-reflect's `Trees`, `Printers` and `StdNames`), turns the tree into a `ModuleDescriptor`, and writes `module-info.class` with ASM (`ModuleInfos`, hooked into `GenBCode`). That is about 400 lines, part of them in scala-reflect, and it still lacks checks javac makes: that exported and opened packages exist, and that providers implement their service.
+
+javac can do both halves through public API. Probed outside the compiler, not implemented:
+
+- **Reading.** `JavacTask.parse()` on `module-info.java` returns a `com.sun.source.tree.ModuleTree` with every directive (`RequiresTree`, `ExportsTree`, `OpensTree`, `UsesTree`, `ProvidesTree`). It is syntax only, so it reports nothing about packages or types that javac cannot see. Requires, exports and opens are all that module resolution needs, and they are names, so the `ModuleDescriptor` for the run's `ModuleTable` follows directly. This replaces the parser changes and the trees.
+- **Writing.** Given `module-info.java` and `-d <output>`, javac writes `module-info.class` and counts the classes already in the output directory as the module's: `exports a.api` is accepted when `a/api` holds classes and rejected ("package is empty or does not exist") when it does not. So scalac can run javac on `module-info.java` once its own classes are written, with the same module options, and get javac's descriptor and javac's checks. This replaces `ModuleInfos`.
+
+When the run has other Java sources, the build tool's javac pass already compiles `module-info.java` with them (Zinc's `Mixed` order), and its `module-info.class` overwrites scalac's today. scalac would then write none. It would write one only when `module-info.java` is the only Java source of the run and the output is a directory.
+
+What scalac keeps: recognising the file by name, the `ModuleTable` and its access checks, and the diagnostics.
+
 ## Future work
 
 - `--module-source-path` and multi-module compilation.
