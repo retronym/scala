@@ -111,13 +111,8 @@ class JpmsTest {
     assertSingleError(errors, "class IntVector in package vector cannot be accessed")
   }
 
-  @Test def parseAndPrintModuleInfo(): Unit = {
-    val settings = new Settings(msg => throw new IllegalArgumentException(msg))
-    settings.usejavacp.value = true
-    val reporter = new StoreReporter(settings)
-    val global = new Global(settings, reporter)
-    new global.Run()
-    val unit = new global.CompilationUnit(fileFactory("module-info.java",
+  @Test def moduleDeclarationAsJavacReadsIt(): Unit = {
+    val source = new scala.reflect.internal.util.BatchSourceFile("module-info.java",
       """import java.util.spi.ToolProvider;
         |@Deprecated
         |open module a.b.c {
@@ -133,27 +128,22 @@ class JpmsTest {
         |  uses java.util.spi.ToolProvider;
         |  provides ToolProvider with a.b.impl.MyTool, a.b.impl.MyTool2;
         |}
-        |""".stripMargin))
-    val printed = global.show(global.newJavaUnitParser(unit).parse())
-    assertNoErrors(reporter.infos.toList.map(_.msg))
-    val expected =
-      """package <empty> {
-        |  import _root_.java.util.spi.ToolProvider;
-        |  open module a.b.c {
-        |    requires transitive java.sql;
-        |    requires static java.desktop;
-        |    requires java.compiler;
-        |    requires transitive static java.logging;
-        |    requires transitive;
-        |    requires transitive.x;
-        |    exports a.b.api;
-        |    exports a.b.internal to x.y, z;
-        |    opens a.b.res to x.y;
-        |    uses java.util.spi.ToolProvider;
-        |    provides ToolProvider with a.b.impl.MyTool, a.b.impl.MyTool2
-        |  }
-        |}""".stripMargin
-    assertEquals(expected, printed)
+        |""".stripMargin)
+    val declaration = scala.tools.nsc.jpms.JavacModuleInfo.parse(source)
+    assertEquals(Nil, declaration.problems)
+    assertEquals("a.b.c", declaration.name)
+    assertEquals(source.content.indexOfSlice("@Deprecated"), declaration.offset)
+    val descriptor = declaration.descriptor.get
+    assertTrue(descriptor.isOpen)
+    // `requires static` is mandatory at compile time.
+    assertEquals(
+      List("java.compiler", "java.desktop", "transitive java.logging", "transitive java.sql", "transitive", "transitive.x").sorted,
+      descriptor.requires.asScala.toList.filterNot(_.name == "java.base").map(r => (r.modifiers.asScala.toList.map(_.toString.toLowerCase) :+ r.name).mkString(" ")).sorted)
+    assertEquals(List("a.b.api", "a.b.internal to [x.y, z]"), descriptor.exports.asScala.toList.map(e => e.source + (if (e.targets.isEmpty) "" else e.targets.asScala.toList.sorted.mkString(" to [", ", ", "]"))).sorted)
+
+    val malformed = scala.tools.nsc.jpms.JavacModuleInfo.parse(new scala.reflect.internal.util.BatchSourceFile("module-info.java", "module a { requires }"))
+    assertEquals(None, malformed.descriptor.filter(_ => malformed.problems.isEmpty))
+    assertTrue(malformed.problems.toString, malformed.problems.exists(_.message.contains("expected")))
   }
 
   @Test def moduleInfoIgnoredWithoutYjpms(): Unit = {
@@ -347,7 +337,7 @@ class JpmsTest {
     def errors(decl: String) = compile(code :: fileFactory("module-info.java", decl) :: Nil, fileFactory.tempDir())
     assertSingleError(errors("module p1 { requires scala.library; requires scala.library; }"), "Dependence upon scala.library already declared")
     assertSingleError(errors("module p1 { requires scala.library; exports p1; exports p1; }"), "Exported package p1 already declared")
-    assertSingleError(errors("module p1 { requires scala.library; uses p1.Missing; }"), "type p1.Missing not found in module declaration")
+    assertSingleError(errors("module p1 { requires scala.library; uses p1.Missing; }"), "cannot find symbol")
   }
 
   // Module `a` exports `a.api` but not `a.impl`. Some of `a.api` leaks types from `a.impl`, in ways Scala allows.

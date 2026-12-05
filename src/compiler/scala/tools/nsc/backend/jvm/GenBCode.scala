@@ -98,13 +98,21 @@ abstract class GenBCode extends SubComponent {
       generatedClassHandler = GeneratedClassHandler(global)
       statistics.stopTimer(statistics.bcodeInitTimer, initStart)
     }
-    /** Writes `module-info.class` for a `module-info.java` among the sources, under `-Yjpms`. */
+    /** Under `-Yjpms`, has javac write `module-info.class` for a `module-info.java` among the sources, once the
+     *  classes that the declaration is checked against are there.
+     *
+     *  With other Java sources in the run, a build tool compiles the declaration together with them, after
+     *  this compiler, and the declaration may refer to their classes.
+     */
     private def writeModuleInfo(): Unit =
-      if (settings.Yjpms.value) currentRun.jpmsSourceModule.foreach { m =>
-        jpmsModuleInfos.fullDescriptor(m.moduleDef, m.imports).foreach { descriptor =>
-          val bytes = jpmsModuleInfos.classfileBytes(descriptor, postProcessor.backendUtils.classfileVersion.get)
-          postProcessor.classfileWriter.writeClass("module-info", bytes, m.unit.source.file)
-        }
+      if (settings.Yjpms.value && !reporter.hasErrors) currentRun.jpmsSourceModule.foreach { m =>
+        val output = settings.outputDirs.outputDirFor(m.unit.source.file)
+        val onlyJavaSource = currentRun.units.forall(u => !u.isJava || (u eq m.unit))
+        if (onlyJavaSource && m.declaration.name.nonEmpty && output.file != null && output.isDirectory)
+          jpms.JavacModuleInfo.compile(m.unit.source, m.declaration.name, output.file.toPath, jpms.JavacModuleInfo.options(settings)) match {
+            case Right(bytes)   => postProcessor.classfileWriter.writeClass("module-info", bytes, m.unit.source.file)
+            case Left(problems) => problems.foreach(p => reporter.error(if (p.offset < 0) m.pos else m.unit.position(p.offset), p.message))
+          }
       }
 
     def writeOtherFiles(): Unit = {

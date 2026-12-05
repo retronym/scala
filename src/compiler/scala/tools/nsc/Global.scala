@@ -145,11 +145,10 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
 
   def classPath: ClassPath = platform.classPath
 
-  /** A module declared in a `module-info.java`, with that file's imports, which `uses` and `provides` may rely on. */
-  final case class JpmsSourceModule(moduleDef: Jpms.ModuleDef, imports: List[Import], unit: CompilationUnit)
-
-  /** Module descriptors for `module-info.java` and the `module-info.class` written for it. */
-  lazy val jpmsModuleInfos: jpms.ModuleInfos[this.type] = new jpms.ModuleInfos[this.type](this)
+  /** A module declared in a `module-info.java` among the sources, as javac reads it. */
+  final case class JpmsSourceModule(declaration: jpms.JavacModuleInfo.Declaration, unit: CompilationUnit) {
+    def pos: Position = unit.position(declaration.offset)
+  }
 
   // sub-components --------------------------------------------------
 
@@ -1254,16 +1253,19 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     /** The module declared by a `module-info.java` among the sources. */
     private[nsc] def jpmsSourceModule: Option[JpmsSourceModule] = _jpmsSourceModule
 
-    /** Called by the parser for the module declared in a `module-info.java` among the sources. */
-    private[nsc] def registerJpmsModuleInfo(md: Jpms.ModuleDef, imports: List[Import], unit: CompilationUnit): Unit =
+    /** Called by the parser for a `module-info.java` among the sources. */
+    private[nsc] def registerJpmsModuleInfo(unit: CompilationUnit): Unit = {
+      val declaration = jpms.JavacModuleInfo.parse(unit.source)
+      declaration.problems.foreach(p => reporter.error(if (p.offset < 0) NoPosition else unit.position(p.offset), p.message))
       _jpmsSourceModule match {
         case Some(first) =>
-          globalError(md.pos, s"module-info.java declares a second module in this compilation run, the first was declared in ${first.unit.source.path}")
+          globalError(unit.position(declaration.offset), s"module-info.java declares a second module in this compilation run, the first was declared in ${first.unit.source.path}")
         case None =>
           if (jpmsModuleTableResolved)
             devWarning(s"module-info.java parsed after the module graph was resolved, its declaration is ignored: ${unit.source.path}")
-          _jpmsSourceModule = Some(JpmsSourceModule(md, imports, unit))
+          _jpmsSourceModule = Some(JpmsSourceModule(declaration, unit))
       }
+    }
 
     /** Under `-Yjpms`, every named module with Scala sources in this run must read the Scala library.
      *
@@ -1277,7 +1279,7 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
       val scalaModules = units.filterNot(_.isJava).map(u => table.moduleOfSource(u.source.file)).filter(_.nonEmpty).toSet
       val library = definitions.PredefModule.moduleClass.asClass.associatedJpmsModuleName
       for (module <- scalaModules.toList.sorted if !table.isPackageAccessible(module, library, "scala")) {
-        val pos = jpmsSourceModule.filter(_.moduleDef.name.toString == module).map(_.moduleDef.pos).getOrElse(NoPosition)
+        val pos = jpmsSourceModule.filter(_.declaration.name == module).map(_.pos).getOrElse(NoPosition)
         val fix =
           if (library.isEmpty) "The Scala library is on the class path, in the unnamed module. Put it on the module path, where it is the automatic module scala.library, and add `requires scala.library;`."
           else s"Add `requires $library;` to the declaration of module $module, or `requires transitive $library;` if the module's API exposes Scala types."
@@ -1292,7 +1294,7 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
       jpmsModuleTableResolved = true
       classPath match {
         case resolver: jpms.ModuleResolver if settings.Yjpms.value =>
-          resolver.resolve(_jpmsSourceModule.flatMap(m => jpmsModuleInfos.resolutionDescriptor(m.moduleDef)))
+          resolver.resolve(_jpmsSourceModule.flatMap(_.declaration.descriptor))
         case _ =>
           jpms.ModuleTable.Unrestricted
       }
