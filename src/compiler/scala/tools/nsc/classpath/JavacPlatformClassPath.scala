@@ -130,7 +130,7 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       myElement = element
     }
 
-    def packageEntries: Seq[PackageEntry] = subpackages.iterator.map(PackageEntryImpl(_)).toVector
+    lazy val packageEntries: Seq[PackageEntry] = subpackages.iterator.map(PackageEntryImpl(_)).toVector
 
     lazy val topLevel: Map[String, TypeElement] = element match {
       case null => Map.empty
@@ -145,26 +145,48 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       }
     }
 
-    lazy val classEntries: Seq[ClassFileEntry] = {
-      if (olderRelease) topLevel.valuesIterator.foreach(enterPackagesOfSupertypes)
+    lazy val classEntries: Seq[ClassFileEntry] =
       topLevel.valuesIterator.flatMap(fileOf).map(JpmsClassFileEntry(_, moduleName)).toVector
-    }
   }
 
-  private[this] val olderRelease = options.contains("--release")
-
-  // The description of an older release holds the classes outside its API that classes of the API extend
-  // (`jdk.jfr.internal.Control`), in packages that no module descriptor of that release names.
-  private def enterPackagesOfSupertypes(tpe: TypeElement): Unit =
-    for (parent <- tpe.getSuperclass :: tpe.getInterfaces.asScala.toList) parent match {
-      case declared: javax.lang.model.`type`.DeclaredType =>
-        val pkg = elements.getPackageOf(declared.asElement)
-        if (pkg != null && !index.containsKey(pkg.getQualifiedName.toString)) {
-          val entered = packageNamed(pkg.getQualifiedName.toString)
-          entered.module = elements.getModuleOf(pkg)
-        }
-      case _ =>
+  // The description of an older release holds the classes outside its API that classes of the API extend or,
+  // being sealed, permit (`jdk.jfr.internal.Control`, `jdk.internal.foreign.AbstractMemorySegmentImpl`), in
+  // packages that no module descriptor of that release names. They are found by following those references
+  // from every class, which reads the header of each, and from there the signatures of members as well
+  // (`jdk.internal.access.foreign.UnmapperProxy`).
+  private def enterPackagesOfRelatedClasses(): Unit = {
+    import javax.lang.model.`type`.{ArrayType, DeclaredType, TypeMirror}
+    import javax.lang.model.element.{ExecutableElement, VariableElement}
+    val pending = mutable.Queue.empty[(Package, Boolean)]
+    index.values.forEach(pkg => pending += ((pkg, false)))
+    def visit(tpe: TypeElement, outsideApi: Boolean): Unit = {
+      def signature(member: javax.lang.model.element.Element): List[TypeMirror] = member match {
+        case method: ExecutableElement => method.getReturnType :: method.getParameters.asScala.toList.map(_.asType) ::: method.getThrownTypes.asScala.toList
+        case field: VariableElement    => field.asType :: Nil
+        case _                         => Nil
+      }
+      val related = tpe.getSuperclass :: tpe.getInterfaces.asScala.toList ::: tpe.getPermittedSubclasses.asScala.toList :::
+        (if (outsideApi) tpe.getEnclosedElements.asScala.toList.flatMap(signature) else Nil)
+      related.map { case array: ArrayType => array.getComponentType case other => other }.foreach {
+        case declared: DeclaredType =>
+          val pkg = elements.getPackageOf(declared.asElement)
+          if (pkg != null) {
+            // It may be known already as the parent of another package.
+            val entered = packageNamed(pkg.getQualifiedName.toString)
+            if (entered.element == null) {
+              entered.module = elements.getModuleOf(pkg)
+              pending += ((entered, true))
+            }
+          }
+        case _ =>
+      }
+      tpe.getEnclosedElements.asScala.foreach { case nested: TypeElement => visit(nested, outsideApi) case _ => }
     }
+    while (pending.nonEmpty) {
+      val (pkg, outsideApi) = pending.dequeue()
+      if (pkg.element != null) pkg.topLevel.valuesIterator.foreach(visit(_, outsideApi))
+    }
+  }
 
   private[this] val classFiles = mutable.HashMap.empty[TypeElement, Option[AbstractFile]]
 
@@ -203,10 +225,16 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
           packageNamed(exports.getPackage.getQualifiedName.toString).exportAs(exports.getPackage)
         case _ =>
       }
-      for (module <- modules if !module.isUnnamed; name <- concealedPackages(module) ++ locationPackages(module)) {
+      // The packages that a module exports to some modules only, or opens.
+      def qualified(module: ModuleElement): Iterable[String] = module.getDirectives.asScala.collect {
+        case exports: ModuleElement.ExportsDirective if exports.getTargetModules != null => exports.getPackage.getQualifiedName.toString
+        case opens: ModuleElement.OpensDirective => opens.getPackage.getQualifiedName.toString
+      }
+      for (module <- modules if !module.isUnnamed; name <- qualified(module) ++ concealedPackages(module) ++ locationPackages(module)) {
         val pkg = packageNamed(name)
         if (!pkg.exported && pkg.module == null) pkg.module = module
       }
+      if (options.contains("--release")) enterPackagesOfRelatedClasses()
     }
   }
 
@@ -319,10 +347,7 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
   private[nsc] def list(inPackage: PackageName): ClassPathEntries = synchronized {
     index.get(inPackage.dottedString) match {
       case null => ClassPathEntries.empty
-      case pkg =>
-        // Listing the classes can add packages.
-        val classes = pkg.classEntries
-        ClassPathEntries(pkg.packageEntries, classes)
+      case pkg => ClassPathEntries(pkg.packageEntries, pkg.classEntries)
     }
   }
 

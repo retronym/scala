@@ -563,6 +563,23 @@ abstract class JpmsTest(classPathImpl: String) {
     assertTrue(errors.head, errors.head.contains("Unable to derive module descriptor"))
   }
 
+  @Test def multiReleaseJarOnModulePath(): Unit = {
+    // As javac does, for the class path and the module path alike: -release N sees the entries for N and older.
+    val running = Runtime.version().feature()
+    val library = List("-usejavacp", "--add-modules:scala.library")
+    val base, newer = fileFactory.tempDir()
+    assertNoErrors(compile(fileFactory("mr/A.scala", "package mr; class A { def base = 1 }") :: Nil, base, extraArgs = library))
+    assertNoErrors(compile(fileFactory("mr/A.scala", "package mr; class A { def newer = 1 }") :: Nil, newer, extraArgs = library))
+    val jar = createAutomaticModuleJar(fileFactory.tempDir().resolve("mr.jar"), "mr", contentsOf = Some(base), versions = Map(running -> newer))
+    def errors(member: String, release: Int) =
+      compile(fileFactory(s"class Client { new mr.A().$member }") :: Nil, fileFactory.tempDir(), List(jar),
+        List("-usejavacp", "--add-modules:scala.library,mr", "-release", release.toString))
+    assertNoErrors(errors("base", running - 1))
+    assertSingleError(errors("newer", running - 1), "value newer is not a member of mr.A")
+    assertNoErrors(errors("newer", running))
+    assertSingleError(errors("base", running), "value base is not a member of mr.A")
+  }
+
   @Test def clientsOfNamedModule(): Unit = {
     val p1Out = fileFactory.tempDir()
     assertNoErrors(compile(fileFactory(usesIncubator) :: Nil, p1Out, extraArgs = List("--add-modules:jdk.incubator.vector")))
@@ -599,10 +616,11 @@ abstract class JpmsTest(classPathImpl: String) {
     Files.write(dir.resolve("module-info.class"), cw.toByteArray)
   }
 
-  private def createAutomaticModuleJar(jar: Path, automaticModuleName: String, contentsOf: Option[Path] = None): Path = {
+  private def createAutomaticModuleJar(jar: Path, automaticModuleName: String, contentsOf: Option[Path] = None, versions: Map[Int, Path] = Map.empty): Path = {
     val manifest = new Manifest()
     manifest.getMainAttributes.put(Name.MANIFEST_VERSION, "1.0")
     if (automaticModuleName != null) manifest.getMainAttributes.put(new Name("Automatic-Module-Name"), automaticModuleName)
+    if (versions.nonEmpty) manifest.getMainAttributes.put(Name.MULTI_RELEASE, "true")
     val os = new ByteArrayOutputStream()
     manifest.write(os)
     val env = java.util.Collections.singletonMap("create", "true")
@@ -611,8 +629,9 @@ abstract class JpmsTest(classPathImpl: String) {
       val target = zipfs.getPath("/META-INF/MANIFEST.MF")
       Files.createDirectories(target.getParent)
       Files.write(target, os.toByteArray)
-      for (dir <- contentsOf; file <- Files.walk(dir).iterator.asScala if Files.isRegularFile(file)) {
-        val entry = zipfs.getPath("/" + dir.relativize(file).toString)
+      val contents = contentsOf.map("/" -> _).toList ++ versions.map { case (version, dir) => s"/META-INF/versions/$version/" -> dir }
+      for ((prefix, dir) <- contents; file <- Files.walk(dir).iterator.asScala if Files.isRegularFile(file)) {
+        val entry = zipfs.getPath(prefix + dir.relativize(file).toString)
         Files.createDirectories(entry.getParent)
         Files.copy(file, entry)
       }
