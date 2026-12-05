@@ -38,7 +38,10 @@ import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
  */
 final class ModulePathClassPath private (underlying: AggregateClassPath, resolver: ModuleGraphResolver) extends ClassPath with ModuleResolver {
   def resolve(sourceModule: Option[java.lang.module.ModuleDescriptor]): ModuleTable =
-    new GraphModuleTable(resolver.resolve(sourceModule.orNull))
+    new GraphModuleTable(resolveGraph(sourceModule))
+
+  private[nsc] def resolveGraph(sourceModule: Option[java.lang.module.ModuleDescriptor]): ResolvedModuleGraph =
+    resolver.resolve(sourceModule.orNull)
 
   def entries: Seq[ClassPath] = underlying.aggregates
 
@@ -60,23 +63,34 @@ object ModulePathClassPath {
   def apply(settings: Settings, containers: Seq[ClassPath], classPathFactory: ClassPathFactory): ModulePathClassPath = {
     def tagged(module: String)(cps: Seq[ClassPath]): Seq[ClassPath] = cps.map(new ModuleTaggedClassPath(_, s"module $module", _ => module))
 
-    // The system modules, for resolution. The classes come from the JrtClassPath or CtSymClassPath in `containers`.
+    val javac = containers.collectFirst { case j: JavacPlatformClassPath => j }
+    val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
+
+    // The system modules, for resolution. The classes come from the JrtClassPath or CtSymClassPath in `containers`,
+    // or both come from javac: the modules it observes, less those of the module path, whose own descriptors say
+    // which of them are automatic.
     val currentRelease = Runtime.version.feature
     val systemFinder = settings.releaseValue.map(_.toInt).filter(_ < currentRelease) match {
       case Some(release) if release < 9 =>
         settings.errorFn(s"-release $release cannot be used with -Yjpms: Java SE $release has no module system")
         ModuleFinder.ofSystem()
-      case Some(release) => SystemModules.ofRelease(release)
-      case None          => settings.systemPathValue.map(SystemModules.ofJdk).getOrElse(ModuleFinder.ofSystem())
+      case release => javac match {
+        case Some(javac) =>
+          val onModulePath = modulePath.flatMap { p =>
+            try ModuleFinder.of(p).findAll().asScala.map(_.descriptor.name) catch { case _: FindException => Nil }
+          }.toSet
+          FixedModuleFinder.newModuleFinder((javac.moduleDescriptors -- onModulePath).values.toList.asJava)
+        case None => release match {
+          case Some(release) => SystemModules.ofRelease(release)
+          case None          => settings.systemPathValue.map(SystemModules.ofJdk).getOrElse(ModuleFinder.ofSystem())
+        }
+      }
     }
-
-    val javac = containers.collectFirst { case j: JavacPlatformClassPath => j }
 
     val patches = JpmsSettings.patches(settings)
     val patchEntries = if (javac.isDefined) Nil else patches.toSeq.flatMap { case (module, paths) => paths.flatMap(p => tagged(module)(classPathFactory.classesInPath(p))) }
 
     // Module path elements are modules (JARs or exploded directories) or directories of modules. Earlier ones win.
-    val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
     // A module path entry that is not a module, such as a jar whose automatic module name can't be derived from
     // its file name (`foo_2.13-1.0.jar`: "2" is not a Java identifier), is an error, as with javac. It is skipped
     // rather than failing the whole module path.

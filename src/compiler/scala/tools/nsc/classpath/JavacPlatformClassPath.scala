@@ -130,7 +130,7 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       myElement = element
     }
 
-    lazy val packageEntries: Seq[PackageEntry] = subpackages.iterator.map(PackageEntryImpl(_)).toVector
+    def packageEntries: Seq[PackageEntry] = subpackages.iterator.map(PackageEntryImpl(_)).toVector
 
     lazy val topLevel: Map[String, TypeElement] = element match {
       case null => Map.empty
@@ -145,9 +145,26 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
       }
     }
 
-    lazy val classEntries: Seq[ClassFileEntry] =
+    lazy val classEntries: Seq[ClassFileEntry] = {
+      if (olderRelease) topLevel.valuesIterator.foreach(enterPackagesOfSupertypes)
       topLevel.valuesIterator.flatMap(fileOf).map(JpmsClassFileEntry(_, moduleName)).toVector
+    }
   }
+
+  private[this] val olderRelease = options.contains("--release")
+
+  // The description of an older release holds the classes outside its API that classes of the API extend
+  // (`jdk.jfr.internal.Control`), in packages that no module descriptor of that release names.
+  private def enterPackagesOfSupertypes(tpe: TypeElement): Unit =
+    for (parent <- tpe.getSuperclass :: tpe.getInterfaces.asScala.toList) parent match {
+      case declared: javax.lang.model.`type`.DeclaredType =>
+        val pkg = elements.getPackageOf(declared.asElement)
+        if (pkg != null && !index.containsKey(pkg.getQualifiedName.toString)) {
+          val entered = packageNamed(pkg.getQualifiedName.toString)
+          entered.module = elements.getModuleOf(pkg)
+        }
+      case _ =>
+    }
 
   private[this] val classFiles = mutable.HashMap.empty[TypeElement, Option[AbstractFile]]
 
@@ -166,16 +183,18 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
     case _ => tpe.getSimpleName.toString
   }
 
-  private[this] lazy val index: java.util.HashMap[String, Package] = {
-    val packages = new java.util.HashMap[String, Package]
-    def packageNamed(name: String): Package = packages.get(name) match {
-      case null =>
-        val pkg = new Package(name)
-        packages.put(name, pkg)
-        if (name != ClassPath.RootPackage) packageNamed(PackageNameUtils.separatePkgAndClassNames(name)._1).subpackages += name
-        pkg
-      case pkg => pkg
-    }
+  private[this] val index = new java.util.HashMap[String, Package]
+
+  private def packageNamed(name: String): Package = index.get(name) match {
+    case null =>
+      val pkg = new Package(name)
+      index.put(name, pkg)
+      if (name != ClassPath.RootPackage) packageNamed(PackageNameUtils.separatePkgAndClassNames(name)._1).subpackages += name
+      pkg
+    case pkg => pkg
+  }
+
+  locally {
     packageNamed(ClassPath.RootPackage)
     if (elements != null) {
       val modules = elements.getAllModuleElements.asScala.toList
@@ -189,7 +208,6 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
         if (!pkg.exported && pkg.module == null) pkg.module = module
       }
     }
-    packages
   }
 
   // All packages of a module are named in its descriptor. That of an older release (`ct.sym`) cannot be
@@ -231,6 +249,38 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
     }.toMap
   }
 
+  /** The descriptors of the modules that javac observes, as far as resolving a module graph needs them: without
+   *  services, and naming only the packages that are exported or opened.
+   */
+  def moduleDescriptors: Map[String, java.lang.module.ModuleDescriptor] = synchronized {
+    import java.lang.module.ModuleDescriptor
+    import scala.util.control.NonFatal
+    if (elements == null) Map.empty
+    else elements.getAllModuleElements.asScala.iterator.filterNot(_.isUnnamed).flatMap { module =>
+      val name = module.getQualifiedName.toString
+      try {
+        val builder = if (module.isOpen) ModuleDescriptor.newOpenModule(name) else ModuleDescriptor.newModule(name)
+        def targets(modules: java.util.List[_ <: ModuleElement]) = modules.asScala.iterator.map(_.getQualifiedName.toString).toSet.asJava
+        module.getDirectives.asScala.foreach {
+          case requires: ModuleElement.RequiresDirective =>
+            val modifiers = new java.util.HashSet[ModuleDescriptor.Requires.Modifier]
+            if (requires.isTransitive) modifiers.add(ModuleDescriptor.Requires.Modifier.TRANSITIVE)
+            if (requires.isStatic) modifiers.add(ModuleDescriptor.Requires.Modifier.STATIC)
+            val required = requires.getDependency.getQualifiedName.toString
+            if (required != "java.base") builder.requires(modifiers, required)
+          case exports: ModuleElement.ExportsDirective =>
+            val pkg = exports.getPackage.getQualifiedName.toString
+            if (exports.getTargetModules == null) builder.exports(pkg) else builder.exports(pkg, targets(exports.getTargetModules))
+          case opens: ModuleElement.OpensDirective if !module.isOpen =>
+            val pkg = opens.getPackage.getQualifiedName.toString
+            if (opens.getTargetModules == null) builder.opens(pkg) else builder.opens(pkg, targets(opens.getTargetModules))
+          case _ =>
+        }
+        Some(name -> builder.build())
+      } catch { case NonFatal(_) => None }
+    }.toMap
+  }
+
   /** The module of a package, or the empty string for a package that javac does not find in a named module. */
   def moduleOfPackage(pkg: String): String = synchronized {
     index.get(pkg) match {
@@ -269,7 +319,10 @@ final class JavacPlatformClassPath(options: List[String], fileManager: Option[Ja
   private[nsc] def list(inPackage: PackageName): ClassPathEntries = synchronized {
     index.get(inPackage.dottedString) match {
       case null => ClassPathEntries.empty
-      case pkg => ClassPathEntries(pkg.packageEntries, pkg.classEntries)
+      case pkg =>
+        // Listing the classes can add packages.
+        val classes = pkg.classEntries
+        ClassPathEntries(pkg.packageEntries, classes)
     }
   }
 
@@ -316,7 +369,12 @@ object JavacPlatformClassPath {
    *  compiler does not restrict what is read at all. `--add-exports` and `--add-reads` change what may be
    *  accessed, not what is found, and are likewise left to the `ModuleTable`.
    */
-  def options(settings: Settings): List[String] = {
+  def options(settings: Settings): List[String] = options(settings, allObservable = true)
+
+  /** @param allObservable Make every observable module a root. Otherwise the roots are those of javac for code in the
+   *                       unnamed module, and those of `--add-modules`.
+   */
+  def options(settings: Settings, allObservable: Boolean): List[String] = {
     def option(name: String, value: String) = if (value.isEmpty) Nil else List(name, value)
     val jpms = settings.Yjpms.value
     settings.releaseValue.filter(_.toInt != Runtime.version().feature()).toList.flatMap(List("--release", _)) :::
@@ -326,7 +384,9 @@ object JavacPlatformClassPath {
          option("--upgrade-module-path", settings.upgradeModulePath.value) :::
          option("--limit-modules", settings.limitModules.value.mkString(",")) :::
          settings.patchModule.value.flatMap(option("--patch-module", _))) :::
-      List("--add-modules", if (jpms && settings.modulePath.value.nonEmpty) "ALL-SYSTEM,ALL-MODULE-PATH" else "ALL-SYSTEM")
+      (if (allObservable) List("--add-modules", if (jpms && settings.modulePath.value.nonEmpty) "ALL-SYSTEM,ALL-MODULE-PATH" else "ALL-SYSTEM")
+       else if (jpms) option("--add-modules", settings.addModules.value.mkString(","))
+       else Nil)
   }
 
   /** The files that the options name, if a change to any of them can be told from its attributes. */

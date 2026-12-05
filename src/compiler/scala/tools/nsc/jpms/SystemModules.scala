@@ -58,7 +58,9 @@ private[nsc] object SystemModules {
             .map(p => dir.relativize(p.getParent).toString.stripSuffix("/").replace('/', '.'))
         }.toSet
         val bytes = Files.readAllBytes(moduleInfo)
-        ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes), () => (packages ++ packagesNamedIn(bytes)).asJava)
+        def read(bytes: Array[Byte]) = ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes), () => (packages ++ packagesNamedIn(bytes)).asJava)
+        // JDK 21's `ct.sym` names the main class of jdk.httpserver, for Java SE 18 to 20, through a constant that is not a class.
+        try read(bytes) catch { case _: java.lang.module.InvalidModuleDescriptorException => read(withoutMainClass(bytes)) }
       }
     }
     val names = modules.map(_.name).toSet
@@ -79,6 +81,15 @@ private[nsc] object SystemModules {
     d.rawVersion.ifPresent(v => b.version(v))
     d.mainClass.ifPresent(c => b.mainClass(c))
     b.build()
+  }
+
+  // Renames the `ModuleMainClass` attribute, so that it is skipped as an unknown one.
+  private def withoutMainClass(moduleInfo: Array[Byte]): Array[Byte] = {
+    val name = "ModuleMainClass".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val result = moduleInfo.clone()
+    val at = result.indexOfSlice(name)
+    if (at >= 0) result(at + name.length - 1) = '_'
+    result
   }
 
   /** The packages a `module-info` class file names. `ct.sym` only has `.sig` files for API packages, but a module's
