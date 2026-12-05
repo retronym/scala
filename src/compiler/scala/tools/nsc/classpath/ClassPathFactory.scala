@@ -53,15 +53,27 @@ class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry 
     if (useManifestClassPath) scala.tools.nsc.util.ClassPath.manifests.map(url => newClassPath(AbstractFile getResources url))
     else Nil
 
-  // Internal
-  protected def classesInPathImpl(path: String, expandStar: Boolean): List[ClassPath] =
+  /** The directories and archives named by `path`, for a classpath that opens them itself. */
+  def classContainersInPath(path: String, expandStar: Boolean): List[AbstractFile] =
     for {
       file <- expandPath(path, expandStar)
       dir <- {
         def asImage = if (file.endsWith(".jimage")) Some(settings.pathFactory.getFile(file)) else None
         Option(settings.pathFactory.getDirectory(file)).orElse(asImage)
       }
-    } yield newClassPath(dir)
+    } yield dir
+
+  /** The directories and archives in the directories named by `path`, a la extdir. */
+  def classContainersOfDirsInPath(path: String): List[AbstractFile] =
+    for {
+      dir <- expandPath(path, expandStar = false)
+      name <- expandDir(dir)
+      entry <- Option(settings.pathFactory.getDirectory(name))
+    } yield entry
+
+  // Internal
+  protected def classesInPathImpl(path: String, expandStar: Boolean): List[ClassPath] =
+    classContainersInPath(path, expandStar).map(newClassPath)
 
   private def createSourcePath(file: AbstractFile): ClassPath = file match {
     case archive: InMemoryArchive =>

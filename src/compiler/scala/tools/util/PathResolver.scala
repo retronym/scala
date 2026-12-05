@@ -207,7 +207,9 @@ object PathResolver {
     }
 }
 
-final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistry = new CloseableRegistry) {
+final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistry, javaFileManager: Option[javax.tools.JavaFileManager]) {
+  def this(settings: Settings, closeableRegistry: CloseableRegistry) = this(settings, closeableRegistry, None)
+  def this(settings: Settings) = this(settings, new CloseableRegistry)
 
   private val classPathFactory = new ClassPathFactory(settings, closeableRegistry)
 
@@ -256,7 +258,42 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
     import classPathFactory._
 
     // Assemble the elements!
-    def basis = List[Iterable[ClassPath]](
+    def basis: List[Iterable[ClassPath]] =
+      if (JavaFileManagerClassPath.mode(settings, javaFileManager) != JavaFileManagerClassPath.Off) fileManagerBasis
+      else defaultBasis
+
+    /** The same elements as `defaultBasis`, in the same order, seen through a `javax.tools.JavaFileManager`. */
+    private def fileManagerBasis: List[Iterable[ClassPath]] = {
+      val all = !settings.javabootclasspath.isSetByUser && JavaFileManagerClassPath.mode(settings, javaFileManager) == JavaFileManagerClassPath.All
+      val javacPlatform = all && JavacPlatformClassPath.isSupported(settings)
+      // Listed through a file manager, the classes of the JDK do not say which module they are in.
+      val systemModules = all && !javacPlatform && !settings.Yjpms.value && JavaFileManagerClassPath.coversJdk(settings, javaFileManager)
+      val jdk =
+        if (javacPlatform) List(JavacPlatformClassPath.create(settings, javaFileManager, closeableRegistry))
+        else if (settings.javabootclasspath.isSetByUser || systemModules) Nil
+        else jrt
+      javaFileManager match {
+        case Some(fileManager) =>
+          // The tool has put the classpath and sourcepath into the file manager.
+          List(jdk, List(JavaFileManagerClassPath.supplied(fileManager, systemModules)))
+        case None =>
+          val classes =
+            classContainersInPath(javaBootClassPath, expandStar = false) :::
+            classContainersOfDirsInPath(javaExtDirs) :::
+            classContainersInPath(javaUserClassPath, expandStar = true) :::
+            classContainersInPath(scalaBootClassPath, expandStar = false) :::
+            classContainersOfDirsInPath(scalaExtDirs) :::
+            classContainersInPath(userClassPath, expandStar = true)
+          val sources = scala.tools.nsc.util.ClassPath.expandPath(sourcePath, expandStar = false).flatMap(f => Option(settings.pathFactory.getDirectory(f)))
+          List(
+            jdk,
+            JavaFileManagerClassPath.create(classes.distinct, sources, systemModules, settings, closeableRegistry),
+            classesInManifest(useManifestClassPath)
+          )
+      }
+    }
+
+    private def defaultBasis = List[Iterable[ClassPath]](
       if (settings.javabootclasspath.isSetByUser)   // respect explicit `-javabootclasspath rt.jar`
         Nil
       else jrt,                                     // 0. The Java 9+ classpath (backed by the ct.sym or jrt:/ virtual system, if available)
@@ -293,16 +330,22 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
   import PathResolver.MkLines
 
   def result: ClassPath = {
-    val cp = computeResult()
-    if (settings.Ylogcp.value) {
-      Console.print(f"Classpath built from ${settings.toConciseString} %n")
-      Console.print(s"Defaults: ${PathResolver.Defaults}")
-      Console.print(s"Calculated: $Calculated")
+    if (settings.Yjpms.value) {
+      val cp = scala.tools.nsc.jpms.ModulePathClassPath(settings, containers, classPathFactory)
+      if (settings.Ylogcp.value) Console.println(s"JPMS class path: $cp")
+      cp
+    } else {
+      val cp = computeResult()
+      if (settings.Ylogcp.value) {
+        Console.print(f"Classpath built from ${settings.toConciseString} %n")
+        Console.print(s"Defaults: ${PathResolver.Defaults}")
+        Console.print(s"Calculated: $Calculated")
 
-      val xs = Calculated.basis.drop(2).flatten.distinct
-      Console.print(xs.mkLines(s"After java boot/extdirs classpath has ${xs.size} entries:", indented = true))
+        val xs = Calculated.basis.drop(2).flatten.distinct
+        Console.print(xs.mkLines(s"After java boot/extdirs classpath has ${xs.size} entries:", indented = true))
+      }
+      cp
     }
-    cp
   }
 
   def resultAsURLs: Seq[URL] = result.asURLs

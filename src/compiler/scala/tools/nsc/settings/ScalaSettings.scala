@@ -60,6 +60,18 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val classpath     = PathSetting   ("-classpath", "Specify where to find user class files.", defaultClasspath) withAbbreviation "-cp" withAbbreviation "--class-path"
   val outdir        = OutputSetting (".").withPostSetHook(s => try outputDirs.setSingleOutput(s.value) catch { case FatalError(msg) => errorFn(msg) }).tap(_.postSetHook())
 
+  val Yjpms             = BooleanSetting("-Yjpms", "Enable experimental (and incomplete) support for JPMS.").internalOnly()
+
+  // The JPMS options, with javac's names and syntax: one value per occurrence, repeatable where javac's are.
+  val modulePath        = StringSetting("--module-path", "path", "Where to find application modules.").withAbbreviation("-p").internalOnly()
+  val upgradeModulePath = StringSetting("--upgrade-module-path", "path", "Where to find modules that replace upgradeable modules in the runtime image.").internalOnly()
+  val addModules        = RepeatableStringSetting("--add-modules", "module(,module)*", "Root modules to resolve in addition to the initial modules. May also be ALL-DEFAULT, ALL-SYSTEM or ALL-MODULE-PATH.").internalOnly()
+  val limitModules      = RepeatableStringSetting("--limit-modules", "module(,module)*", "Limit the universe of observable modules.").internalOnly()
+  val addExports        = RepeatableStringSetting("--add-exports", "module/package=other-module(,other-module)*", "Export a package to other modules, or to ALL-UNNAMED, in addition to its module's declaration.").internalOnly()
+  val addReads          = RepeatableStringSetting("--add-reads", "module=other-module(,other-module)*", "Make a module read other modules, or ALL-UNNAMED, in addition to its declaration.").internalOnly()
+  val patchModule       = RepeatableStringSetting("--patch-module", "module=path", "Override or augment a module with classes, or the sources being compiled, in the given paths.").internalOnly()
+  def jpmsOptions: List[Setting] = List(modulePath, upgradeModulePath, addModules, limitModules, addExports, addReads, patchModule)
+
   val nospecialization = BooleanSetting("-no-specialization", "Ignore @specialize annotations.") withAbbreviation "--no-specialization"
 
   // Would be nice to build this dynamically from scala.languageFeature.
@@ -351,6 +363,16 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val Yreplsync       = new BooleanSetting    ("-Yrepl-sync", "Legacy setting for sbt compatibility, unused.", default = false).internalOnly()
   val Yscriptrunner   = StringSetting     ("-Yscriptrunner", "classname", "Specify a scala.tools.nsc.ScriptRunner (default, resident, shutdown, or a class name).", "default")
   val YdisableFlatCpCaching  = BooleanSetting    ("-Yno-flat-classpath-cache", "Do not cache flat classpath representation of classpath elements from jars across compiler instances.").withAbbreviation("-YdisableFlatCpCaching")
+  val YclasspathFileManager = ChoiceSetting(
+    name    = "-Yclasspath-file-manager",
+    helpArg = "mode",
+    descr   = "Look up classes through a javax.tools.JavaFileManager, as javac does, instead of the compiler's own handling of JARs and directories.",
+    choices = List("off", "classpath", "all"),
+    default = "off",
+    choicesHelp = List(
+      "Use the compiler's own classpath implementation.",
+      "Use a file manager for the classpath and sourcepath.",
+      "Also take the classes of the JDK and, under -Yjpms, of the module path from javac (Java 18 and later), which is given -release, -system and the module options."))
   // Zinc adds YdisableFlatCpCaching automatically for straight-to-JAR compilation, this is a way to override that choice.
   val YforceFlatCpCaching  = BooleanSetting    ("-Yforce-flat-cp-cache", "Force caching flat classpath representation of classpath elements from jars across compiler instances. Has precedence over: " + YdisableFlatCpCaching.name).internalOnly()
   val YcachePluginClassLoader  = CachePolicy.setting("plugin", "compiler plugins")

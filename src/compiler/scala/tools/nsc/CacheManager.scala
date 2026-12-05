@@ -67,6 +67,8 @@ object CacheManager {
   final val JrtClasspath = "jrt-classpath"
   /** The classes of an earlier JDK release, from `ct.sym`. */
   final val CtSymClasspath = "ct-sym-classpath"
+  /** The contents of several consecutive class path entries, seen through a `javax.tools.JavaFileManager`. */
+  final val ClasspathFileManager = "classpath-file-manager"
   /** A class loader for macros. */
   final val MacroClassLoader = "macro-class-loader"
   /** A class loader for compiler plugins. */
