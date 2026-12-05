@@ -111,14 +111,20 @@ public final class ModuleGraphResolver {
      * The default set of root modules when the main module is the unnamed module (JEP 261): every system module that
      * exports at least one package without qualification.
      *
+     * In Java SE 9 and 10, which still had the Java EE modules, `java.se` stood in for the `java.*` modules among
+     * the roots, so that the Java EE modules were not resolved by default.
+     *
      * TODO JPMS Incubator modules are excluded by name. The JDK marks them with the ModuleResolution attribute
      *      (DO_NOT_RESOLVE_BY_DEFAULT), which has no public API.
      */
     private Set<String> defaultRootModules() {
         Set<String> result = new LinkedHashSet<>();
+        boolean hasJavaEE = systemFinder.find("java.se.ee").isPresent() && systemFinder.find("java.se").isPresent();
+        if (hasJavaEE) result.add("java.se");
         for (ModuleReference ref : systemFinder.findAll()) {
             ModuleDescriptor descriptor = ref.descriptor();
             if (descriptor.name().startsWith("jdk.incubator.")) continue;
+            if (hasJavaEE && descriptor.name().startsWith("java.")) continue;
             if (descriptor.exports().stream().anyMatch(e -> !e.isQualified())) result.add(descriptor.name());
         }
         return result;
