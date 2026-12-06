@@ -905,6 +905,7 @@ trait Contexts { self: AbstractAnalyzer with ImportTracking =>
      *    refers to that class.
      *  - A method or field is accessible through its qualifying type, `pre`, rather than through the class that
      *    declares it, so public members that an exported class inherits from an unexported one are accessible.
+     *    For a compound qualifying type, such as an inferred least upper bound, that is the class bytecode names.
      *    Members of packages (that is, of package objects) belong to the package object's class.
      *
      *  The accessing module is that of the compilation unit, as code at the top level of a file has a package
@@ -937,6 +938,12 @@ trait Contexts { self: AbstractAnalyzer with ImportTracking =>
       else if (sym.isTerm) {
         val qualifier = pre.widen.typeSymbol
         if (qualifier.hasPackageFlag) classAccessible(sym)
+        else if (qualifier.isRefinementClass) {
+          // A refinement has no class of its own. Bytecode names the parent that the type erases to, or, if the
+          // member is not one of that parent's, the class that declares the member.
+          val erased = erasure.intersectionDominator(pre.widen.parents).typeSymbol
+          sym.owner.isRefinementClass || classAccessible(if (erased.isNonBottomSubClass(sym.owner)) erased else sym.owner)
+        }
         else if (qualifier.isClass) classAccessible(qualifier)
         else true
       }
