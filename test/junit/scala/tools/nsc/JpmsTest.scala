@@ -371,6 +371,9 @@ abstract class JpmsTest(classPathImpl: String) {
       fileFactory("a/api/Api.scala",
         """package a.api
           |class Pub extends a.impl.HiddenBase
+          |trait Tag { def tag = 4 }
+          |class Tagged1 extends a.impl.HiddenBase with Tag
+          |class Tagged2 extends a.impl.HiddenBase with Tag
           |object Api {
           |  type Alias = a.impl.Hidden
           |  type PubAlias = Pub
@@ -404,6 +407,23 @@ abstract class JpmsTest(classPathImpl: String) {
   @Test def memberOfInaccessibleQualifyingType(): Unit = {
     assertNoErrors(compileClientOfA("class B { a.api.Api.hidden }"))
     assertSingleError(compileClientOfA("class B { a.api.Api.hidden.m }"), "method m in class Hidden cannot be accessed")
+  }
+
+  @Test def memberOfCompoundQualifyingType(): Unit = {
+    // The least upper bound of Tagged1 and Tagged2 is `a.impl.HiddenBase with a.api.Tag`, which erases to HiddenBase.
+    val tagged = "List(new a.api.Tagged1, new a.api.Tagged2).head"
+    compileClientOfA(s"class B { $tagged.inherited }") match {
+      case msg :: Nil => assertEquals(
+        """package a.impl is declared in module a, which does not export it
+          |Use --add-exports a/a.impl=b to export it anyway""".stripMargin,
+        msg.linesIterator.drop(1).mkString("\n"))
+      case msgs => throw new AssertionError(msgs.mkString("\n"))
+    }
+    // `tag` is not a member of HiddenBase, so the reference in bytecode names the exported a.api.Tag.
+    val out = fileFactory.tempDir()
+    assertNoErrors(compileClientOfA(s"object B { def main(args: Array[String]): Unit = println($tagged.tag) }", out = out))
+    assertEquals("4", runOnModulePath(List(moduleA, out), "b/b.B"))
+    assertNoErrors(compileClientOfA("class B { def f(x: a.api.Pub with a.api.Tag) = x.inherited + x.tag }"))
   }
 
   @Test def typeAliasToUnexportedClass(): Unit = {
