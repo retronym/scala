@@ -89,6 +89,27 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
   override def toString: String = s"JarIndexClassPath($jar)"
 }
 
+private[nsc] object JarIndexes {
+  /** Where indexes are kept for this compiler, if it reads JARs through them: the setting, or else the cache manager's. */
+  def directory(settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JPath] =
+    if (settings.YjarIndex.value.nonEmpty) Some(java.nio.file.Paths.get(settings.YjarIndex.value))
+    else registry.cacheManager.jarIndexDirectory
+
+  private final class Handle(val index: JarIndex) extends AutoCloseable {
+    def close(): Unit = if (index != null) index.close()
+  }
+
+  /** The index of a module path JAR, shared through the cache manager by everything that reads the JAR as a module:
+   *  the module path of each compiler and each javac task. Null if the JAR cannot be read through an index.
+   */
+  def leaseModule(registry: scala.tools.nsc.CloseableRegistry, jar: JPath, directory: JPath): JarIndex =
+    registry.acquire(scala.tools.nsc.CacheManager.JarIndex, CacheKey(("module", directory)), List(jar)) {
+      val opened = try JarIndex.open(jar, directory, false, IndexedJavaFileManager.javacModuleName(_)) catch { case _: java.io.IOException => null }
+      if (opened != null && ((opened.flags & JarIndex.MULTI_RELEASE) != 0 || opened.moduleName == null)) { opened.close(); new Handle(null) }
+      else new Handle(opened)
+    }.index
+}
+
 object JarIndexClassPath {
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.

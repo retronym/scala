@@ -110,16 +110,16 @@ object JavacModuleInfo {
    *
    *  @param moduleClasses where the classes of the module are, for javac to check the declaration against
    *  @param options       the options of javac that say where other modules are found
-   *  @param jarIndexes    where the indexes of JARs are kept, if the JARs of the module path are to be read through them
+   *  @param jarIndexes    the index of a module path JAR, or null for a JAR that javac is to read. None if no JAR is read through an index.
    */
-  def compile(source: SourceFile, moduleName: String, moduleClasses: java.nio.file.Path, options: List[String], jarIndexes: Option[java.nio.file.Path] = None): Either[List[Problem], Array[Byte]] = {
+  def compile(source: SourceFile, moduleName: String, moduleClasses: java.nio.file.Path, options: List[String], jarIndexes: Option[java.nio.file.Path => scala.tools.nsc.classpath.JarIndex] = None): Either[List[Problem], Array[Byte]] = {
     val problems = new Problems
     val standard: StandardJavaFileManager = compiler.getStandardFileManager(problems, null, null)
     // With indexes, the module path is given to the file manager and not to javac as an option.
     val modulePathAt = options.indexOf("--module-path")
     val (underlying: JavaFileManager, javacOptions) = jarIndexes match {
-      case Some(directory) if modulePathAt >= 0 =>
-        val indexed = new scala.tools.nsc.classpath.IndexedJavaFileManager(standard, null, directory, null)
+      case Some(index) if modulePathAt >= 0 =>
+        val indexed = new scala.tools.nsc.classpath.IndexedJavaFileManager(standard, (jar: java.nio.file.Path) => index(jar))
         val entries = options(modulePathAt + 1).split(java.io.File.pathSeparator).iterator.filter(_.nonEmpty).map(java.nio.file.Paths.get(_)).toList
         indexed.setModulePath(entries.asJava)
         (indexed, options.take(modulePathAt) ::: options.drop(modulePathAt + 2))

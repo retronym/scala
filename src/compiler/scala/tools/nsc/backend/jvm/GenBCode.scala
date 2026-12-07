@@ -109,7 +109,7 @@ abstract class GenBCode extends SubComponent {
         val output = settings.outputDirs.outputDirFor(m.unit.source.file)
         val onlyJavaSource = currentRun.units.forall(u => !u.isJava || (u eq m.unit))
         if (onlyJavaSource && m.declaration.name.nonEmpty && output.file != null && output.isDirectory)
-          jpms.JavacModuleInfo.compile(m.unit.source, m.declaration.name, output.file.toPath, jpms.JavacModuleInfo.options(settings), Option(settings.YjarIndex.value).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))) match {
+          jpms.JavacModuleInfo.compile(m.unit.source, m.declaration.name, output.file.toPath, jpms.JavacModuleInfo.options(settings), scala.tools.nsc.classpath.JarIndexes.directory(settings, global.closeableRegistry).map(directory => (jar: java.nio.file.Path) => scala.tools.nsc.classpath.JarIndexes.leaseModule(global.closeableRegistry, jar, directory))) match {
             case Right(bytes)   => postProcessor.classfileWriter.writeClass("module-info", bytes, m.unit.source.file)
             case Left(problems) => problems.foreach(p => reporter.error(if (p.offset < 0) m.pos else m.unit.position(p.offset), p.message))
           }

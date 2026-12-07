@@ -33,18 +33,12 @@ import scala.tools.nsc.util.ClassPath
  *
  *  The index is built once and not changed, so an entry can be shared between compilers.
  */
-final class JavacModulePathEntry(val path: JPath, jarIndexes: Option[JPath] = None) extends Closeable {
+final class JavacModulePathEntry(val path: JPath, leasedIndex: JarIndex = null) extends Closeable {
   import JavacModulePathEntry._
 
   // A JAR whose index records what javac calls it as a module. Such a JAR is read through the index, and javac's
   // file manager is not created for it.
-  private[this] val index: JarIndex = jarIndexes match {
-    case Some(directory) if Files.isRegularFile(path) =>
-      val opened = try JarIndex.open(path, directory, false, IndexedJavaFileManager.javacModuleName(_)) catch { case _: java.io.IOException => null }
-      if (opened != null && ((opened.flags & JarIndex.MULTI_RELEASE) != 0 || opened.moduleName == null)) { opened.close(); null }
-      else opened
-    case _ => null
-  }
+  private[this] val index: JarIndex = leasedIndex
 
   private[this] lazy val fileManager: StandardJavaFileManager = ToolProvider.getSystemJavaCompiler.getStandardFileManager(null, null, null)
 
@@ -166,7 +160,7 @@ final class JavacModulePathEntry(val path: JPath, jarIndexes: Option[JPath] = No
     }
   }
 
-  def close(): Unit = if (index != null) index.close() else fileManager.close()
+  def close(): Unit = if (index == null) fileManager.close()
 
   override def toString: String = s"JavacModulePathEntry($path)"
 }
@@ -243,12 +237,18 @@ object JavacModulePathClassPath {
   def apply(settings: Settings, registry: CloseableRegistry): JavacModulePathClassPath = {
     val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
     val paths = settings.modulePath.value.split(JFile.pathSeparator).iterator.filter(_.nonEmpty).map(java.nio.file.Paths.get(_)).toList
-    val jarIndexes = Option(settings.YjarIndex.value).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
+    val jarIndexes = JarIndexes.directory(settings, registry)
+    // The index of a JAR is leased by this compiler, beside the entry, so that the javac task for module-info.class
+    // finds it open.
+    def index(path: JPath): JarIndex = jarIndexes match {
+      case Some(directory) if Files.isRegularFile(path) => JarIndexes.leaseModule(registry, path, directory)
+      case _ => null
+    }
     val entries = paths.map { path =>
       if (caching && registry.cacheManager.isStable(path))
-        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac-module-path-entry", path, jarIndexes)), List(path))(new JavacModulePathEntry(path, jarIndexes))
+        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac-module-path-entry", path, jarIndexes)), List(path))(new JavacModulePathEntry(path, index(path)))
       else {
-        val entry = new JavacModulePathEntry(path, jarIndexes)
+        val entry = new JavacModulePathEntry(path, index(path))
         registry.registerCloseable(entry)
         entry
       }

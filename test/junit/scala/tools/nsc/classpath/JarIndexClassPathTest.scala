@@ -65,6 +65,27 @@ class JarIndexClassPathTest {
     } finally registry.close()
   }
 
+  @Test def theCacheManagerSuppliesTheDirectory(): Unit = {
+    val jar = libraryJar
+    val dir = Files.createTempDirectory("jar-index")
+    val manager = new scala.tools.nsc.DefaultCacheManager(-1) {
+      override def jarIndexDirectory: Option[java.nio.file.Path] = Some(dir)
+    }
+    val registry = new CloseableRegistry(manager)
+    try {
+      val classPath = ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar), new Settings, registry)
+      assertTrue(classPath.toString, classPath.isInstanceOf[JarIndexClassPath])
+      assertTrue(Files.list(dir).count() == 1)
+      // Everything that reads the JAR as a module shares one index.
+      val first = JarIndexes.leaseModule(registry, jar.toPath, dir)
+      val second = JarIndexes.leaseModule(new CloseableRegistry(manager), jar.toPath, dir)
+      assertNotNull(first)
+      assertSame(first, second)
+      // The name javac derives: from the manifest of the library's JAR, or from the name of the JAR packed for this test.
+      assertTrue(first.moduleName, first.moduleName == "scala.library" || first.moduleName.startsWith("library"))
+    } finally { registry.close(); manager.close() }
+  }
+
   @Test def javacCompilesAgainstTheIndex(): Unit = {
     val jar = libraryJar
     val dir = Files.createTempDirectory("jar-index")

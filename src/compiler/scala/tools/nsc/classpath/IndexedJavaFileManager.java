@@ -62,6 +62,18 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
     delegate.setLocationFromPaths(StandardLocation.CLASS_PATH, unindexed);
   }
 
+  private java.util.function.Function<Path, JarIndex> moduleIndexes;
+
+  /** A file manager that serves only the module path from indexes.
+   *
+   *  @param moduleIndexes the index of a module path JAR, or null if the JAR is not read through one. The indexes
+   *                       are the caller's to close.
+   */
+  public IndexedJavaFileManager(StandardJavaFileManager delegate, java.util.function.Function<Path, JarIndex> moduleIndexes) throws IOException {
+    this(delegate, null, null, null);
+    this.moduleIndexes = moduleIndexes;
+  }
+
   /** What javac calls a JAR as a module, or null if javac has no name for it. */
   public static String javacModuleName(Path jar) {
     try (StandardJavaFileManager fm = ToolProvider.getSystemJavaCompiler().getStandardFileManager(null, null, null)) {
@@ -80,10 +92,16 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
   public void setModulePath(List<Path> entries) throws IOException {
     List<Path> rest = new ArrayList<>();
     for (Path entry : entries) {
-      JarIndex index = Files.isRegularFile(entry) ? JarIndex.open(entry, cacheDir, false, IndexedJavaFileManager::javacModuleName) : null;
-      if (index != null && ((index.flags & JarIndex.MULTI_RELEASE) != 0 || index.moduleName() == null)) { index.close(); index = null; }
+      JarIndex index;
+      if (!Files.isRegularFile(entry)) index = null;
+      else if (moduleIndexes != null) index = moduleIndexes.apply(entry);
+      else {
+        index = JarIndex.open(entry, cacheDir, false, IndexedJavaFileManager::javacModuleName);
+        if (index != null && ((index.flags & JarIndex.MULTI_RELEASE) != 0 || index.moduleName() == null)) { index.close(); index = null; }
+        if (index != null) owned.add(index);
+      }
       if (index == null) rest.add(entry);
-      else { owned.add(index); modules.add(new ModuleLocation(index, index.moduleName())); }
+      else modules.add(new ModuleLocation(index, index.moduleName()));
     }
     forwardModulePath = !rest.isEmpty();
     if (forwardModulePath) fileManager.setLocationFromPaths(StandardLocation.MODULE_PATH, rest);

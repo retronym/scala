@@ -56,6 +56,15 @@ trait CacheManager {
     val name = classPathEntry.getFileName
     name != null && (name.toString.endsWith(".jar") || name.toString.endsWith(".zip")) && Files.isRegularFile(classPathEntry)
   }
+
+  /** The directory of JAR indexes, if the compilers of this manager are to read JARs through them.
+   *
+   *  An index is a file per JAR that holds its package tree and where each of its files is, so that a JAR's
+   *  central directory is read once per machine and not once per JVM or per javac file manager. A tool that
+   *  sets this owns the directory: it can write the indexes ahead of the build and prune them. `-Yjar-index`
+   *  takes precedence.
+   */
+  def jarIndexDirectory: Option[Path] = None
 }
 
 object CacheManager {
@@ -73,6 +82,8 @@ object CacheManager {
   final val CtSymClasspath = "ct-sym-classpath"
   /** The contents of several consecutive class path entries, seen through a `javax.tools.JavaFileManager`. */
   final val ClasspathFileManager = "classpath-file-manager"
+  /** The index of a JAR. */
+  final val JarIndex = "jar-index"
   /** A class loader for macros. */
   final val MacroClassLoader = "macro-class-loader"
   /** A class loader for compiler plugins. */

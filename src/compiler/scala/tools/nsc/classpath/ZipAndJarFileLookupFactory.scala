@@ -152,14 +152,15 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
-  /** With `-Yjar-index`, a JAR is read through its index, kept under a key of its own beside the unindexed entry. */
+  /** With a directory of JAR indexes, a JAR is read through its index, kept under a key of its own beside the unindexed entry. */
   override def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
-    val indexDirectory = settings.YjarIndex.value
-    if (indexDirectory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) super.create(zipFile, settings, closeableRegistry)
+    val directory = JarIndexes.directory(settings, closeableRegistry)
+    if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) super.create(zipFile, settings, closeableRegistry)
     else {
+      val indexDirectory = directory.get
       val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
       def indexed: ClassPath with Closeable =
-        JarIndexClassPath.create(zipFile.file, java.nio.file.Paths.get(indexDirectory)).getOrElse(createForZipFile(zipFile, settings.releaseValue))
+        JarIndexClassPath.create(zipFile.file, indexDirectory).getOrElse(createForZipFile(zipFile, settings.releaseValue))
       if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, settings.releaseValue)), zipFile.file.toPath :: Nil)(indexed)
       else {
         val result = indexed
