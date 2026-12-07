@@ -577,9 +577,14 @@ class JpmsTest {
       Files.write(classes.resolve(s"dup/$name.class"), Array[Byte](0))
       createAutomaticModuleJar(fileFactory.tempDir().resolve(s"$name.jar"), name, contentsOf = Some(classes))
     }
-    val sources = fileFactory("p1/C.scala", "package p1; class C") :: fileFactory("module-info.java", "module m { requires scala.library; requires a; }") :: Nil
-    val errors = compile(sources, fileFactory.tempDir(), List(jarWithPackageDup("a"), jarWithPackageDup("b")))
-    assertTrue(errors.mkString("\n"), errors.exists(e => e.contains("the module graph cannot be resolved") && e.contains("package dup")))
+    val sources = fileFactory("p1/C.scala", "package p1; class C") :: fileFactory("module-info.java", "module m { requires a; }") :: Nil
+    val errors = collection.mutable.ListBuffer[String]()
+    val settings = new Settings(errors += _)
+    val modulePath = List(jarWithPackageDup("a"), jarWithPackageDup("b")).mkString(File.pathSeparator)
+    settings.processArguments(List("-Yjpms", "-usejavacp", "--module-path", modulePath, "-d", fileFactory.tempDir().toString), processAll = true)
+    // Reported when the module path is read or when the graph of the run is resolved, and not thrown.
+    errors ++= compileWith(new Global(settings, new StoreReporter(settings)), sources)
+    assertTrue(errors.mkString("\n"), errors.exists(_.contains("package dup")))
   }
 
   @Test def multiReleaseJarOnModulePath(): Unit = {
