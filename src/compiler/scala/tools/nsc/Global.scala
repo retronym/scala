@@ -1294,7 +1294,14 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
       jpmsModuleTableResolved = true
       classPath match {
         case resolver: jpms.ModuleResolver if settings.Yjpms.value =>
-          resolver.resolve(_jpmsSourceModule.flatMap(_.declaration.descriptor))
+          try resolver.resolve(_jpmsSourceModule.flatMap(_.declaration.descriptor))
+          catch {
+            // A module graph that can't be resolved (a required module is missing, two modules export one package
+            // to a third) is a mistake in the build, to be reported like any other.
+            case ex @ (_: java.lang.module.FindException | _: java.lang.module.ResolutionException) =>
+              globalError(_jpmsSourceModule.fold[Position](NoPosition)(_.pos), s"the module graph cannot be resolved: ${ex.getMessage}")
+              jpms.ModuleTable.Unrestricted
+          }
         case _ =>
           jpms.ModuleTable.Unrestricted
       }

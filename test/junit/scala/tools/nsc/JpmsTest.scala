@@ -569,6 +569,19 @@ class JpmsTest {
     assertTrue(errors.head, errors.head.contains("Unable to derive module descriptor"))
   }
 
+  @Test def unresolvableModuleGraphIsAnError(): Unit = {
+    // Two automatic modules with the same package, both read by the module being compiled.
+    def jarWithPackageDup(name: String) = {
+      val classes = fileFactory.tempDir()
+      Files.createDirectories(classes.resolve("dup"))
+      Files.write(classes.resolve(s"dup/$name.class"), Array[Byte](0))
+      createAutomaticModuleJar(fileFactory.tempDir().resolve(s"$name.jar"), name, contentsOf = Some(classes))
+    }
+    val sources = fileFactory("p1/C.scala", "package p1; class C") :: fileFactory("module-info.java", "module m { requires scala.library; requires a; }") :: Nil
+    val errors = compile(sources, fileFactory.tempDir(), List(jarWithPackageDup("a"), jarWithPackageDup("b")))
+    assertTrue(errors.mkString("\n"), errors.exists(e => e.contains("the module graph cannot be resolved") && e.contains("package dup")))
+  }
+
   @Test def multiReleaseJarOnModulePath(): Unit = {
     // As javac does, for the class path and the module path alike: -release N sees the entries for N and older.
     val running = Runtime.version().feature()
