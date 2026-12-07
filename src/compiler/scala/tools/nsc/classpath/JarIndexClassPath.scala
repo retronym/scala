@@ -51,12 +51,17 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
         else {
           val first = index.firstEntry(pkg)
           val builder = Vector.newBuilder[ClassFileEntry]
+          val hasTasty = index.hasTasty(pkg)
+          val prefix = pathPrefix(name)
           var e = first
           while (e < first + index.entryCount(pkg)) {
-            val fileName = index.entryName(e)
-            // A class file with a TASTy file beside it is for the JVM, not for a compiler.
-            if (fileName.endsWith(".class") && index.findEntry(pkg, FileUtils.classNameToTasty(fileName)) < 0)
-              builder += ClassFileEntryImpl(member(name, fileName, e))
+            // The name of a file that is not a class is not decoded.
+            if (index.isClass(e)) {
+              val fileName = index.entryName(e)
+              // A class file with a TASTy file beside it is for the JVM, not for a compiler.
+              if (!hasTasty || index.findEntry(pkg, FileUtils.classNameToTasty(fileName)) < 0)
+                builder += ClassFileEntryImpl(member(prefix, fileName, e))
+            }
             e += 1
           }
           builder.result()
@@ -66,17 +71,20 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
     }
   }
 
-  private def member(pkg: String, fileName: String, entry: Int): AbstractFile = {
-    val path = if (pkg.isEmpty) fileName else pkg.replace('.', '/') + "/" + fileName
-    new archive.Member(path, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry))
-  }
+  private def pathPrefix(pkg: String): String = if (pkg.isEmpty) "" else pkg.replace('.', '/') + "/"
+
+  private def member(pathPrefix: String, fileName: String, entry: Int): AbstractFile =
+    new archive.Member(pathPrefix + fileName, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry))
 
   private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
 
   override def findClass(className: String): Option[ClassRepresentation] = {
-    val (pkg, simpleName) = PackageNameUtils.separatePkgAndClassNames(className)
-    val fileName = simpleName + ".class"
-    classes(PackageName(pkg)).find(_.fileName == fileName)
+    val (pkgName, simpleName) = PackageNameUtils.separatePkgAndClassNames(className)
+    // Found in the index by name, without listing the package.
+    val pkg = index.packageIndex(pkgName)
+    val entry = if (pkg < 0) -1 else index.findEntry(pkg, simpleName, ".class")
+    if (entry < 0 || (index.hasTasty(pkg) && index.findEntry(pkg, FileUtils.classNameToTasty(simpleName + ".class")) >= 0)) None
+    else Some(ClassFileEntryImpl(member(pathPrefix(pkgName), simpleName + ".class", entry)))
   }
 
   def findClassFile(className: String): Option[AbstractFile] = findClass(className).flatMap(_.binary)
