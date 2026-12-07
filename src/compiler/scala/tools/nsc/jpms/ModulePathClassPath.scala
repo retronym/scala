@@ -95,7 +95,14 @@ object ModulePathClassPath {
     // (incremental) compilations. Those belong to the module being compiled, not to the unnamed module.
     // One class path of a file manager can cover the output directory together with its neighbours.
     val outputDirs = JpmsSettings.outputDirs(settings)
-    def hasOutputDir(cp: ClassPath) = cp.asClassPathStrings.exists(p => outputDirs(JpmsSettings.realPath(Paths.get(p))))
+    // Resolving a real path asks the file system about every directory above it. An output directory is not
+    // an archive, so the class path entries that are need not be resolved.
+    def isArchive(path: Path) = { val name = path.getFileName; name != null && (name.toString.endsWith(".jar") || name.toString.endsWith(".zip")) }
+    val archiveOutput = outputDirs.exists(isArchive)
+    def hasOutputDir(cp: ClassPath) = outputDirs.nonEmpty && cp.asClassPathStrings.exists { p =>
+      val path = Paths.get(p)
+      (archiveOutput || !isArchive(path)) && outputDirs(JpmsSettings.realPath(path))
+    }
     def moduleOfOutput(file: AbstractFile): String = file.file match {
       case null => ""
       case f    => if (outputDirs.exists(JpmsSettings.realPath(f.toPath).startsWith(_))) ModuleTable.CurrentModule else ""

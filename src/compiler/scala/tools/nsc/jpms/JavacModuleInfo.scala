@@ -58,6 +58,14 @@ object JavacModuleInfo {
       if (d.getKind == Diagnostic.Kind.ERROR) errors += Problem(d.getPosition.toInt, d.getMessage(null))
   }
 
+  private final class Parsed(val declaration: Declaration) extends AutoCloseable { def close(): Unit = () }
+
+  /** The declaration, as javac's parser reads it. What the parser makes of a text does not change, so the cache
+   *  manager keeps it: a module declaration is rarely the file that was edited.
+   */
+  def parse(source: SourceFile, registry: scala.tools.nsc.CloseableRegistry): Declaration =
+    registry.acquire(scala.tools.nsc.CacheManager.ModuleDeclaration, (source.file.path, new String(source.content)), Nil)(new Parsed(parse(source))).declaration
+
   /** The declaration, as javac's parser reads it. Nothing it refers to has to exist. */
   def parse(source: SourceFile): Declaration = {
     val problems = new Problems
