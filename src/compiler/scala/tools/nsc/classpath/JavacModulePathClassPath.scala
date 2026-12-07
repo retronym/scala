@@ -33,16 +33,27 @@ import scala.tools.nsc.util.ClassPath
  *
  *  The index is built once and not changed, so an entry can be shared between compilers.
  */
-final class JavacModulePathEntry(val path: JPath) extends Closeable {
+final class JavacModulePathEntry(val path: JPath, jarIndexes: Option[JPath] = None) extends Closeable {
   import JavacModulePathEntry._
 
-  private[this] val fileManager: StandardJavaFileManager = ToolProvider.getSystemJavaCompiler.getStandardFileManager(null, null, null)
+  // A JAR whose index records what javac calls it as a module. Such a JAR is read through the index, and javac's
+  // file manager is not created for it.
+  private[this] val index: JarIndex = jarIndexes match {
+    case Some(directory) if Files.isRegularFile(path) =>
+      val opened = try JarIndex.open(path, directory, false, IndexedJavaFileManager.javacModuleName(_)) catch { case _: java.io.IOException => null }
+      if (opened != null && ((opened.flags & JarIndex.MULTI_RELEASE) != 0 || opened.moduleName == null)) { opened.close(); null }
+      else opened
+    case _ => null
+  }
+
+  private[this] lazy val fileManager: StandardJavaFileManager = ToolProvider.getSystemJavaCompiler.getStandardFileManager(null, null, null)
 
   private[this] val problemsBuffer = mutable.ListBuffer.empty[String]
 
   /** The modules of the entry, in the order the file manager lists them. */
   val modules: List[Module] =
-    try {
+    if (index != null) readIndexed().toList
+    else try {
       fileManager.setLocationFromPaths(StandardLocation.MODULE_PATH, java.util.Collections.singletonList(path))
       val locations = fileManager.listLocationsForModules(StandardLocation.MODULE_PATH).asScala.iterator.flatMap(_.asScala).toList
       locations.flatMap(read)
@@ -97,6 +108,51 @@ final class JavacModulePathEntry(val path: JPath) extends Closeable {
     }
   }
 
+  private def readIndexed(): Option[Module] = {
+    val name = index.moduleName
+    val archive = new ForeignZipArchive(path.toFile)
+    val modified = path.toFile.lastModified
+    try {
+      val classes = mutable.LinkedHashMap.empty[String, Vector[ClassFileEntry]]
+      var declaration: Option[Array[Byte]] = None
+      var pkg = 0
+      while (pkg < index.packageCount) {
+        val pkgName = index.packageName(pkg)
+        if (!pkgName.startsWith("META-INF")) {
+          val builder = Vector.newBuilder[ClassFileEntry]
+          val first = index.firstEntry(pkg)
+          var e = first
+          while (e < first + index.entryCount(pkg)) {
+            val entry = e
+            val fileName = index.entryName(entry)
+            if (pkgName.isEmpty && fileName == "module-info.class") declaration = Some(index.read(entry))
+            else if (fileName.endsWith(".class")) {
+              val inJar = if (pkgName.isEmpty) fileName else pkgName.replace('.', '/') + "/" + fileName
+              builder += JpmsClassFileEntry(new archive.Member(inJar, () => new java.io.ByteArrayInputStream(index.read(entry)), () => modified, () => index.size(entry)), name)
+            }
+            e += 1
+          }
+          val entries = builder.result()
+          if (entries.nonEmpty) classes(pkgName) = entries
+        }
+        pkg += 1
+      }
+      val packages = classes.keysIterator.filter(_ != ClassPath.RootPackage).toSet.asJava
+      val descriptor = declaration match {
+        case Some(bytes) => ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes), () => packages)
+        case None        => ModuleDescriptor.newAutomaticModule(name).packages(packages).build()
+      }
+      Some(new Module(name, descriptor, path.toUri.toURL, classes.toMap))
+    } catch {
+      case e: java.lang.module.InvalidModuleDescriptorException =>
+        problemsBuffer += s"module path entry $path: Error reading module: ${e.getMessage}"
+        None
+      case e: IllegalArgumentException =>
+        problemsBuffer += s"module path entry $path: Unable to derive module descriptor for ${path.getFileName} (${e.getMessage})"
+        None
+    }
+  }
+
   private def wrap(fileName: String, obj: JavaFileObject, archives: mutable.HashMap[java.nio.file.FileSystem, ForeignZipArchive]): AbstractFile = {
     val path = fileManager.asPath(obj)
     if (path.getFileSystem eq java.nio.file.FileSystems.getDefault) new PlainFile(new scala.reflect.io.File(path.toFile))
@@ -110,7 +166,7 @@ final class JavacModulePathEntry(val path: JPath) extends Closeable {
     }
   }
 
-  def close(): Unit = fileManager.close()
+  def close(): Unit = if (index != null) index.close() else fileManager.close()
 
   override def toString: String = s"JavacModulePathEntry($path)"
 }
@@ -187,11 +243,12 @@ object JavacModulePathClassPath {
   def apply(settings: Settings, registry: CloseableRegistry): JavacModulePathClassPath = {
     val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
     val paths = settings.modulePath.value.split(JFile.pathSeparator).iterator.filter(_.nonEmpty).map(java.nio.file.Paths.get(_)).toList
+    val jarIndexes = Option(settings.YjarIndex.value).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
     val entries = paths.map { path =>
       if (caching && registry.cacheManager.isStable(path))
-        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac-module-path-entry", path)), List(path))(new JavacModulePathEntry(path))
+        registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac-module-path-entry", path, jarIndexes)), List(path))(new JavacModulePathEntry(path, jarIndexes))
       else {
-        val entry = new JavacModulePathEntry(path)
+        val entry = new JavacModulePathEntry(path, jarIndexes)
         registry.registerCloseable(entry)
         entry
       }

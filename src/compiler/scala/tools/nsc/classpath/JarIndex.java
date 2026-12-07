@@ -29,14 +29,16 @@ import java.util.zip.Inflater;
  *  It is valid for a JAR of the size and modification time recorded in its header.
  */
 public final class JarIndex implements AutoCloseable {
-  static final int MAGIC = 0x58494A53, VERSION = 1, HEADER = 48, PKG_REC = 16, ENT_REC = 24;
+  static final int MAGIC = 0x58494A53, VERSION = 2, HEADER = 52, PKG_REC = 16, ENT_REC = 24;
   public static final int MULTI_RELEASE = 1;
+  /** The index records what javac calls the JAR as a module, or that javac has no name for it. */
+  public static final int MODULE_NAMED = 2;
 
   public static final byte OTHER = 0, JAVA_CLASS = 1, SCALA2_PICKLE = 2, SCALA_MARKER = 3, TASTY_CLASS = 4, JAVA_SOURCE = 5, TASTY_FILE = 6, CLASS_UNSCANNED = 7;
 
   public final Path jar;
   private final ByteBuffer buf;
-  private final int nPackages, nEntries, offPackages, offEntries, offStrings;
+  private final int nPackages, nEntries, offPackages, offEntries, offStrings, moduleRef;
   public final int flags;
   private final String[] packageNames;
   private final Map<String, Integer> packageIndex;
@@ -52,6 +54,7 @@ public final class JarIndex implements AutoCloseable {
     offPackages = buf.getInt(36);
     offEntries = buf.getInt(40);
     offStrings = buf.getInt(44);
+    moduleRef = buf.getInt(48);
     packageNames = new String[nPackages];
     packageIndex = new HashMap<>(nPackages * 2);
     for (int i = 0; i < nPackages; i++) {
@@ -61,6 +64,9 @@ public final class JarIndex implements AutoCloseable {
   }
 
   // ---- reading
+
+  /** The name of the JAR as a module, if the index records one. */
+  public String moduleName() { return moduleRef < 0 ? null : string(moduleRef); }
 
   public int packageCount() { return nPackages; }
   public int entryCount() { return nEntries; }
@@ -181,15 +187,25 @@ public final class JarIndex implements AutoCloseable {
    *  otherwise. Null if the JAR cannot be indexed (zip64).
    */
   public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds) throws IOException {
+    return open(jar, cacheDir, scanKinds, null);
+  }
+
+  /** As `open`, for a JAR of the module path.
+   *
+   *  @param moduleNamer what the JAR is called as a module, or null if it cannot be one. It is asked when the index
+   *                     is written, and the index records the answer.
+   */
+  public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds, java.util.function.Function<Path, String> moduleNamer) throws IOException {
     BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
     Path file = cacheDir.resolve(key(jar) + ".sjix");
     if (Files.exists(file)) {
       ByteBuffer b = map(file);
       if (b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
-          && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
+          && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis()
+          && (moduleNamer == null || (b.getInt(24) & MODULE_NAMED) != 0))
         return new JarIndex(jar, b);
     }
-    byte[] bytes = build(jar, attrs, scanKinds);
+    byte[] bytes = build(jar, attrs, scanKinds, moduleNamer);
     if (bytes == null) return null;
     Files.createDirectories(cacheDir);
     Path tmp = Files.createTempFile(cacheDir, "sjix", ".tmp");
@@ -215,7 +231,7 @@ public final class JarIndex implements AutoCloseable {
 
   private record Entry(byte[] name, long loc, int csize, int size, int method, byte kind) {}
 
-  private static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds) throws IOException {
+  private static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds, java.util.function.Function<Path, String> moduleNamer) throws IOException {
     try (FileChannel ch = FileChannel.open(jar, StandardOpenOption.READ)) {
       long fileSize = ch.size();
       int tailLen = (int) Math.min(fileSize, 65557);
@@ -264,10 +280,16 @@ public final class JarIndex implements AutoCloseable {
       for (List<Entry> es : packages.values()) { es.sort((a, b) -> Arrays.compareUnsigned(a.name, b.name)); nEntries += es.size(); }
 
       java.io.ByteArrayOutputStream strings = new java.io.ByteArrayOutputStream();
+      int moduleRef = -1;
+      if (moduleNamer != null) {
+        flags |= MODULE_NAMED;
+        String moduleName = moduleNamer.apply(jar);
+        if (moduleName != null) moduleRef = intern(strings, moduleName.getBytes(StandardCharsets.UTF_8));
+      }
       int offPackages = HEADER, offEntries = offPackages + names.size() * PKG_REC, offStrings = offEntries + nEntries * ENT_REC;
       ByteBuffer tables = ByteBuffer.allocate(offStrings).order(ByteOrder.LITTLE_ENDIAN);
       tables.putInt(MAGIC).putInt(VERSION).putLong(attrs.size()).putLong(attrs.lastModifiedTime().toMillis())
-          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings);
+          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef);
       int entry = 0;
       for (String pkg : names) {
         List<Entry> es = packages.get(pkg);
