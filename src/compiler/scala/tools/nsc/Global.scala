@@ -1255,7 +1255,7 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
 
     /** Called by the parser for a `module-info.java` among the sources. */
     private[nsc] def registerJpmsModuleInfo(unit: CompilationUnit): Unit = {
-      val declaration = jpms.JavacModuleInfo.parse(unit.source)
+      val declaration = jpms.JavacModuleInfo.parse(unit.source, closeableRegistry)
       declaration.problems.foreach(p => reporter.error(if (p.offset < 0) NoPosition else unit.position(p.offset), p.message))
       _jpmsSourceModule match {
         case Some(first) =>
