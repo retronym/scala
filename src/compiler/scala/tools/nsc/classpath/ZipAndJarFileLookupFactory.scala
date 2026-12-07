@@ -152,6 +152,24 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
+  /** With a directory of JAR indexes, a JAR is read through its index, kept under a key of its own beside the unindexed entry. */
+  override def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
+    val directory = JarIndexes.directory(settings, closeableRegistry)
+    if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) super.create(zipFile, settings, closeableRegistry)
+    else {
+      val indexDirectory = directory.get
+      val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
+      def indexed: ClassPath with Closeable =
+        JarIndexClassPath.create(zipFile.file, indexDirectory).getOrElse(createForZipFile(zipFile, settings.releaseValue))
+      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, settings.releaseValue)), zipFile.file.toPath :: Nil)(indexed)
+      else {
+        val result = indexed
+        closeableRegistry.registerCloseable(result)
+        result
+      }
+    }
+  }
+
   override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
     else ZipArchiveClassPath(zipFile.file, release)
