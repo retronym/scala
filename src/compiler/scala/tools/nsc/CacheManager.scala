@@ -61,6 +61,8 @@ trait CacheManager {
 object CacheManager {
   /** The contents of a JAR on the class path. */
   final val ClasspathJar = "classpath-jar"
+  /** The listing of a class directory that the manager says is stable. */
+  final val ClasspathDirectory = "classpath-directory"
   /** The contents of a JAR on the source path. */
   final val SourcepathJar = "sourcepath-jar"
   /** The classes of the JDK, from its run-time image. */

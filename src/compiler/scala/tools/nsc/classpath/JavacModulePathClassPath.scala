@@ -13,6 +13,7 @@
 package scala.tools.nsc.classpath
 
 import java.io.{Closeable, File => JFile}
+import java.lang.module.ModuleDescriptor
 import java.net.{URI, URL}
 import java.nio.file.{Files, Path => JPath}
 import javax.tools.{JavaFileManager, JavaFileObject, StandardJavaFileManager, StandardLocation, ToolProvider}
@@ -21,7 +22,7 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.{AbstractFile, ForeignZipArchive, PlainFile}
 import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
-import scala.tools.nsc.jpms.{JpmsClassFileEntry, JpmsSettings}
+import scala.tools.nsc.jpms.JpmsClassFileEntry
 import scala.tools.nsc.util.ClassPath
 
 /** One entry of the module path, as javac's file manager reads it: a module, or a directory of modules.
@@ -58,19 +59,18 @@ final class JavacModulePathEntry(val path: JPath) extends Closeable {
     val name = fileManager.inferModuleName(location)
     // javac names an exploded module in a directory of modules after its directory, and rejects it when it reads
     // the declaration and finds another name.
-    val declared = fileManager.getJavaFileForInput(location, "module-info", JavaFileObject.Kind.CLASS) match {
+    val declaration = fileManager.getJavaFileForInput(location, "module-info", JavaFileObject.Kind.CLASS) match {
       case null => None
-      case obj =>
-        val in = obj.openInputStream()
-        try Some(java.lang.module.ModuleDescriptor.read(in).name)
-        catch { case _: java.lang.module.InvalidModuleDescriptorException => None }
-        finally in.close()
+      case obj  => Some { val in = obj.openInputStream(); try in.readAllBytes() finally in.close() }
     }
+    val declared =
+      try declaration.map(bytes => ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes)).name)
+      catch { case _: java.lang.module.InvalidModuleDescriptorException => None }
     if (name == null) None
     else if (declared.exists(_ != name)) {
       problemsBuffer += s"module path entry $path: module name ${declared.get} does not match expected name $name"
       None
-    } else {
+    } else try {
       val classes = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[ClassFileEntry]]
       val archives = mutable.HashMap.empty[java.nio.file.FileSystem, ForeignZipArchive]
       fileManager.list(location, "", java.util.EnumSet.of(JavaFileObject.Kind.CLASS), true).forEach { obj =>
@@ -78,7 +78,22 @@ final class JavacModulePathEntry(val path: JPath) extends Closeable {
         if (simpleName != "module-info")
           classes.getOrElseUpdate(pkg, mutable.ArrayBuffer.empty) += JpmsClassFileEntry(wrap(simpleName + ".class", obj, archives), name)
       }
-      Some(new Module(name, classes.iterator.map { case (pkg, entries) => pkg -> entries.toVector }.toMap))
+      // A declaration compiled by javac names only the packages it exports or opens.
+      val packages = classes.keysIterator.filter(_ != ClassPath.RootPackage).toSet.asJava
+      val descriptor = declaration match {
+        case Some(bytes) => ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes), () => packages)
+        case None        => ModuleDescriptor.newAutomaticModule(name).packages(packages).build()
+      }
+      val url = fileManager.getLocationAsPaths(location).iterator.next().toUri.toURL
+      Some(new Module(name, descriptor, url, classes.iterator.map { case (pkg, entries) => pkg -> entries.toVector }.toMap))
+    } catch {
+      case e: java.lang.module.InvalidModuleDescriptorException =>
+        problemsBuffer += s"module path entry $path: Error reading module: ${e.getMessage}"
+        None
+      // The name that the file manager derives from a file name need not be a module name.
+      case e: IllegalArgumentException =>
+        problemsBuffer += s"module path entry $path: Unable to derive module descriptor for ${path.getFileName} (${e.getMessage})"
+        None
     }
   }
 
@@ -101,8 +116,11 @@ final class JavacModulePathEntry(val path: JPath) extends Closeable {
 }
 
 object JavacModulePathEntry {
-  /** @param classes the class files of each package of the module, nested classes included */
-  final class Module(val name: String, val classes: Map[String, Vector[ClassFileEntry]]) {
+  /** @param descriptor the declaration of the module, or what an automatic module is taken to declare
+   *  @param url        where the module is
+   *  @param classes    the class files of each package of the module, nested classes included
+   */
+  final class Module(val name: String, val descriptor: ModuleDescriptor, val url: URL, val classes: Map[String, Vector[ClassFileEntry]]) {
     /** Every package that holds a class or another package, with the packages directly inside it. */
     val subpackages: Map[String, Set[String]] = {
       val result = mutable.HashMap.empty[String, Set[String]]
@@ -125,7 +143,7 @@ object JavacModulePathEntry {
  *
  *  As on javac's module path, the first module of a name hides later ones.
  */
-final class JavacModulePathClassPath(entries: List[JavacModulePathEntry], urls: Seq[URL]) extends ClassPath with NoSourcePaths {
+final class JavacModulePathClassPath(entries: List[JavacModulePathEntry]) extends ClassPath with NoSourcePaths {
   import JavacModulePathEntry.Module
 
   private[this] val modules: List[Module] = {
@@ -133,7 +151,10 @@ final class JavacModulePathClassPath(entries: List[JavacModulePathEntry], urls: 
     entries.flatMap(_.modules).filter(m => seen.add(m.name))
   }
 
-  def moduleNames: List[String] = modules.map(_.name)
+  /** The declarations of the modules, for resolving the module graph of a run. */
+  def descriptors: List[ModuleDescriptor] = modules.map(_.descriptor)
+
+  private[this] val urls: Seq[URL] = modules.map(_.url)
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = modules.exists(_.hasPackage(pkg.dottedString))
 
@@ -176,6 +197,6 @@ object JavacModulePathClassPath {
       }
     }
     entries.flatMap(_.problems).foreach(settings.errorFn)
-    new JavacModulePathClassPath(entries, JpmsSettings.moduleUrls(settings))
+    new JavacModulePathClassPath(entries)
   }
 }

@@ -13,7 +13,7 @@
 package scala.tools.nsc.classpath
 
 import scala.reflect.io.{AbstractFile, VirtualDirectory}
-import scala.tools.nsc.{CloseableRegistry, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
 import FileUtils.AbstractFileOps
 import scala.tools.nsc.util.ClassPath, ClassPath.{expandDir, expandPath}
 
@@ -90,8 +90,12 @@ object ClassPathFactory {
     case _ =>
       if (file.isJarOrZip)
         ZipAndJarClassPathFactory.create(file, settings, closeableRegistry)
-      else if (file.isDirectory)
-        DirectoryClassPath(file.file)
+      else if (file.isDirectory) {
+        val path = file.file.toPath
+        if (!settings.YdisableFlatCpCaching.value && closeableRegistry.cacheManager.isStable(path))
+          closeableRegistry.acquire(CacheManager.ClasspathDirectory, CacheKey(path), List(path))(new StableDirectoryClassPath(DirectoryClassPath(file.file)))
+        else DirectoryClassPath(file.file)
+      }
       else
         throw new IllegalArgumentException(s"Unsupported classpath element: $file")
   }

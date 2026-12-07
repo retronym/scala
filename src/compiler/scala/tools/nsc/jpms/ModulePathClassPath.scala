@@ -58,19 +58,26 @@ final class ModulePathClassPath private (underlying: AggregateClassPath, resolve
 object ModulePathClassPath {
   /** @param containers the ordinary class path of the compilation: the system classes, class path and source path */
   def apply(settings: Settings, containers: Seq[ClassPath]): ModulePathClassPath = {
-    val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
-    // A module path entry that is not a module, such as a jar whose automatic module name can't be derived from
-    // its file name (`foo_2.13-1.0.jar`: "2" is not a Java identifier), is an error, as with javac. It is skipped
-    // rather than failing the whole module path.
-    val validModulePath = modulePath.filter { p =>
-      try { ModuleFinder.of(p).findAll(); true }
-      catch {
-        case ex: FindException =>
-          settings.errorFn(s"module path entry $p: ${ex.getMessage}${Option(ex.getCause).fold("")(c => s" (${c.getMessage})")}")
-          false
+    def findModules: ModuleFinder = {
+      val modulePath = settings.modulePath.value.split(pathSeparator).iterator.filter(_.nonEmpty).map(Paths.get(_)).toList
+      // A module path entry that is not a module, such as a jar whose automatic module name can't be derived from
+      // its file name (`foo_2.13-1.0.jar`: "2" is not a Java identifier), is an error, as with javac. It is skipped
+      // rather than failing the whole module path.
+      val validModulePath = modulePath.filter { p =>
+        try { ModuleFinder.of(p).findAll(); true }
+        catch {
+          case ex: FindException =>
+            settings.errorFn(s"module path entry $p: ${ex.getMessage}${Option(ex.getCause).fold("")(c => s" (${c.getMessage})")}")
+            false
+        }
       }
+      ModuleFinder.of(validModulePath: _*)
     }
-    val modulePathFinder = ModuleFinder.of(validModulePath: _*)
+    // The module path is read once, by javac's file manager, when it is read apart from the JDK.
+    val modulePathFinder = containers.collectFirst { case m: JavacModulePathClassPath => m } match {
+      case Some(javac) => FixedModuleFinder.newModuleFinder(javac.descriptors.asJava)
+      case None        => findModules
+    }
 
     // The system modules, for resolution: those that javac observes, less those of the module path, whose own
     // descriptors say which of them are automatic.
