@@ -43,6 +43,7 @@ public final class JarIndex implements AutoCloseable {
   private final String[] packageNames;
   private final Map<String, Integer> packageIndex;
   private volatile int[][] children;
+  private final byte[] hasTasty; // per package: 0 not looked at, 1 no, 2 yes
   private FileChannel channel;
 
   private JarIndex(Path jar, ByteBuffer buf) {
@@ -55,6 +56,7 @@ public final class JarIndex implements AutoCloseable {
     offEntries = buf.getInt(40);
     offStrings = buf.getInt(44);
     moduleRef = buf.getInt(48);
+    hasTasty = new byte[nPackages];
     packageNames = new String[nPackages];
     packageIndex = new HashMap<>(nPackages * 2);
     for (int i = 0; i < nPackages; i++) {
@@ -101,9 +103,50 @@ public final class JarIndex implements AutoCloseable {
   public byte kind(int entry) { return (byte) (buf.getInt(offEntries + entry * ENT_REC + 20) >>> 8); }
   public int size(int entry) { return buf.getInt(offEntries + entry * ENT_REC + 16); }
 
+  /** Whether an entry is a class file. */
+  public boolean isClass(int entry) {
+    byte k = kind(entry);
+    return k != OTHER && k != JAVA_SOURCE && k != TASTY_FILE;
+  }
+
+  /** Whether a package has a `.tasty` file. */
+  public boolean hasTasty(int pkg) {
+    byte known = hasTasty[pkg];
+    if (known == 0) {
+      known = 1;
+      int first = firstEntry(pkg), n = entryCount(pkg);
+      for (int e = first; e < first + n && known == 1; e++) if (kind(e) == TASTY_FILE) known = 2;
+      hasTasty[pkg] = known;
+    }
+    return known == 2;
+  }
+
   /** The entry of a package with the given file name, or -1. */
-  public int findEntry(int pkg, String fileName) {
-    byte[] key = fileName.getBytes(StandardCharsets.UTF_8);
+  public int findEntry(int pkg, String fileName) { return findEntry(pkg, fileName, ""); }
+
+  /** The entry of a package whose file name is `base` followed by `extension`, or -1. */
+  public int findEntry(int pkg, String base, String extension) {
+    int baseLen = base.length(), keyLen = baseLen + extension.length();
+    // An ASCII name is compared with the bytes of the index as it is, without encoding it.
+    for (int i = 0; i < keyLen; i++)
+      if ((i < baseLen ? base.charAt(i) : extension.charAt(i - baseLen)) >= 0x80)
+        return findEntry(pkg, (base + extension).getBytes(StandardCharsets.UTF_8));
+    int lo = firstEntry(pkg), hi = lo + entryCount(pkg) - 1;
+    while (lo <= hi) {
+      int mid = (lo + hi) >>> 1;
+      int at = offStrings + buf.getInt(offEntries + mid * ENT_REC);
+      int len = buf.getShort(at) & 0xffff;
+      int n = Math.min(len, keyLen), c = 0;
+      for (int i = 0; i < n && c == 0; i++)
+        c = (buf.get(at + 2 + i) & 0xff) - (i < baseLen ? base.charAt(i) : extension.charAt(i - baseLen));
+      if (c == 0) c = len - keyLen;
+      if (c == 0) return mid;
+      if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+  }
+
+  private int findEntry(int pkg, byte[] key) {
     int lo = firstEntry(pkg), hi = lo + entryCount(pkg) - 1;
     while (lo <= hi) {
       int mid = (lo + hi) >>> 1;

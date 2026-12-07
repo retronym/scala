@@ -180,4 +180,35 @@ class JarIndexClassPathTest {
     assertEquals(List("m", "other", "m"), names2)
     assertTrue(c2, c2.contains("unindexed.jar"))
   }
+
+  @Test def lookupByNameAgreesWithListing(): Unit = {
+    val jar = Files.createTempFile("names", ".jar")
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    try List("p/A.class", "p/\u00dcn\u00ef.class", "p/B.class", "p/B.tasty", "p/notes.txt", "q/C.class").foreach { name =>
+      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.closeEntry()
+    } finally out.close()
+    val dir = Files.createTempDirectory("jar-index")
+    val index = JarIndex.open(jar, dir, false)
+    val cp = new JarIndexClassPath(index, jar.toFile)
+    try {
+      val p = index.packageIndex("p")
+      for (name <- List("A.class", "\u00dcn\u00ef.class", "B.tasty", "notes.txt")) {
+        val e = index.findEntry(p, name)
+        assertTrue(name, e >= 0)
+        assertEquals(name, index.entryName(e))
+        assertEquals(e, index.findEntry(p, name.takeWhile(_ != '.'), name.dropWhile(_ != '.')))
+      }
+      assertEquals(-1, index.findEntry(p, "C.class"))
+      assertEquals(-1, index.findEntry(p, "A.clas"))
+      assertEquals(-1, index.findEntry(p, "A.classes"))
+      // A class file with a TASTy file beside it is left out, of the listing and of a lookup by name.
+      assertEquals(List("A", "\u00dcn\u00ef"), cp.classes(PackageName("p")).map(_.name).toList.sorted)
+      assertTrue(cp.findClassFile("p.A").isDefined)
+      assertTrue(cp.findClassFile("p.\u00dcn\u00ef").isDefined)
+      assertTrue(cp.findClassFile("p.B").isEmpty)
+      assertTrue(cp.findClassFile("p.C").isEmpty)
+      assertEquals("q/C.class", cp.findClassFile("q.C").get.path.replace(java.io.File.separatorChar, '/').split("!?/").takeRight(2).mkString("/"))
+    } finally cp.close()
+  }
 }
