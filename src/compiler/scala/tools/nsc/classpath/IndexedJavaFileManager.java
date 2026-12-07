@@ -27,11 +27,17 @@ import javax.tools.JavaFileObject.Kind;
  *  Everything but listing and reading those JARs is forwarded. A JAR is not opened until one of its files is read,
  *  and then only at the offset its index recorded. What a JAR is called as a module is javac's answer, recorded in
  *  the index when it was written.
+ *
+ *  Entries that have no index are read by javac's file manager. Results from both are merged in the order of the
+ *  class path and of the module path, since the first entry with a class, or with a module of a given name, wins.
  */
 public final class IndexedJavaFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
-  private final List<Object> classPath = new ArrayList<>(); // JarIndex or Path (a directory, or a JAR without an index)
+  private final List<Object> classPath = new ArrayList<>(); // JarIndex, Path (a directory) or Forwarded
   private final List<Path> unindexed = new ArrayList<>();
+  private final Map<String, Path> unindexedByUri = new HashMap<>();
   private final List<ModuleLocation> modules = new ArrayList<>();
+  private final List<Path> forwardedModulePath = new ArrayList<>();
+  private final List<Integer> forwardedModulePathPositions = new ArrayList<>();
   private final List<JarIndex> owned = new ArrayList<>();
   private final Path cacheDir;
   private boolean forwardModulePath;
@@ -56,10 +62,23 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
       }
       if (index != null) classPath.add(index);
       else if (Files.isDirectory(entry)) classPath.add(entry);
-      else unindexed.add(entry);
+      else {
+        classPath.add(new Forwarded(entry));
+        unindexed.add(entry);
+        unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+      }
     }
-    // What the index does not cover is left to javac, after the indexed entries.
     delegate.setLocationFromPaths(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  /** A class path entry that javac's file manager reads. */
+  private record Forwarded(Path path) {}
+
+  /** The class path entry that a file of javac's file manager came from, or null if it can't be told. */
+  private Path entryOf(FileObject file) {
+    String uri = file.toUri().normalize().toString();
+    int bang = uri.startsWith("jar:") ? uri.indexOf("!/") : -1;
+    return bang < 0 ? null : unindexedByUri.get(uri.substring(4, bang));
   }
 
   private java.util.function.Function<Path, JarIndex> moduleIndexes;
@@ -90,8 +109,8 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
    *  other entries.
    */
   public void setModulePath(List<Path> entries) throws IOException {
-    List<Path> rest = new ArrayList<>();
-    for (Path entry : entries) {
+    for (int position = 0; position < entries.size(); position++) {
+      Path entry = entries.get(position);
       JarIndex index;
       if (!Files.isRegularFile(entry)) index = null;
       else if (moduleIndexes != null) index = moduleIndexes.apply(entry);
@@ -100,18 +119,31 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
         if (index != null && ((index.flags & JarIndex.MULTI_RELEASE) != 0 || index.moduleName() == null)) { index.close(); index = null; }
         if (index != null) owned.add(index);
       }
-      if (index == null) rest.add(entry);
-      else modules.add(new ModuleLocation(index, index.moduleName()));
+      if (index == null) { forwardedModulePath.add(entry); forwardedModulePathPositions.add(position); }
+      else modules.add(new ModuleLocation(index, index.moduleName(), position));
     }
-    forwardModulePath = !rest.isEmpty();
-    if (forwardModulePath) fileManager.setLocationFromPaths(StandardLocation.MODULE_PATH, rest);
+    forwardModulePath = !forwardedModulePath.isEmpty();
+    if (forwardModulePath) fileManager.setLocationFromPaths(StandardLocation.MODULE_PATH, forwardedModulePath);
+  }
+
+  /** The position on the module path of the entry that javac's file manager read a module from. */
+  private int position(Location forwarded) {
+    try {
+      for (Path path : fileManager.getLocationAsPaths(forwarded))
+        for (int i = 0; i < forwardedModulePath.size(); i++)
+          if (path.startsWith(forwardedModulePath.get(i))) return forwardedModulePathPositions.get(i);
+    } catch (RuntimeException e) {
+      // not a location with paths
+    }
+    return Integer.MAX_VALUE;
   }
 
   /** A JAR of the module path. */
   static final class ModuleLocation implements Location {
     final JarIndex index;
     final String name;
-    ModuleLocation(JarIndex index, String name) { this.index = index; this.name = name; }
+    final int position;
+    ModuleLocation(JarIndex index, String name, int position) { this.index = index; this.name = name; this.position = position; }
     @Override public String getName() { return "MODULE_PATH[" + name + "]"; }
     @Override public boolean isOutputLocation() { return false; }
     @Override public String toString() { return getName(); }
@@ -119,9 +151,19 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
 
   @Override public Iterable<Set<Location>> listLocationsForModules(Location location) throws IOException {
     if (location != StandardLocation.MODULE_PATH || modules.isEmpty()) return super.listLocationsForModules(location);
+    if (!forwardModulePath) {
+      List<Set<Location>> result = new ArrayList<>();
+      for (ModuleLocation m : modules) result.add(Set.of(m));
+      return result;
+    }
+    TreeMap<Integer, List<Set<Location>>> byPosition = new TreeMap<>();
+    for (ModuleLocation m : modules) byPosition.computeIfAbsent(m.position, k -> new ArrayList<>()).add(Set.of(m));
+    for (Set<Location> forwarded : super.listLocationsForModules(location)) {
+      int position = forwarded.isEmpty() ? Integer.MAX_VALUE : position(forwarded.iterator().next());
+      byPosition.computeIfAbsent(position, k -> new ArrayList<>()).add(forwarded);
+    }
     List<Set<Location>> result = new ArrayList<>();
-    for (ModuleLocation m : modules) result.add(Set.of(m));
-    if (forwardModulePath) super.listLocationsForModules(location).forEach(result::add);
+    byPosition.values().forEach(result::addAll);
     return result;
   }
 
@@ -132,8 +174,11 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
 
   @Override public Location getLocationForModule(Location location, String moduleName) throws IOException {
     if (location == StandardLocation.MODULE_PATH && !modules.isEmpty()) {
-      for (ModuleLocation m : modules) if (m.name.equals(moduleName)) return m;
-      return forwardModulePath ? super.getLocationForModule(location, moduleName) : null;
+      ModuleLocation indexed = null;
+      for (ModuleLocation m : modules) if (m.name.equals(moduleName)) { indexed = m; break; }
+      Location forwarded = forwardModulePath ? super.getLocationForModule(location, moduleName) : null;
+      if (indexed == null) return forwarded;
+      return forwarded != null && position(forwarded) < indexed.position ? forwarded : indexed;
     }
     return super.getLocationForModule(location, moduleName);
   }
@@ -154,14 +199,24 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
       return result;
     }
     if (location != StandardLocation.CLASS_PATH || !classPathIndexed) return super.list(location, packageName, kinds, recurse);
-    List<JavaFileObject> result = new ArrayList<>();
+    List<JavaFileObject> result = new ArrayList<>(), unplaced = new ArrayList<>();
+    Map<Path, List<JavaFileObject>> forwarded = new HashMap<>();
+    if (!unindexed.isEmpty())
+      for (JavaFileObject file : super.list(location, packageName, kinds, recurse)) {
+        Path entry = entryOf(file);
+        if (entry == null) unplaced.add(file);
+        else forwarded.computeIfAbsent(entry, k -> new ArrayList<>()).add(file);
+      }
     for (Object entry : classPath) {
       if (entry instanceof JarIndex index) {
         int pkg = index.packageIndex(packageName);
         if (pkg >= 0) list(index, pkg, kinds, recurse, result);
+      } else if (entry instanceof Forwarded f) {
+        List<JavaFileObject> files = forwarded.get(f.path());
+        if (files != null) result.addAll(files);
       } else list((Path) entry, packageName, kinds, recurse, result);
     }
-    if (!unindexed.isEmpty()) super.list(location, packageName, kinds, recurse).forEach(result::add);
+    result.addAll(unplaced);
     return result;
   }
 
@@ -230,17 +285,22 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
       return e < 0 ? null : new Entry(m.index, e, pkgName, fileName, kind);
     }
     if (location != StandardLocation.CLASS_PATH || !classPathIndexed) return super.getJavaFileForInput(location, className, kind);
+    // javac's file manager returns the file of the first of its entries that has the class.
+    JavaFileObject forwarded = unindexed.isEmpty() ? null : super.getJavaFileForInput(location, className, kind);
+    Path forwardedEntry = forwarded == null ? null : entryOf(forwarded);
     for (Object entry : classPath) {
       if (entry instanceof JarIndex index) {
         int pkg = index.packageIndex(pkgName);
         int e = pkg < 0 ? -1 : index.findEntry(pkg, fileName);
         if (e >= 0) return new Entry(index, e, pkgName, fileName, kind);
+      } else if (entry instanceof Forwarded f) {
+        if (f.path().equals(forwardedEntry)) return forwarded;
       } else {
         Path f = ((Path) entry).resolve(className.replace('.', '/') + kind.extension);
         if (Files.isRegularFile(f)) return new Entry(f, pkgName, fileName, kind);
       }
     }
-    return unindexed.isEmpty() ? null : super.getJavaFileForInput(location, className, kind);
+    return forwarded;
   }
 
   @Override public void close() throws IOException {

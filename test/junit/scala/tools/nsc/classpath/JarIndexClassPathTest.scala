@@ -104,4 +104,80 @@ class JarIndexClassPathTest {
       assertTrue(Files.exists(out.resolve("Hello.class")))
     } finally fileManager.close()
   }
+
+  /** A JAR with class `p.C`, which has one method of the given name.
+   *
+   *  @param indexable if false, the JAR has an entry under `META-INF/versions`, so it is left to javac's file manager
+   */
+  private def jarOfC(method: String, indexable: Boolean, moduleName: String = null): java.nio.file.Path = {
+    val work = Files.createTempDirectory("jar-index-c")
+    val source = work.resolve("C.java")
+    Files.writeString(source, s"package p; public class C { public int $method() { return 1; } }")
+    val classes = Files.createDirectory(work.resolve("classes"))
+    val compiler = ToolProvider.getSystemJavaCompiler
+    val standard = compiler.getStandardFileManager(null, null, null)
+    try assertTrue(compiler.getTask(null, standard, null, java.util.List.of("-d", classes.toString), null, standard.getJavaFileObjects(source)).call())
+    finally standard.close()
+    val jar = work.resolve(s"$method.jar")
+    val manifest = new java.util.jar.Manifest()
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+    if (moduleName != null) manifest.getMainAttributes.put(new java.util.jar.Attributes.Name("Automatic-Module-Name"), moduleName)
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest)
+    try {
+      out.putNextEntry(new java.util.zip.ZipEntry("p/C.class"))
+      Files.copy(classes.resolve("p/C.class"), out)
+      out.closeEntry()
+      if (!indexable) {
+        out.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions/9/note.txt"))
+        out.closeEntry()
+      }
+    } finally out.close()
+    jar
+  }
+
+  @Test def classPathOrderIsKeptWhenAnEntryHasNoIndex(): Unit = {
+    val unindexed = jarOfC("unindexed", indexable = false)
+    val indexed = jarOfC("indexed", indexable = true)
+    val compiler = ToolProvider.getSystemJavaCompiler
+    def compiles(classPath: List[java.nio.file.Path], method: String): Boolean = {
+      val source = Files.createTempDirectory("jar-index-src").resolve("Use.java")
+      Files.writeString(source, s"public class Use { int n = new p.C().$method(); }")
+      val standard = compiler.getStandardFileManager(null, null, null)
+      standard.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, java.util.List.of(Files.createTempDirectory("jar-index-out")))
+      val fileManager = new IndexedJavaFileManager(standard, classPath.asJava, Files.createTempDirectory("jar-index"), null)
+      try {
+        val file = fileManager.getJavaFileForInput(StandardLocation.CLASS_PATH, "p.C", JavaFileObject.Kind.CLASS)
+        assertTrue(file.toUri.toString, file.toUri.toString.contains(classPath.head.getFileName.toString))
+        compiler.getTask(new java.io.StringWriter, fileManager, null, java.util.List.of("-proc:none"), null, standard.getJavaFileObjects(source)).call()
+      } finally fileManager.close()
+    }
+    assertTrue(compiles(List(unindexed, indexed), "unindexed"))
+    assertFalse(compiles(List(unindexed, indexed), "indexed"))
+    assertTrue(compiles(List(indexed, unindexed), "indexed"))
+    assertFalse(compiles(List(indexed, unindexed), "unindexed"))
+  }
+
+  @Test def modulePathIsServedInOrder(): Unit = {
+    val unindexed = jarOfC("unindexed", indexable = false, moduleName = "m")
+    val indexed = jarOfC("indexed", indexable = true, moduleName = "m")
+    val other = jarOfC("other", indexable = true, moduleName = "other")
+    val compiler = ToolProvider.getSystemJavaCompiler
+    def moduleM(modulePath: List[java.nio.file.Path]): (List[String], String) = {
+      val standard = compiler.getStandardFileManager(null, null, null)
+      val fileManager = new IndexedJavaFileManager(standard, null, Files.createTempDirectory("jar-index"), null)
+      try {
+        fileManager.setModulePath(modulePath.asJava)
+        val names = fileManager.listLocationsForModules(StandardLocation.MODULE_PATH).asScala.toList.flatMap(_.asScala).map(fileManager.inferModuleName)
+        val m = fileManager.getLocationForModule(StandardLocation.MODULE_PATH, "m")
+        val c = fileManager.list(m, "p", java.util.EnumSet.of(JavaFileObject.Kind.CLASS), false).asScala.head
+        (names, c.toUri.toString)
+      } finally fileManager.close()
+    }
+    val (names1, c1) = moduleM(List(other, indexed, unindexed))
+    assertEquals(List("other", "m", "m"), names1)
+    assertTrue(c1, c1.contains("indexed.jar") && !c1.contains("unindexed.jar"))
+    val (names2, c2) = moduleM(List(unindexed, other, indexed))
+    assertEquals(List("m", "other", "m"), names2)
+    assertTrue(c2, c2.contains("unindexed.jar"))
+  }
 }
