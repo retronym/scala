@@ -386,6 +386,8 @@ object JavacPlatformClassPath {
     val older = settings.releaseValue.filter(_.toInt < Runtime.version().feature())
     val ofRelease = older match {
       case Some(release) if release.toInt < 9 => CtSymClassPath(release, registry)
+      case _ if modulePathApart(settings, supplied) =>
+        List(create(settings, None, registry, modules = false), JavacModulePathClassPath(settings, registry))
       case _                                  => List(create(settings, supplied, registry))
     }
     val unsafe = settings.unsafe.valueSetByUser.getOrElse(Nil)
@@ -398,6 +400,17 @@ object JavacPlatformClassPath {
 
   private val AllSystem = List("--add-modules", "ALL-SYSTEM")
 
+  /** Whether the module path is read by javac's file manager, apart from the task that reads the JDK.
+   *
+   *  The task then depends on nothing but the JDK, so one is shared by every compiler, and a class directory on
+   *  the module path does not make each compiler create a task of its own. Options that change what the
+   *  system modules contain or which of them are observable still go to one task with the module path.
+   */
+  private def modulePathApart(settings: Settings, supplied: Option[JavaFileManager]): Boolean =
+    settings.Yjpms.value && supplied.isEmpty && settings.modulePath.value.nonEmpty && settings.systemPathValue.isEmpty &&
+      settings.upgradeModulePath.value.isEmpty && settings.limitModules.value.isEmpty && settings.patchModule.value.isEmpty &&
+      !java.lang.Boolean.getBoolean("scalac.jpms.modulePathTask")
+
   /** The options that javac is given: `-release`, `-system` and, under `-Yjpms`, the options that say which modules
    *  are observable.
    *
@@ -406,9 +419,9 @@ object JavacPlatformClassPath {
    *  compiler does not restrict what is read at all. `--add-exports` and `--add-reads` change what may be
    *  accessed, not what is found, and are likewise left to the `ModuleTable`.
    */
-  def options(settings: Settings): List[String] = {
+  def options(settings: Settings, modules: Boolean = true): List[String] = {
     def option(name: String, value: String) = if (value.isEmpty) Nil else List(name, value)
-    val jpms = settings.Yjpms.value
+    val jpms = settings.Yjpms.value && modules
     settings.releaseValue.filter(_.toInt != Runtime.version().feature()).toList.flatMap(List("--release", _)) :::
       settings.systemPathValue.toList.flatMap(List("--system", _)) :::
       (if (!jpms) Nil
@@ -420,20 +433,21 @@ object JavacPlatformClassPath {
   }
 
   /** The files that the options name, if a change to any of them can be told from its attributes. */
-  private def stableInputs(settings: Settings, registry: CloseableRegistry): Option[List[JPath]] =
+  private def stableInputs(settings: Settings, registry: CloseableRegistry, modules: Boolean): Option[List[JPath]] =
     if (settings.systemPathValue.isDefined) None
-    else if (!settings.Yjpms.value) Some(Nil)
+    else if (!settings.Yjpms.value || !modules) Some(Nil)
     else {
       val paths = (settings.modulePath.value :: settings.upgradeModulePath.value :: settings.patchModule.value.map(v => v.substring(v.indexOf('=') + 1)))
         .flatMap(_.split(JFile.pathSeparator)).filter(_.nonEmpty).map(java.nio.file.Paths.get(_))
       if (paths.forall(registry.cacheManager.isStable)) Some(paths) else None
     }
 
-  def create(settings: Settings, supplied: Option[JavaFileManager], registry: CloseableRegistry): JavacPlatformClassPath = {
-    val opts = options(settings)
-    val urls = scala.tools.nsc.jpms.JpmsSettings.moduleUrls(settings)
+  /** @param modules whether the task also reads the module path and the other options that name modules */
+  def create(settings: Settings, supplied: Option[JavaFileManager], registry: CloseableRegistry, modules: Boolean = true): JavacPlatformClassPath = {
+    val opts = options(settings, modules)
+    val urls = if (modules) scala.tools.nsc.jpms.JpmsSettings.moduleUrls(settings) else Nil
     val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
-    val classPath = stableInputs(settings, registry) match {
+    val classPath = stableInputs(settings, registry, modules) match {
       case Some(inputs) if supplied.isEmpty && caching =>
         registry.acquire(CacheManager.ClasspathFileManager, CacheKey(("javac", opts)), inputs)(new JavacPlatformClassPath(opts, None, urls))
       case _ =>
