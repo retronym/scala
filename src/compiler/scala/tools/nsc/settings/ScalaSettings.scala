@@ -372,6 +372,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
     choicesHelp = List(
       "Use the compiler's own classpath implementation.",
       "Use a file manager for the classpath and sourcepath."))
+  val YjarIndex = StringSetting("-Yjar-index", "directory", "Read class path JARs through an index of each JAR, kept in this directory.", "")
   // Zinc adds YdisableFlatCpCaching automatically for straight-to-JAR compilation, this is a way to override that choice.
   val YforceFlatCpCaching  = BooleanSetting    ("-Yforce-flat-cp-cache", "Force caching flat classpath representation of classpath elements from jars across compiler instances. Has precedence over: " + YdisableFlatCpCaching.name).internalOnly()
   val YcachePluginClassLoader  = CachePolicy.setting("plugin", "compiler plugins")
