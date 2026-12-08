@@ -44,6 +44,9 @@ private final class ZincResources(resources: CompilerResources) extends CacheMan
   }
 
   override def isStable(classPathEntry: InputFile): Boolean = resources.isStable(asVirtualFile(classPathEntry))
+
+  // The build tool decides where the indexes of JARs are kept, so that every compiler of a build shares them.
+  override def jarIndexDirectory: Option[Path] = Option(resources.jarIndexDirectory())
 }
 
 private object ZincResources {

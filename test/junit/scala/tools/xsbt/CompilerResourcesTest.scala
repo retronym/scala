@@ -109,4 +109,21 @@ class CompilerResourcesTest extends BridgeTesting {
       callback.binaryDependencies.exists { case (binary, onClass, _, _) => binary.toString == path && onClass == "lib.Lib$" })
     assertEquals(0, resources.openLeases)
   }
+
+  @Test def theCompilerReadsJarsThroughTheIndexesOfZinc(): Unit = withTemporaryDirectory { dir =>
+    val library = Files.write(dir.resolve("lib.jar"), jarOf(compile(dir, "Lib", librarySource, Nil, null)))
+    val indexes = dir.resolve("indexes")
+    val resources = new Resources(Map(library.toString -> new OnDiskFile(library))) {
+      override def jarIndexDirectory(): Path = indexes
+    }
+
+    val callback = new TestCallback
+    compile(dir, "A", "object A { val x: Int = lib.Lib.answer }", Seq(library.toString), resources, callback)
+
+    // No compiler option names the directory: it is the build tool's, through the resources.
+    assertTrue(Files.list(indexes).count() >= 1)
+    assertTrue("the dependency is attributed to the JAR",
+      callback.binaryDependencies.exists { case (binary, onClass, _, _) => binary.toString == library.toString && onClass == "lib.Lib$" })
+    assertEquals(0, resources.openLeases)
+  }
 }
