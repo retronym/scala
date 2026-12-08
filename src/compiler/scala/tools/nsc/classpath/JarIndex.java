@@ -43,6 +43,8 @@ public final class JarIndex implements AutoCloseable {
   public static final int MODULE_NAMED = 2;
   /** The JAR has a `.tasty` file. */
   public static final int HAS_TASTY = 4;
+  /** Every package name is ASCII, so a name that the table of hashes lacks is not a package of the JAR. An index written before this flag lacks it. */
+  public static final int ASCII_PACKAGES = 8;
 
   public static final byte OTHER = 0, JAVA_CLASS = 1, SCALA2_PICKLE = 2, SCALA_MARKER = 3, TASTY_CLASS = 4, JAVA_SOURCE = 5, TASTY_FILE = 6, CLASS_UNSCANNED = 7, SIG_FILE = 8;
 
@@ -140,7 +142,11 @@ public final class JarIndex implements AutoCloseable {
    */
   public int packageIndex(String s, int from, int to) {
     int h = 0;
-    if (from == 0 && to == s.length()) h = s.hashCode(); // which a String keeps
+    if (from == 0 && to == s.length()) {
+      h = s.hashCode(); // which a String keeps
+      // A class path asks every JAR for each package, and most JARs lack it: answered from the hash alone.
+      if ((flags & ASCII_PACKAGES) != 0) return packageOfHash(h, s, from, to);
+    }
     for (int i = from; i < to; i++) {
       char c = s.charAt(i);
       if (c >= 0x80) {
@@ -149,6 +155,10 @@ public final class JarIndex implements AutoCloseable {
       }
       if (from != 0 || to != s.length()) h = 31 * h + c;
     }
+    return packageOfHash(h, s, from, to);
+  }
+
+  private int packageOfHash(int h, String s, int from, int to) {
     for (int i = (h ^ (h >>> 16)) & slotMask; ; i = (i + 1) & slotMask) {
       int slot = offSlots + i * SLOT, pkg = buf.getInt(slot + 4);
       if (pkg < 0) return -1;
@@ -542,6 +552,9 @@ public final class JarIndex implements AutoCloseable {
       int slots = Integer.highestOneBit(Math.max(1, names.size() * 2 - 1)) * 2;
       int offPackages = HEADER, offEntries = offPackages + names.size() * PKG_REC, offSlots = offEntries + nEntries * ENT_REC, offStrings = offSlots + slots * SLOT;
       ByteBuffer tables = ByteBuffer.allocate(offStrings).order(ByteOrder.LITTLE_ENDIAN);
+      boolean ascii = true;
+      for (String name : names) for (int i = 0; ascii && i < name.length(); i++) ascii = name.charAt(i) < 0x80;
+      if (ascii) flags |= ASCII_PACKAGES;
       tables.putInt(MAGIC).putInt(VERSION).putLong(attrs.size()).putLong(attrs.lastModifiedTime().toMillis())
           .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef).putInt(offSlots).putInt(slots).putInt(0).putInt(classPathBytes.length);
       int entry = 0;

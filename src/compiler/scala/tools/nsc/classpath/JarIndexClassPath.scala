@@ -33,13 +33,16 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
     def size(entry: Int): Int = index.size(entry)
     def lastModified: Long = jarModified
   })
-  private[this] val classesOf = new ConcurrentHashMap[String, Vector[ClassFileEntry]]
+  private[this] val listed = new ConcurrentHashMap[String, Vector[ClassFileEntry]]
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
 
   private[nsc] def packages(inPackage: PackageName): Seq[PackageEntry] = {
     val name = inPackage.dottedString
-    val pkg = index.packageIndex(name)
+    packagesOf(name, index.packageIndex(name))
+  }
+
+  private def packagesOf(name: String, pkg: Int): Seq[PackageEntry] =
     if (pkg < 0 || index.subpackageCount(pkg) == 0) Nil
     else {
       val prefix = if (name.isEmpty) "" else name + "."
@@ -54,16 +57,18 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
       }
       builder.result()
     }
-  }
 
   private[nsc] def classes(inPackage: PackageName): Seq[ClassFileEntry] = {
     val name = inPackage.dottedString
-    val cached = classesOf.get(name)
-    if (cached != null) cached
+    classesOf(name, index.packageIndex(name))
+  }
+
+  // Most JARs of a class path lack most packages, which is not worth an entry in the map of each.
+  private def classesOf(name: String, pkg: Int): Seq[ClassFileEntry] =
+    if (pkg < 0) Vector.empty
     else {
-      val pkg = index.packageIndex(name)
-      // Most JARs of a class path lack most packages, which is not worth an entry in the map of each.
-      if (pkg < 0) Vector.empty
+      val cached = listed.get(name)
+      if (cached != null) cached
       else {
         val first = index.firstEntry(pkg)
         val builder = Vector.newBuilder[ClassFileEntry]
@@ -80,11 +85,10 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
           e += 1
         }
         val result = builder.result()
-        val raced = classesOf.putIfAbsent(name, result)
+        val raced = listed.putIfAbsent(name, result)
         if (raced != null) raced else result
       }
     }
-  }
 
   private def pathPrefix(pkg: String): String = if (pkg.isEmpty) "" else pkg.replace('.', '/') + "/"
 
@@ -114,11 +118,20 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
     override def toString: String = s"ClassFileEntry($jar($pathPrefix$name$extension))"
   }
 
-  override private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
+  override private[nsc] def list(inPackage: PackageName): ClassPathEntries = {
+    val name = inPackage.dottedString
+    val pkg = index.packageIndex(name)
+    ClassPathEntries(packagesOf(name, pkg), classesOf(name, pkg))
+  }
 
+  // An aggregate asks this of every JAR for each package that a compiler opens: one look in the index for a JAR that lacks it.
   private[nsc] def list(inPackage: PackageName, onPackageEntry: PackageEntry => Unit, onClassesAndSources: ClassRepresentation => Unit): Unit = {
-    packages(inPackage).foreach(onPackageEntry)
-    classes(inPackage).foreach(onClassesAndSources)
+    val name = inPackage.dottedString
+    val pkg = index.packageIndex(name)
+    if (pkg >= 0) {
+      packagesOf(name, pkg).foreach(onPackageEntry)
+      classesOf(name, pkg).foreach(onClassesAndSources)
+    }
   }
 
   override def findClass(className: String): Option[ClassRepresentation] = {
