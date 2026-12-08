@@ -32,6 +32,9 @@ trait InputFile {
 
   /** Equal to an earlier result if and only if the content is unchanged since: a content hash,
    *  or attributes that change whenever the file is written. Has value equality.
+   *
+   *  A version that is a `String` is also what an index of the file kept on disk is valid for (`-Yjar-index-pack`),
+   *  so it must mean the same to a later process.
    */
   def version: AnyRef
 
@@ -61,9 +64,15 @@ trait FileProvider {
 final class DiskFile(file: Path) extends InputFile {
   private[this] val absolute = file.toAbsolutePath.normalize
   val id: String = absolute.toString
+  @volatile private[this] var read: BasicFileAttributes = null
+  /** The attributes that the last look at `version` read, once, or null. Saves whoever creates a value from this file,
+   *  for the version it was just asked for, from reading them again.
+   */
+  private[nsc] def takeAttributesOfVersion(): BasicFileAttributes = { val result = read; read = null; result }
   def version: AnyRef =
     try {
       val attrs = Files.readAttributes(absolute, classOf[BasicFileAttributes])
+      read = attrs
       // The file key is only null on some platforms, where the other attributes have to suffice.
       val fileKey = attrs.fileKey()
       DiskFile.Stamp(attrs.lastModifiedTime(), attrs.size(), if (fileKey == null) DiskFile.NoFileKey else fileKey)
@@ -96,7 +105,9 @@ final class FileProviderPathFactory(provider: FileProvider, fallback: PathFactor
     case file => file.path match {
       case Some(onDisk) =>
         onDiskFiles.put(onDisk.toAbsolutePath.normalize, file)
-        fallback.getDirectory(onDisk.toString)
+        // The provider vouches for a file that it supplies, so a JAR is not looked at to learn that it is one.
+        if (scala.reflect.io.Path.isExtensionJarOrZip(onDisk.toFile)) scala.reflect.io.ZipArchive.fromFile(onDisk.toFile)
+        else fallback.getDirectory(onDisk.toString)
       case None => new InMemoryArchive(file)
     }
   }

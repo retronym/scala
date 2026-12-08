@@ -27,7 +27,7 @@ import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
  */
 final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
-  private[this] val jarModified = jar.lastModified
+  private[this] val jarModified = index.jarLastModified
   private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
     def input(entry: Int): java.io.InputStream = new ByteArrayInputStream(index.read(entry))
     def size(entry: Int): Int = index.size(entry)
@@ -62,27 +62,27 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
     if (cached != null) cached
     else {
       val pkg = index.packageIndex(name)
-      val result =
-        if (pkg < 0) Vector.empty
-        else {
-          val first = index.firstEntry(pkg)
-          val builder = Vector.newBuilder[ClassFileEntry]
-          val prefix = pathPrefix(name)
-          var e = first
-          while (e < first + index.entryCount(pkg)) {
-            // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
-            // file is the class to a compiler, as it is in a JAR read without an index.
-            // A pickle written by `-Ypickle-write` is the class to a compiler that reads the output of a pipelined build.
-            val kind = index.kind(e)
-            if (kind == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
-            else if (kind == JarIndex.SIG_FILE) builder += classFile(prefix, index.entryName(e), ".sig", e)
-            else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
-            e += 1
-          }
-          builder.result()
+      // Most JARs of a class path lack most packages, which is not worth an entry in the map of each.
+      if (pkg < 0) Vector.empty
+      else {
+        val first = index.firstEntry(pkg)
+        val builder = Vector.newBuilder[ClassFileEntry]
+        val prefix = pathPrefix(name)
+        var e = first
+        while (e < first + index.entryCount(pkg)) {
+          // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
+          // file is the class to a compiler, as it is in a JAR read without an index.
+          // A pickle written by `-Ypickle-write` is the class to a compiler that reads the output of a pipelined build.
+          val kind = index.kind(e)
+          if (kind == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
+          else if (kind == JarIndex.SIG_FILE) builder += classFile(prefix, index.entryName(e), ".sig", e)
+          else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
+          e += 1
         }
-      val raced = classesOf.putIfAbsent(name, result)
-      if (raced != null) raced else result
+        val result = builder.result()
+        val raced = classesOf.putIfAbsent(name, result)
+        if (raced != null) raced else result
+      }
     }
   }
 
@@ -145,14 +145,24 @@ private[nsc] object JarIndexes {
   def directory(settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JPath] =
     if (settings.YjarIndex.value.nonEmpty) Some(java.nio.file.Paths.get(settings.YjarIndex.value))
     else registry.cacheManager.jarIndexDirectory
+
+  /** The pack of the indexes of a directory, shared by the compilers that read through it, if `-Yjar-index-pack` asks for one. */
+  def pack(directory: JPath, settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JarIndexPack] =
+    if (!settings.YjarIndexPack.value) None
+    else Some(registry.jarIndexPack(directory))
 }
 
 object JarIndexClassPath {
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */
-  def create(jar: File, indexDirectory: JPath): Option[JarIndexClassPath] = {
-    val index = try JarIndex.open(jar.toPath, indexDirectory, false) catch { case _: java.io.IOException => null }
+  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None, attributes: java.nio.file.attribute.BasicFileAttributes = null, version: Option[String] = None): Option[JarIndexClassPath] = {
+    val index =
+      try pack match {
+        case Some(p) if version.isDefined => p.index(jar.toPath, version.get)
+        case Some(p) => p.index(jar.toPath, attributes)
+        case None    => JarIndex.open(jar.toPath, indexDirectory, false, attributes)
+      } catch { case _: java.io.IOException => null }
     if (index == null) None
     else if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); None }
     else Some(new JarIndexClassPath(index, jar))

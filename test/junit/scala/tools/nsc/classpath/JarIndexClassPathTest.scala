@@ -116,6 +116,76 @@ class JarIndexClassPathTest {
     } finally cp.close()
   }
 
+  private def jarOf(names: String*): java.nio.file.Path = {
+    val jar = Files.createTempFile("packed", ".jar")
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    try names.foreach { name => out.putNextEntry(new java.util.zip.ZipEntry(name)); out.closeEntry() } finally out.close()
+    jar
+  }
+
+  /** One file holds the indexes of a directory: read by a second process, added to, and whole after a writer that was interrupted. */
+  @Test def indexesInOnePack(): Unit = {
+    val dir = Files.createTempDirectory("jar-index-pack")
+    val a = jarOf("p/A.class")
+    val b = jarOf("q/B.class", "q/B2.class")
+    def classesOf(pack: JarIndexPack, jar: java.nio.file.Path, pkg: String) = {
+      val cp = new JarIndexClassPath(pack.index(jar), jar.toFile)
+      try cp.classes(PackageName(pkg)).map(_.name).toList.sorted finally cp.close()
+    }
+    val first = JarIndexPack.open(dir)
+    assertEquals(List("A"), classesOf(first, a, "p"))
+    assertEquals(List("B", "B2"), classesOf(first, b, "q"))
+    val packFile = Files.list(dir).findFirst.get
+    assertEquals("one file", 1L, Files.list(dir).count)
+    val sizeOfTwo = Files.size(packFile)
+
+    // Another reader finds both, and writes nothing.
+    val second = JarIndexPack.open(dir)
+    assertEquals(List("A"), classesOf(second, a, "p"))
+    assertEquals(List("B", "B2"), classesOf(second, b, "q"))
+    assertEquals(sizeOfTwo, Files.size(packFile))
+
+    // A JAR that changes is indexed again, and the first reader sees what the second added.
+    Files.delete(a)
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(a))
+    try List("p/A.class", "p/Later.class").foreach { name => out.putNextEntry(new java.util.zip.ZipEntry(name)); out.closeEntry() } finally out.close()
+    assertEquals(List("A", "Later"), classesOf(second, a, "p"))
+    val sizeOfThree = Files.size(packFile)
+    assertTrue(sizeOfThree > sizeOfTwo)
+    assertEquals(List("A", "Later"), classesOf(first, a, "p"))
+    assertEquals(sizeOfThree, Files.size(packFile))
+
+    // What a writer left when it stopped before its record was whole is written over.
+    Files.write(packFile, Array.fill[Byte](100)(0x7f), java.nio.file.StandardOpenOption.APPEND)
+    java.nio.file.Files.write(packFile, { val bytes = Files.readAllBytes(packFile); java.util.Arrays.fill(bytes, sizeOfThree.toInt, sizeOfThree.toInt + 4, 0.toByte); bytes })
+    val c = jarOf("r/C.class")
+    val third = JarIndexPack.open(dir)
+    assertEquals(List("C"), classesOf(third, c, "r"))
+    val fourth = JarIndexPack.open(dir)
+    val sizeOfFour = Files.size(packFile)
+    assertEquals(List("C"), classesOf(fourth, c, "r"))
+    assertEquals(List("A", "Later"), classesOf(fourth, a, "p"))
+    assertEquals(List("B", "B2"), classesOf(fourth, b, "q"))
+    assertEquals(sizeOfFour, Files.size(packFile))
+  }
+
+  /** A compiler given `-Yjar-index-pack` reads its class path through the pack. */
+  @Test def aCompileThroughThePack(): Unit = {
+    val dir = Files.createTempDirectory("jar-index-pack")
+    val settings = new scala.tools.nsc.Settings(msg => throw new IllegalArgumentException(msg))
+    settings.usejavacp.value = true
+    settings.YjarIndex.value = dir.toString
+    settings.YjarIndexPack.value = true
+    settings.outputDirs.setSingleOutput(new scala.reflect.io.VirtualDirectory("out", None))
+    val reporter = new scala.tools.nsc.reporters.StoreReporter(settings)
+    val global = new scala.tools.nsc.Global(settings, reporter)
+    try {
+      new global.Run().compileSources(List(new scala.reflect.internal.util.BatchSourceFile("A.scala", "class A { def m = scala.collection.immutable.TreeMap(1 -> org.junit.Assert.fail _) }")))
+      assertTrue(reporter.infos.mkString("; "), !reporter.hasErrors)
+    } finally global.close()
+    assertEquals("one file", 1L, Files.list(dir).count)
+  }
+
   @Test def packagesAreFoundByComponent(): Unit = {
     val jar = Files.createTempFile("packages", ".jar")
     val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))

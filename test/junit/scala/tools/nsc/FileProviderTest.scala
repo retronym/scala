@@ -139,6 +139,41 @@ class FileProviderTest {
     manager.close()
   }
 
+  /** With a pack of indexes, the index of a JAR that the tool gives a version to is the one for that version. */
+  @Test def anIndexInThePackIsOfTheVersionFromTheProvider(): Unit = withTempDir { dir =>
+    val out = Files.createDirectory(dir.resolve("out"))
+    val indexes = Files.createDirectory(dir.resolve("indexes"))
+    val jar = Files.write(dir.resolve("lib.jar"), libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
+    val intUse = Files.write(dir.resolve("IntUse.scala"), "object IntUse { val x: Int = lib.Lib.answer }".getBytes)
+    val stringUse = Files.write(dir.resolve("StringUse.scala"), "object StringUse { val x: String = lib.Lib.answer }".getBytes)
+    @volatile var hash = "sha-1"
+    val onDisk = new InputFile {
+      def id = jar.toString
+      def version: AnyRef = hash
+      def open(): InputStream = Files.newInputStream(jar)
+      override def path = Some(jar)
+    }
+    val pathFactory = new FileProviderPathFactory(path => if (path == jar.toString) onDisk else null)
+    def pack = Files.list(indexes).iterator.asScala.toList
+    def compileWith(source: Path) = {
+      // A manager of its own, as a new process has.
+      val manager = new DefaultCacheManager(deferCloseMillis = -1)
+      try compile(out, List(source.toString), List(jar.toString), pathFactory, manager, s => { s.YjarIndex.value = indexes.toString; s.YjarIndexPack.value = true })
+      finally manager.close()
+    }
+    assertTrue(compileWith(intUse))
+    assertEquals(1, pack.size)
+    val size = Files.size(pack.head)
+    assertTrue(compileWith(intUse))
+    assertEquals("the index is found by the version", size, Files.size(pack.head))
+
+    Files.write(jar, libraryJar("package lib\nobject Lib { def answer: String = \"42\" }"))
+    hash = "sha-2"
+    assertTrue("another version has another index", compileWith(stringUse))
+    assertTrue(Files.size(pack.head) > size)
+    assertFalse(compileWith(intUse))
+  }
+
   @Test def expandsAMacroFromAJarInMemory(): Unit = withTempDir { out =>
     val macros = new MemoryFile("/memory/macros.jar", libraryJar(
       """package lib

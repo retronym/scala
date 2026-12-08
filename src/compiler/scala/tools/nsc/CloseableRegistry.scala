@@ -36,11 +36,22 @@ final class CloseableRegistry(val cacheManager: CacheManager) extends Closeable 
     lease.value
   }
 
+  // The pack of JAR indexes that this registry holds a lease on, with its directory.
+  private[this] var jarIndexPack: (java.nio.file.Path, classpath.JarIndexPack) = null
+
+  /** The pack of the JAR indexes of a directory, leased once however many JARs are read through it. */
+  private[nsc] def jarIndexPack(directory: java.nio.file.Path): classpath.JarIndexPack = synchronized {
+    if (jarIndexPack == null || jarIndexPack._1 != directory)
+      jarIndexPack = (directory, acquire(CacheManager.JarIndexPack, classpath.CacheKey(directory), Nil)(classpath.JarIndexPack.open(directory)))
+    jarIndexPack._2
+  }
+
   /** Closes the registered resources, most recently registered first. Further resources can be registered and closed afterwards. */
   def close(): Unit = {
     val toClose = synchronized {
       val cs = closeables
       closeables = Nil
+      jarIndexPack = null
       cs
     }
     for (c <- toClose) {

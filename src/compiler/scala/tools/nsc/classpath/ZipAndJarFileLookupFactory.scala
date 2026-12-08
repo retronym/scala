@@ -76,9 +76,21 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     else {
       val indexDirectory = directory.get
       val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
+      val pack = JarIndexes.pack(indexDirectory, settings, closeableRegistry)
+      val packed = pack.isDefined
+      // `DefaultCacheManager` reads the version of the JAR just before it creates the entry for that version.
+      def attributes = input match {
+        case disk: DiskFile if caching && closeableRegistry.cacheManager.isInstanceOf[scala.tools.nsc.DefaultCacheManager] => disk.takeAttributesOfVersion()
+        case _ => null
+      }
+      // A build tool that names the content of a JAR, by a hash of it or by a name that is never reused, has said what an index is of.
+      def version = input match {
+        case _: DiskFile => None
+        case _           => input.version match { case s: String => Some(s); case _ => None }
+      }
       def indexed: ClassPath with Closeable =
-        JarIndexClassPath.create(zipFile.file, indexDirectory).getOrElse(createForZipFile(zipFile, settings.releaseValue))
-      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, settings.releaseValue)), input :: Nil)(indexed)
+        JarIndexClassPath.create(zipFile.file, indexDirectory, pack, attributes, version).getOrElse(createForZipFile(zipFile, settings.releaseValue))
+      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, packed, settings.releaseValue)), input :: Nil)(indexed)
       else {
         val result = indexed
         closeableRegistry.registerCloseable(result)

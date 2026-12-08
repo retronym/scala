@@ -83,6 +83,8 @@ object CacheManager {
   final val ModulePathEntry = "module-path-entry"
   /** The descriptors of the system modules of a `-release` or of a `-system` JDK. */
   final val SystemModules = "system-modules"
+  /** The pack of the JAR indexes of a directory, by the directory. */
+  final val JarIndexPack = "jar-index-pack"
 
   /** One compiler's hold on a value. */
   trait Lease[+V] extends AutoCloseable {

@@ -365,6 +365,9 @@ public final class JarIndex implements AutoCloseable {
     }
   }
 
+  /** The modification time of the JAR that this is the index of. */
+  public long jarLastModified() { return buf.getLong(16); }
+
   @Override public synchronized void close() throws IOException {
     if (channel != null) { channel.close(); channel = null; }
   }
@@ -390,12 +393,16 @@ public final class JarIndex implements AutoCloseable {
    *  otherwise. Null if the JAR cannot be indexed (zip64).
    */
   public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds) throws IOException {
-    BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
+    return open(jar, cacheDir, scanKinds, null);
+  }
+
+  /** As `open`, for a caller that has just read the attributes of the JAR. */
+  public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds, BasicFileAttributes known) throws IOException {
+    BasicFileAttributes attrs = known != null ? known : Files.readAttributes(jar, BasicFileAttributes.class);
     Path file = cacheDir.resolve(key(jar) + ".sjix");
     ByteBuffer b = map(file);
-    if (b != null && b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
-        && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
-      return new JarIndex(jar, b);
+    JarIndex found = b == null ? null : of(jar, b, attrs);
+    if (found != null) return found;
     byte[] bytes = build(jar, attrs, scanKinds);
     if (bytes == null) return null;
     Files.createDirectories(cacheDir);
@@ -403,6 +410,16 @@ public final class JarIndex implements AutoCloseable {
     Files.write(tmp, bytes);
     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     return new JarIndex(jar, map(file));
+  }
+
+  /** The index in a buffer, or null if it is not one of the JAR with these attributes. Without attributes, the
+   *  caller knows by other means what the index is of.
+   */
+  static JarIndex of(Path jar, ByteBuffer b, BasicFileAttributes attrs) {
+    if (b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
+        && (attrs == null || (b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())))
+      return new JarIndex(jar, b);
+    return null;
   }
 
   /** The file, or null if there is none. */
@@ -443,7 +460,7 @@ public final class JarIndex implements AutoCloseable {
     return a.length - b.length;
   }
 
-  private static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds) throws IOException {
+  static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds) throws IOException {
     try (FileChannel ch = FileChannel.open(jar, StandardOpenOption.READ)) {
       long fileSize = ch.size();
       int tailLen = (int) Math.min(fileSize, 65557);
