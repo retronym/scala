@@ -64,6 +64,9 @@ trait CacheManager {
    *  it can write the indexes ahead of the build and prune them. `-Yjar-index` takes precedence.
    */
   def jarIndexDirectory: Option[java.nio.file.Path] = None
+
+  /** Whether the indexes of `jarIndexDirectory` are kept in one file, as under `-Yjar-index-pack`. */
+  def jarIndexPack: Boolean = false
 }
 
 object CacheManager {
