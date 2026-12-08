@@ -16,7 +16,7 @@ import java.io.{Closeable, File}
 import java.net.URL
 import java.nio.file.Files
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
-import java.util.{Timer, TimerTask}
+import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -201,13 +201,13 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
  */
 final class FileBasedCache[K, T] {
   import java.nio.file.Path
-  import FileBasedCache.{deferCloseMs, timer}
+  import FileBasedCache.{deferCloseMs, closer}
 
   private type Key = (K, Seq[Path])
   private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
   private final class Entry(val key: Key, val stamps: Seq[Stamp], val value: T) {
     var references = 0
-    var deferredClose: TimerTask = null
+    var deferredClose: ScheduledFuture[_] = null
   }
 
   // All state, including that of the entries, is guarded by the monitor of `cache`.
@@ -216,9 +216,14 @@ final class FileBasedCache[K, T] {
 
   def checkCacheability(urls: Seq[URL], checkStamps: Boolean, disableCache: Boolean): Either[String, Seq[Path]] = {
     import scala.reflect.io.{AbstractFile, Path => IOPath}
-    lazy val urlsAndFiles = urls.filterNot(_.getProtocol == "jrt").map(u => u -> AbstractFile.getURL(u))
+    // Null for a URL that is not of a file, as is that of a virtual directory.
+    lazy val urlsAndFiles = urls.filterNot(_.getProtocol == "jrt").map { u =>
+      u -> (try AbstractFile.getURL(u) catch { case _: IllegalArgumentException => null })
+    }
     lazy val paths = urlsAndFiles.map(t => IOPath(t._2.file).jfile.toPath)
+    def notFiles = urlsAndFiles.filter { case (_, file) => file == null || file.file == null }
     if (disableCache) Left("caching is disabled due to a policy setting")
+    else if (notFiles.nonEmpty) Left(s"caching is disabled because of the following classpath elements, which are not files: ${notFiles.map(_._1).mkString(", ")}.")
     else if (!checkStamps) Right(paths)
     else {
       // The contents of a directory can change without its attributes changing.
@@ -232,7 +237,8 @@ final class FileBasedCache[K, T] {
     val key: Key = (k, paths)
     val stamps = if (checkStamps) paths.map(stamp) else Nil
     val entry = cache.get(key) match {
-      case Some(e) if e.stamps == stamps => e
+      // A compiler that does not check stamps takes the value as it is, and leaves it for those that do.
+      case Some(e) if !checkStamps || e.stamps == stamps => e
       case stale =>
         stale.foreach(retire)
         val e = new Entry(key, stamps, create())
@@ -287,18 +293,18 @@ final class FileBasedCache[K, T] {
   }
 
   private def deferClose(entry: Entry): Unit = {
-    val task: TimerTask = new TimerTask {
+    lazy val scheduled: ScheduledFuture[_] = closer.schedule(new Runnable {
       override def run(): Unit = cache.synchronized {
-        if (entry.deferredClose eq this) retire(entry)
+        if (entry.deferredClose eq scheduled) retire(entry)
       }
-    }
-    entry.deferredClose = task
-    timer.schedule(task, deferCloseMs.toLong)
+    }, deferCloseMs.toLong, TimeUnit.MILLISECONDS)
+    // Under the monitor of `cache`, so the task does not look at the entry before this assignment.
+    entry.deferredClose = scheduled
   }
 
   private def cancelDeferredClose(entry: Entry): Unit =
     if (entry.deferredClose != null) {
-      entry.deferredClose.cancel()
+      entry.deferredClose.cancel(false)
       entry.deferredClose = null
     }
 }
@@ -309,5 +315,22 @@ object FileBasedCache {
   // can reuse it. A more comprehensive solution would involve build tools in the policy: they could
   // ask for the eviction of an unreferenced value when one of its JARs is about to be overwritten.
   private val deferCloseMs: Int = Integer.getInteger("scalac.filebasedcache.defer.close.ms", 1000)
-  private lazy val timer = new Timer("scalac-filebasedcache-close", true)
+
+  // One thread that ends when it has been idle, so that it does not hold on to what it inherited from the thread
+  // that happened to close the first compiler: an `InheritableThreadLocal` such as the streams of `Console`.
+  // Its context class loader would be that thread's too.
+  private lazy val closer: ScheduledThreadPoolExecutor = {
+    val executor = new ScheduledThreadPoolExecutor(1, new ThreadFactory {
+      override def newThread(r: Runnable): Thread = {
+        val thread = new Thread(r, "scalac-filebasedcache-close")
+        thread.setDaemon(true)
+        thread.setContextClassLoader(null)
+        thread
+      }
+    })
+    executor.setKeepAliveTime(math.max(2L * deferCloseMs, 1000L), TimeUnit.MILLISECONDS)
+    executor.allowCoreThreadTimeOut(true)
+    executor.setRemoveOnCancelPolicy(true)
+    executor
+  }
 }
