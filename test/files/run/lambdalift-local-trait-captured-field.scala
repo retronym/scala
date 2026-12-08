@@ -117,6 +117,20 @@ object Test {
     s"${a.m} -> ${b.m}"
   }
 
+  def overrideCapturing(k: Int) = {
+    trait T { def t = s"T(k=$k)" }
+    class C extends T { override def t = s"C(k=$k)" }
+    val a: T = new C
+    a.t
+  }
+
+  def overrideViaAbstractMember(k: Int) = {
+    trait T { def t = s"T(k=$k)"; def other: String }
+    class C extends T { override def t = other; def other = s"C.other(k=$k)" }
+    val a: T = new C
+    a.t
+  }
+
   def main(args: Array[String]): Unit = {
     def show(name: String, result: String) = println(s"$name: $result")
     show("capturedVal", capturedVal(3))
@@ -134,5 +148,7 @@ object Test {
     show("onlyInTrait", onlyInTrait(3))
     show("onlyInClass", onlyInClass(3))
     show("serialized", serialized(3))
+    show("overrideCapturing", overrideCapturing(3))
+    show("overrideViaAbstractMember", overrideViaAbstractMember(3))
   }
 }
