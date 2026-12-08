@@ -140,6 +140,16 @@ trait JFileDirectoryLookup[FileEntryType <: ClassRepresentation] extends Directo
 object JrtClassPath {
   private val jrtClassPathCache = new FileBasedCache[Option[String], JrtClassPath]()
   private val ctSymClassPathCache = new FileBasedCache[String, CtSymClassPath]()
+
+  // The file systems of `ct.sym` and of the run-time image of a `-system` JDK stay open for the life of the JVM.
+  // A class is read from them when its symbol is completed, which can be after its compiler was closed, and a
+  // file of a closed file system cannot be read by opening the file system again, as an entry of a JAR can.
+  private val jdkFileSystems = new java.util.HashMap[String, FileSystem]()
+  private def jdkFileSystem(key: String, open: => FileSystem): FileSystem = jdkFileSystems.synchronized {
+    var fs = jdkFileSystems.get(key)
+    if (fs == null || !fs.isOpen) { fs = open; jdkFileSystems.put(key, fs) }
+    fs
+  }
   def apply(release: Option[String], systemPath: Option[String], unsafe: Option[List[String]], closeableRegistry: CloseableRegistry): List[ClassPath] =
     if (!isJavaAtLeast("9")) Nil
     else {
@@ -171,7 +181,7 @@ object JrtClassPath {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
       else {
-        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(ctSym, v.toInt), closeableRegistry, checkStamps = true)
+        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(jdkFileSystem(ctSym.toString, FileSystems.newFileSystem(ctSym, null: ClassLoader)), ctSym, v.toInt), closeableRegistry, checkStamps = true)
         List(classPath)
       }
     } catch {
@@ -181,10 +191,10 @@ object JrtClassPath {
     try {
       val classPath = jrtClassPathCache.getOrCreate(systemPath, Nil, () => {
         val fs = systemPath match {
-          case Some(javaHome) => FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome))
+          case Some(javaHome) => jdkFileSystem("jrt:" + javaHome, FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome)))
           case None => FileSystems.getFileSystem(URI.create("jrt:/"))
         }
-        new JrtClassPath(fs, systemPath.isDefined)
+        new JrtClassPath(fs, closeFS = false)
       }, closeableRegistry, checkStamps = false)
       List(classPath)
     } catch {
@@ -267,10 +277,13 @@ final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath wit
 /**
   * Implementation `ClassPath` based on the \$JAVA_HOME/lib/ct.sym backing https://openjdk.java.net/jeps/247
   */
-final class CtSymClassPath(ctSym: java.nio.file.Path, release: Int) extends ClassPath with NoSourcePaths with Closeable {
+final class CtSymClassPath private[classpath] (sharedFileSystem: FileSystem, ctSym: java.nio.file.Path, release: Int) extends ClassPath with NoSourcePaths with Closeable {
   import java.nio.file.Path, java.nio.file._
 
-  private val fileSystem: FileSystem = FileSystems.newFileSystem(ctSym, null: ClassLoader)
+  /** A class path that has a file system of its own, closed with it. */
+  def this(ctSym: java.nio.file.Path, release: Int) = this(null, ctSym, release)
+
+  private val fileSystem: FileSystem = if (sharedFileSystem != null) sharedFileSystem else FileSystems.newFileSystem(ctSym, null: ClassLoader)
   private val root: Path = fileSystem.getRootDirectories.iterator.next
   private val roots = Files.newDirectoryStream(root).iterator.asScala.toList
 
@@ -315,7 +328,7 @@ final class CtSymClassPath(ctSym: java.nio.file.Path, release: Int) extends Clas
 
   def asURLs: Seq[URL] = Nil
   def asClassPathStrings: Seq[String] = Nil
-  override def close(): Unit = fileSystem.close()
+  override def close(): Unit = if (sharedFileSystem == null) fileSystem.close()
   def findClassFile(className: String): Option[AbstractFile] = {
     if (!className.contains(".")) None
     else {
