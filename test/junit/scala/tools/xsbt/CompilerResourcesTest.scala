@@ -1,0 +1,107 @@
+package scala.tools.xsbt
+
+import java.io.{ByteArrayOutputStream, InputStream}
+import java.nio.file.{Files, Path}
+import java.util.ServiceLoader
+import java.util.function.Supplier
+import java.util.jar.{JarEntry, JarOutputStream}
+
+import scala.collection.mutable
+import scala.jdk.CollectionConverters._
+import scala.jdk.StreamConverters._
+
+import org.junit.Assert._
+import org.junit.Test
+
+import xsbti.{BasicVirtualFileRef, PathBasedFile, VirtualFile}
+import xsbti.compile.{CompilerInterface3, CompilerResources}
+
+class CompilerResourcesTest extends BridgeTesting {
+
+  /** A build tool that keeps what the compiler leases until told otherwise, and records what was asked of it. */
+  private class Resources(classpath: Map[String, VirtualFile]) extends CompilerResources {
+    val acquired = mutable.ListBuffer.empty[(String, List[String])]
+    val created = mutable.ListBuffer.empty[(String, AnyRef, List[String])]
+    private val values = mutable.Map.empty[(String, AnyRef, List[String]), AutoCloseable]
+    private var leases = 0
+    def openLeases: Int = synchronized(leases)
+
+    def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: java.util.List[VirtualFile], create: Supplier[V]): CompilerResources.Lease[V] = synchronized {
+      val ids = inputs.asScala.toList.map(_.id)
+      acquired += ((kind, ids))
+      val v = values.getOrElseUpdate((kind, key, ids), { created += ((kind, key, ids)); create.get() }).asInstanceOf[V]
+      leases += 1
+      new CompilerResources.Lease[V] {
+        private var open = true
+        def value(): V = v
+        def close(): Unit = Resources.this.synchronized { if (open) { open = false; leases -= 1 } }
+      }
+    }
+
+    def isStable(entry: VirtualFile): Boolean = entry.id.endsWith(".jar")
+    def resolve(path: String): VirtualFile = classpath.getOrElse(path, null)
+  }
+
+  private class OnDiskFile(path: Path) extends BasicVirtualFileRef(path.toString) with PathBasedFile {
+    def contentHash: Long = java.util.Arrays.hashCode(Files.readAllBytes(path)).toLong
+    def input: InputStream = Files.newInputStream(path)
+    def toPath: Path = path
+  }
+
+  private def compile(dir: Path, name: String, source: String, classpath: Seq[String], resources: CompilerResources): Path = {
+    val out = Files.createDirectories(dir.resolve(s"out-$name"))
+    val reporter = mkReporter
+    val bridge = ServiceLoader.load(classOf[CompilerInterface3], getClass.getClassLoader).iterator.next()
+    val sources = Array[VirtualFile](new StringVirtualFile(s"$name.scala", source))
+    val options = Array("-usejavacp", "-cp", (classpath :+ out.toString).mkString(java.io.File.pathSeparator))
+    if (resources == null)
+      bridge.run(sources, emptyChanges, options, new TestOutput(out), new TestCallback, reporter, ignoreProgress, TestLogger)
+    else
+      bridge.run(sources, emptyChanges, options, new TestOutput(out), new TestCallback, reporter, ignoreProgress, TestLogger, resources)
+    assertFalse(reporter.messages.mkString("\n"), reporter.hasErrors)
+    out
+  }
+
+  private def jarOf(classes: Path): Array[Byte] = {
+    val bytes = new ByteArrayOutputStream
+    val out = new JarOutputStream(bytes)
+    try
+      for (file <- Files.walk(classes).toScala(List) if Files.isRegularFile(file)) {
+        out.putNextEntry(new JarEntry(classes.relativize(file).iterator.asScala.mkString("/")))
+        out.write(Files.readAllBytes(file))
+      }
+    finally out.close()
+    bytes.toByteArray
+  }
+
+  private val librarySource = "package lib\nobject Lib { def answer: Int = 42 }"
+
+  @Test def theCompilerLeasesItsClasspathJarsFromZinc(): Unit = withTemporaryDirectory { dir =>
+    val library = Files.write(dir.resolve("lib.jar"), jarOf(compile(dir, "Lib", librarySource, Nil, null)))
+    val libraryFile = new OnDiskFile(library)
+    val resources = new Resources(Map(library.toString -> libraryFile))
+
+    compile(dir, "A", "object A { val x: Int = lib.Lib.answer }", Seq(library.toString), resources)
+    compile(dir, "B", "object B { val x: Int = lib.Lib.answer }", Seq(library.toString), resources)
+
+    val leased = resources.acquired.toList.collect { case ("classpath-jar", ids) if ids.contains(libraryFile.id) => ids }
+    assertEquals("each compiler leases the JAR, under the id Zinc knows it by", List(List(libraryFile.id), List(libraryFile.id)), leased)
+    assertEquals("every lease is given back when its compiler is done", 0, resources.openLeases)
+    assertEquals("each resource is created once", resources.created.toList.distinct.size, resources.created.size)
+  }
+
+  @Test def theCompilerReadsJarsThroughTheIndexesOfZinc(): Unit = withTemporaryDirectory { dir =>
+    val library = Files.write(dir.resolve("lib.jar"), jarOf(compile(dir, "Lib", librarySource, Nil, null)))
+    val indexes = dir.resolve("indexes")
+    val resources = new Resources(Map(library.toString -> new OnDiskFile(library))) {
+      override def jarIndexDirectory(): Path = indexes
+    }
+
+    compile(dir, "A", "object A { val x: Int = lib.Lib.answer }", Seq(library.toString), resources)
+
+    // No compiler option names the directory: it is the build tool's, through the resources.
+    // One for each JAR of the class path, the test's own included.
+    assertTrue(Files.list(indexes).count() >= 1)
+    assertEquals(0, resources.openLeases)
+  }
+}

@@ -48,7 +48,7 @@ val jlineBuiltinsDep     = "org.jline"                      % "jline-builtins"  
 val jlineDeps            = Seq(jlineTerminalDep, jlineTerminalJniDep, jlineReaderDep, jlineBuiltinsDep)
 val testInterfaceDep     = "org.scala-sbt"                  % "test-interface"                   % "1.0"
 val diffUtilsDep         = "io.github.java-diff-utils"      % "java-diff-utils"                  % "4.18"
-val compilerInterfaceDep = "org.scala-sbt"                  % "compiler-interface"               % "1.13.0"
+val compilerInterfaceDep = "org.scala-sbt"                  % "compiler-interface"               % sys.env.getOrElse("SBT_COMPILER_INTERFACE_VERSION", "1.13.0")
 
 val projectFolder = settingKey[String]("subfolder in src when using configureAsSubproject, else the project name")
 
@@ -631,6 +631,7 @@ lazy val sbtBridge = configureAsSubproject(project, srcdir = Some("sbt-bridge"))
       "-Wconf:cat=deprecation&msg=early initializers:s", // compiler heavily relies upon early initializers
     ),
     generateServiceProviderResources("xsbti.compile.CompilerInterface2" -> "scala.tools.xsbt.CompilerBridge"),
+    generateServiceProviderResources("xsbti.compile.CompilerInterface3" -> "scala.tools.xsbt.CompilerBridge3"),
     generateServiceProviderResources("xsbti.compile.ConsoleInterface1"  -> "scala.tools.xsbt.ConsoleBridge"),
     generateServiceProviderResources("xsbti.compile.ScaladocInterface2" -> "scala.tools.xsbt.ScaladocBridge"),
     generateServiceProviderResources("xsbti.InteractiveConsoleFactory"  -> "scala.tools.xsbt.InteractiveConsoleBridgeFactory"),
