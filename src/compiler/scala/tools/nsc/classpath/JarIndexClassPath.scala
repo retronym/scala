@@ -40,7 +40,15 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
     else {
       val prefix = if (name.isEmpty) "" else name + "."
       val first = index.firstSubpackage(pkg)
-      Vector.tabulate(index.subpackageCount(pkg))(i => PackageEntryImpl(prefix + index.packageSimpleName(first + i)))
+      val builder = Vector.newBuilder[PackageEntry]
+      var i = 0
+      while (i < index.subpackageCount(pkg)) {
+        val simple = index.packageSimpleName(first + i)
+        // As for a JAR read without an index: `META-INF` and its like are directories, and not packages.
+        if (FileUtils.mayBeValidPackage(simple)) builder += PackageEntryImpl(prefix + simple)
+        i += 1
+      }
+      builder.result()
     }
   }
 
@@ -60,7 +68,10 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
           while (e < first + index.entryCount(pkg)) {
             // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
             // file is the class to a compiler, as it is in a JAR read without an index.
-            if (index.kind(e) == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
+            // A pickle written by `-Ypickle-write` is the class to a compiler that reads the output of a pipelined build.
+            val kind = index.kind(e)
+            if (kind == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
+            else if (kind == JarIndex.SIG_FILE) builder += classFile(prefix, index.entryName(e), ".sig", e)
             else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
             e += 1
           }

@@ -176,4 +176,73 @@ class JarIndexClassPathTest {
     } finally { cp.close(); registry.close() }
   }
 
+
+  private def noDifferences(jar: File): Int = {
+    val (differences, compared) = JarIndexDifferential.differences(jar, Files.createTempDirectory("jar-index"), readEvery = 7)
+    assertEquals(differences.mkString("\n"), Nil, differences)
+    compared
+  }
+
+  private def compile(sources: List[(String, String)], args: List[String]): Unit = {
+    val dir = Files.createTempDirectory("jar-index-src")
+    val files = sources.map { case (name, code) => Files.write(dir.resolve(name), code.getBytes("UTF-8")).toString }
+    val settings = new Settings(msg => throw new IllegalArgumentException(msg))
+    settings.usejavacp.value = true
+    settings.processArguments(args, processAll = true)
+    val global = new scala.tools.nsc.Global(settings)
+    try {
+      new global.Run().compile(files)
+      assertFalse(global.reporter.hasErrors)
+    } finally global.close()
+  }
+
+  @Test def theLibraryThroughItsIndexAndAsAZip(): Unit = assertTrue(noDifferences(libraryJar) > 1000)
+
+  /** The output of the first half of a pipelined build: a JAR of `.sig` files, with no class files. */
+  @Test def aPipelinedJar(): Unit = {
+    val sigs = Files.createTempFile("pipelined", ".jar")
+    Files.delete(sigs)
+    val upstream = List(
+      "A.scala" -> "package p; class A { def f: Int = 1; class Inner }; object A { val x = \"\" }; trait T { def t = 1 }",
+      "B.scala" -> "package p.q; object B { def b(a: p.A): Int = a.f }; case class K(i: Int)",
+      "J.java" -> "package p; public class J { public int j() { return 1; } }")
+    compile(upstream, List("-Ypickle-write", sigs.toString, "-Ypickle-java", "-Ystop-after:pickler", "-d", Files.createTempDirectory("unused").toString))
+    assertTrue(noDifferences(sigs.toFile) >= 5)
+
+    val indexes = Files.createTempDirectory("jar-index")
+    val out = Files.createTempDirectory("downstream")
+    val downstream = List("C.scala" -> "package r; class C extends p.A with p.T { def c = p.q.B.b(this) + p.q.K(1).i + new p.J().j() + p.A.x.length }")
+    // The downstream compiler only type checks: the class files it would link against do not exist yet.
+    compile(downstream, List("-classpath", sigs.toString, "-Yjar-index", indexes.toString, "-Ystop-after:refchecks", "-d", out.toString))
+    val index = JarIndex.open(sigs, indexes, false)
+    try {
+      val p = index.packageIndex("p")
+      assertEquals(JarIndex.SIG_FILE, index.kind(index.findEntry(p, "A.sig")))
+      assertEquals(-1, index.findClass(p, "p.A", 2, 3))
+    } finally index.close()
+  }
+
+  /** A Scala 3 JAR: a TASTy file for each top-level class, and class files beside them. */
+  @Test def aJarOfTastyFiles(): Unit = {
+    val jar = Files.createTempFile("tasty", ".jar")
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    try for (pkg <- List("", "a/", "a/b/"); name <- List("C.class", "C.tasty", "C$.class", "O$.class", "O.tasty", "O$package.class", "O$package$.class", "O$package.tasty",
+                                                           "C$Inner.class", "T.class", "T.tasty", "J.class", "$.class", "Null$.class", "Null.tasty", "C$$anon$1.class")) {
+      out.putNextEntry(new java.util.zip.ZipEntry(pkg + name))
+      out.write(name.getBytes)
+      out.closeEntry()
+    } finally out.close()
+    assertTrue(noDifferences(jar.toFile) > 20)
+  }
+
+  /** A Java JAR, with sources and resources beside the classes. */
+  @Test def aJavaJar(): Unit = {
+    val classes = JavacClassPathOracle.javac(
+      "p.A" -> "package p; public class A { public static class Nested {} public Object anon() { return new Object() {}; } }",
+      "p.q.B" -> "package p.q; public interface B {}",
+      "Top" -> "public class Top {}")
+    val jar = JavacClassPathOracle.writeJar(Files.createTempFile("java", ".jar"),
+      classes ++ Map("p/A.java" -> Array[Byte](1), "p/a.properties" -> Array[Byte](2), "META-INF/services/p.q.B" -> Array[Byte](3), "p/package-info.class" -> Array[Byte](4)), multiRelease = false)
+    assertTrue(noDifferences(jar.toFile) >= 5)
+  }
 }

@@ -37,20 +37,20 @@ import java.util.zip.Inflater;
  *  `Foo.class` and `Foo.tasty` are neighbours with one name.
  */
 public final class JarIndex implements AutoCloseable {
-  static final int MAGIC = 0x58494A53, VERSION = 3, HEADER = 68, PKG_REC = 24, ENT_REC = 24, SLOT = 8;
+  static final int MAGIC = 0x58494A53, VERSION = 4, HEADER = 68, PKG_REC = 24, ENT_REC = 24, SLOT = 8;
   public static final int MULTI_RELEASE = 1;
   /** The index records what javac calls the JAR as a module, or that javac has no name for it. */
   public static final int MODULE_NAMED = 2;
   /** The JAR has a `.tasty` file. */
   public static final int HAS_TASTY = 4;
 
-  public static final byte OTHER = 0, JAVA_CLASS = 1, SCALA2_PICKLE = 2, SCALA_MARKER = 3, TASTY_CLASS = 4, JAVA_SOURCE = 5, TASTY_FILE = 6, CLASS_UNSCANNED = 7;
+  public static final byte OTHER = 0, JAVA_CLASS = 1, SCALA2_PICKLE = 2, SCALA_MARKER = 3, TASTY_CLASS = 4, JAVA_SOURCE = 5, TASTY_FILE = 6, CLASS_UNSCANNED = 7, SIG_FILE = 8;
 
   /** The root package. */
   public static final int ROOT = 0;
 
   // What a file name ends with decides which of the entries of one name it is.
-  private static final int ANY_OTHER = 0, ANY_CLASS = 1, ANY_SOURCE = 2, ANY_TASTY = 3;
+  private static final int ANY_OTHER = 0, ANY_CLASS = 1, ANY_SOURCE = 2, ANY_TASTY = 3, ANY_SIG = 4;
 
   public final Path jar;
   private final ByteBuffer buf;
@@ -227,6 +227,7 @@ public final class JarIndex implements AutoCloseable {
       case OTHER: return "";
       case JAVA_SOURCE: return ".java";
       case TASTY_FILE: return ".tasty";
+      case SIG_FILE: return ".sig";
       default: return ".class";
     }
   }
@@ -236,6 +237,7 @@ public final class JarIndex implements AutoCloseable {
       case OTHER: return ANY_OTHER;
       case JAVA_SOURCE: return ANY_SOURCE;
       case TASTY_FILE: return ANY_TASTY;
+      case SIG_FILE: return ANY_SIG;
       default: return ANY_CLASS;
     }
   }
@@ -277,6 +279,7 @@ public final class JarIndex implements AutoCloseable {
     if (fileName.endsWith(".class")) return find(pkg, fileName, 0, length - 6, ANY_CLASS);
     if (fileName.endsWith(".tasty")) return find(pkg, fileName, 0, length - 6, ANY_TASTY);
     if (fileName.endsWith(".java")) return find(pkg, fileName, 0, length - 5, ANY_SOURCE);
+    if (fileName.endsWith(".sig")) return find(pkg, fileName, 0, length - 4, ANY_SIG);
     return find(pkg, fileName, 0, length, ANY_OTHER);
   }
 
@@ -474,6 +477,7 @@ public final class JarIndex implements AutoCloseable {
           if (simple.endsWith(".class")) kind = scanKinds ? classKind(ch, loc, (int) csize, (int) size, method) : CLASS_UNSCANNED;
           else if (simple.endsWith(".java")) kind = JAVA_SOURCE;
           else if (simple.endsWith(".tasty")) { kind = TASTY_FILE; flags |= HAS_TASTY; }
+          else if (simple.endsWith(".sig")) kind = SIG_FILE;
           String stored = simple.substring(0, simple.length() - extension(kind).length());
           packages.computeIfAbsent(pkg, k -> new ArrayList<>())
               .add(new Entry(stored.getBytes(StandardCharsets.UTF_8), loc, (int) csize, (int) size, method, kind));
