@@ -392,12 +392,10 @@ public final class JarIndex implements AutoCloseable {
   public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds) throws IOException {
     BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
     Path file = cacheDir.resolve(key(jar) + ".sjix");
-    if (Files.exists(file)) {
-      ByteBuffer b = map(file);
-      if (b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
-          && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
-        return new JarIndex(jar, b);
-    }
+    ByteBuffer b = map(file);
+    if (b != null && b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
+        && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
+      return new JarIndex(jar, b);
     byte[] bytes = build(jar, attrs, scanKinds);
     if (bytes == null) return null;
     Files.createDirectories(cacheDir);
@@ -407,18 +405,23 @@ public final class JarIndex implements AutoCloseable {
     return new JarIndex(jar, map(file));
   }
 
+  /** The file, or null if there is none. */
   private static ByteBuffer map(Path file) throws IOException {
     try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
       return ch.map(FileChannel.MapMode.READ_ONLY, 0, ch.size()).order(ByteOrder.LITTLE_ENDIAN);
+    } catch (java.nio.file.NoSuchFileException e) {
+      return null;
     }
   }
+
+  private static final char[] HEX = "0123456789abcdef".toCharArray();
 
   private static String key(Path jar) {
     try {
       byte[] d = MessageDigest.getInstance("SHA-1").digest(jar.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8));
-      StringBuilder hex = new StringBuilder();
-      for (int i = 0; i < 12; i++) hex.append(String.format("%02x", d[i] & 0xff));
-      return hex.toString();
+      char[] hex = new char[24];
+      for (int i = 0; i < 12; i++) { hex[2 * i] = HEX[(d[i] >> 4) & 0xf]; hex[2 * i + 1] = HEX[d[i] & 0xf]; }
+      return new String(hex);
     } catch (java.security.NoSuchAlgorithmException e) {
       throw new IllegalStateException(e);
     }
