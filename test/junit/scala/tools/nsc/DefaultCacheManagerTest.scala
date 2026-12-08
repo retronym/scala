@@ -126,6 +126,25 @@ class DefaultCacheManagerTest {
     assertSame(v, manager.get(f).value)
   }
 
+  @Test def theThreadThatClosesInheritsNoClassLoaderAndEndsWhenIdle(): Unit = withFile { f =>
+    def closers = { import scala.jdk.CollectionConverters._; Thread.getAllStackTraces.keySet.asScala.filter(_.getName == "scalac-cache-close").toList }
+    val manager = new DefaultCacheManager(deferCloseMillis)
+    val lease = manager.get(f)
+    val value = lease.value
+    val thread = Thread.currentThread
+    val saved = thread.getContextClassLoader
+    thread.setContextClassLoader(new java.net.URLClassLoader(Array(), saved))
+    try lease.close() finally thread.setContextClassLoader(saved)
+    assertTrue(closers.nonEmpty)
+    assertEquals(Nil, closers.filter(_.getContextClassLoader != null))
+    Thread.sleep(pastDeferredClose)
+    assertEquals(1, value.closed)
+    // A manager that has nothing left to close keeps no thread, so it does not hold a JVM or a class loader.
+    val deadline = System.nanoTime + 15000L * 1000 * 1000
+    while (closers.nonEmpty && System.nanoTime < deadline) Thread.sleep(200)
+    assertEquals(Nil, closers)
+  }
+
   @Test def failedCreationIsNotCached(): Unit = withFile { f =>
     val manager = new DefaultCacheManager(deferCloseMillis)
     def failing() = manager.acquire[Value](Kind, "", new DiskFile(f) :: Nil, () => throw new java.io.IOException("unreadable"))

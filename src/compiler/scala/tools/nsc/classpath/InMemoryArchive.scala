@@ -58,7 +58,7 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
         multiRelease = isMultiRelease(contents)
 
         val root = new Directory(this, path, None)
-        for ((name, bytes) <- selectRelease(contents, if (multiRelease) release else None)) {
+        for ((name, bytes) <- selectRelease(contents, multiRelease, release)) {
           val segments = name.split('/').filter(_.nonEmpty)
           if (segments.nonEmpty) {
             val dir = segments.init.foldLeft[AbstractFile](root)(_.subdirectoryNamed(_))
@@ -173,12 +173,15 @@ object InMemoryArchive {
       "true".equalsIgnoreCase(new Manifest(new ByteArrayInputStream(bytes)).getMainAttributes.getValue(new Attributes.Name("Multi-Release")))
     }
 
-  // What `java.util.jar.JarFile` shows of a multi-release JAR for a given release.
-  private def selectRelease(contents: collection.Map[String, Array[Byte]], release: Option[String]): collection.Map[String, Array[Byte]] = {
+  // What javac reads of a JAR for a release: for a multi-release JAR, each path's entry of the highest version up to
+  // the release, or up to the running JDK's without one. As in `FileZipArchive`.
+  private def selectRelease(contents: collection.Map[String, Array[Byte]], multiRelease: Boolean, release: Option[String]): collection.Map[String, Array[Byte]] = {
     val (versioned, base) = contents.partition(_._1.startsWith(VersionsPrefix))
-    if (release.isEmpty) base
+    if (!multiRelease) base
     else {
-      val target = release.get.toInt
+      import scala.reflect.internal.JDK9Reflectors
+      def running = if (scala.util.Properties.isJavaAtLeast("9")) JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersion()).intValue else 8
+      val target = release.flatMap(_.toIntOption).getOrElse(running)
       val result = mutable.LinkedHashMap.empty[String, Array[Byte]] ++= base
       val applicable = for {
         (name, bytes) <- versioned.toList
@@ -186,10 +189,10 @@ object InMemoryArchive {
         slash = rest.indexOf('/')
         if slash > 0
         version <- rest.substring(0, slash).toIntOption
-        if version <= target
-      } yield (version, rest.substring(slash + 1), bytes)
-      // Like the reader of a JAR on disk, which lists the unversioned entries and reads the version that applies.
-      for ((_, name, bytes) <- applicable.sortBy(_._1) if base.contains(name)) result(name) = bytes
+        path = rest.substring(slash + 1)
+        if version >= 9 && version <= target && path.nonEmpty && !path.startsWith("META-INF/")
+      } yield (version, path, bytes)
+      for ((_, name, bytes) <- applicable.sortBy(_._1)) result(name) = bytes
       result
     }
   }
