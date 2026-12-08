@@ -32,6 +32,9 @@ trait InputFile {
 
   /** Equal to an earlier result if and only if the content is unchanged since: a content hash,
    *  or attributes that change whenever the file is written. Has value equality.
+   *
+   *  A version that is a `String` is also what an index of the file kept on disk is valid for (`-Yjar-index-pack`),
+   *  so it must mean the same to a later process.
    */
   def version: AnyRef
 
@@ -102,7 +105,9 @@ final class FileProviderPathFactory(provider: FileProvider, fallback: PathFactor
     case file => file.path match {
       case Some(onDisk) =>
         onDiskFiles.put(onDisk.toAbsolutePath.normalize, file)
-        fallback.getDirectory(onDisk.toString)
+        // The provider vouches for a file that it supplies, so a JAR is not looked at to learn that it is one.
+        if (scala.reflect.io.Path.isExtensionJarOrZip(onDisk.toFile)) scala.reflect.io.ZipArchive.fromFile(onDisk.toFile)
+        else fallback.getDirectory(onDisk.toString)
       case None => new InMemoryArchive(file)
     }
   }

@@ -412,10 +412,12 @@ public final class JarIndex implements AutoCloseable {
     return new JarIndex(jar, map(file));
   }
 
-  /** The index in a buffer, or null if it is not one of the JAR as it is now. */
+  /** The index in a buffer, or null if it is not one of the JAR with these attributes. Without attributes, the
+   *  caller knows by other means what the index is of.
+   */
   static JarIndex of(Path jar, ByteBuffer b, BasicFileAttributes attrs) {
     if (b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
-        && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
+        && (attrs == null || (b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())))
       return new JarIndex(jar, b);
     return null;
   }

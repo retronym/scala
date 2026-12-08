@@ -68,14 +68,26 @@ public final class JarIndexPack implements AutoCloseable {
   /** The index of a JAR, which is read from the pack if the one there is of the JAR as it is now, and added otherwise.
    *  Null if the JAR cannot be indexed (zip64).
    */
-  public JarIndex index(Path jar) throws IOException { return index(jar, null); }
+  public JarIndex index(Path jar) throws IOException { return index(jar, (BasicFileAttributes) null); }
 
   /** As `index(jar)`, for a caller that has just read the attributes of the JAR. */
   public JarIndex index(Path jar, BasicFileAttributes known) throws IOException {
     BasicFileAttributes attrs = known != null ? known : Files.readAttributes(jar, BasicFileAttributes.class);
-    Key key = key(jar);
+    return index(jar, key(jar.toAbsolutePath().toString()), attrs);
+  }
+
+  /** The index of a JAR whose content is known by a version, such as a hash of it: read from the pack if there is one
+   *  for that version, without a look at the JAR, and added otherwise.
+   */
+  public JarIndex index(Path jar, String version) throws IOException {
+    return index(jar, key(jar.toAbsolutePath().toString() + '\0' + version), null);
+  }
+
+  // Without attributes, the key says what the index is of.
+  private JarIndex index(Path jar, Key key, BasicFileAttributes attrs) throws IOException {
     JarIndex found = lookup(jar, key, attrs);
     if (found != null) return found;
+    if (attrs == null) attrs = Files.readAttributes(jar, BasicFileAttributes.class);
     byte[] bytes = JarIndex.build(jar, attrs, false);
     if (bytes == null) return null;
     Files.createDirectories(file.getParent());
@@ -125,9 +137,9 @@ public final class JarIndexPack implements AutoCloseable {
     }
   }
 
-  private static Key key(Path jar) {
+  private static Key key(String of) {
     try {
-      ByteBuffer d = ByteBuffer.wrap(MessageDigest.getInstance("SHA-1").digest(jar.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8)));
+      ByteBuffer d = ByteBuffer.wrap(MessageDigest.getInstance("SHA-1").digest(of.getBytes(StandardCharsets.UTF_8)));
       return new Key(d.getLong(0), d.getLong(8));
     } catch (java.security.NoSuchAlgorithmException e) {
       throw new IllegalStateException(e);

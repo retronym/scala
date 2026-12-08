@@ -156,9 +156,10 @@ object JarIndexClassPath {
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */
-  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None, attributes: java.nio.file.attribute.BasicFileAttributes = null): Option[JarIndexClassPath] = {
+  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None, attributes: java.nio.file.attribute.BasicFileAttributes = null, version: Option[String] = None): Option[JarIndexClassPath] = {
     val index =
       try pack match {
+        case Some(p) if version.isDefined => p.index(jar.toPath, version.get)
         case Some(p) => p.index(jar.toPath, attributes)
         case None    => JarIndex.open(jar.toPath, indexDirectory, false, attributes)
       } catch { case _: java.io.IOException => null }
