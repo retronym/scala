@@ -547,6 +547,38 @@ class JpmsTest {
     assertEquals(List("-release 8 cannot be used with -Yjpms: Java SE 8 has no module system"), settingsErrors.toList)
   }
 
+  /** What module resolution reads is found once for the compilers of a build, as class path entries are. */
+  @Test def moduleDiscoveryIsSharedBetweenCompilers(): Unit = {
+    val created = collection.mutable.ListBuffer.empty[String]
+    val manager = new DefaultCacheManager(deferCloseMillis = -1) {
+      override def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] =
+        super.acquire(kind, key, inputs, () => { created += kind; create() })
+    }
+    val notAModule = createAutomaticModuleJar(fileFactory.tempDir().resolve("foo_2.13-1.0.jar"), null)
+    val code = "class C { def c: java.sql.Connection = null }"
+    def compileOnce(release: List[String]): List[String] = {
+      val errors = collection.mutable.ListBuffer.empty[String]
+      val settings = new Settings(errors += _)
+      val modulePath = List(scalaLibraryModule, notAModule).mkString(File.pathSeparator)
+      settings.processArguments(List("-Yjpms", "-d", fileFactory.tempDir().toString, "--module-path", modulePath, s"--patch-module:scala.library=$libraryClasses") ++ release, processAll = true)
+      val global = new Global(settings, new StoreReporter(settings)) { override def cacheManager: CacheManager = manager }
+      try assertNoErrors(compileWith(global, fileFactory(code) :: Nil)) finally global.close()
+      errors.toList
+    }
+    def count(kind: String) = created.count(_ == kind)
+    val first = compileOnce(List("--release", "11"))
+    assertTrue(first.toString, first.exists(_.contains("foo_2.13-1.0.jar")))
+    assertEquals(2, count(CacheManager.ModulePathEntry))
+    assertEquals(1, count(CacheManager.SystemModules))
+    // The second compiler is told of the entry that is not a module, without reading the JAR again.
+    assertEquals(first, compileOnce(List("--release", "11")))
+    assertEquals(first, compileOnce(List("-system", sys.props("java.home"))))
+    assertEquals(first, compileOnce(List("-system", sys.props("java.home"))))
+    assertEquals(2, count(CacheManager.ModulePathEntry))
+    assertEquals(2, count(CacheManager.SystemModules))
+    manager.close()
+  }
+
   @Test def systemOption(): Unit = {
     val code = fileFactory("class C { def c: java.sql.Connection = null; jdk.internal.misc.Unsafe.getUnsafe }")
     assertSingleError(compile(code :: Nil, fileFactory.tempDir(), extraArgs = List("-system", sys.props("java.home"))),

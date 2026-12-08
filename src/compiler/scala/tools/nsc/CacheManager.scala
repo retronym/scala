@@ -79,6 +79,10 @@ object CacheManager {
   final val MacroClassLoader = "macro-class-loader"
   /** A class loader for compiler plugins. */
   final val PluginClassLoader = "plugin-class-loader"
+  /** The modules that the JDK finds in a JAR of the module path. */
+  final val ModulePathEntry = "module-path-entry"
+  /** The descriptors of the system modules of a `-release` or of a `-system` JDK. */
+  final val SystemModules = "system-modules"
 
   /** One compiler's hold on a value. */
   trait Lease[+V] extends AutoCloseable {

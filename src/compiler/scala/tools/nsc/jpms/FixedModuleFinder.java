@@ -22,10 +22,12 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 final class FixedModuleFinder implements ModuleFinder {
-    private List<ModuleReference> modules;
+    private final List<ModuleReference> modules;
+    private final java.util.Map<String, ModuleReference> byName = new java.util.HashMap<>();
 
     public FixedModuleFinder(List<ModuleReference> modules) {
         this.modules = modules;
+        for (ModuleReference module : modules) byName.putIfAbsent(module.descriptor().name(), module);
     }
 
     public static FixedModuleFinder newModuleFinder(List<ModuleDescriptor> modules) {
@@ -35,7 +37,7 @@ final class FixedModuleFinder implements ModuleFinder {
 
     @Override
     public Optional<ModuleReference> find(String name) {
-        return modules.stream().filter(x -> x.descriptor().name().equals(name)).findFirst();
+        return Optional.ofNullable(byName.get(name));
     }
 
     @Override

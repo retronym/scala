@@ -13,12 +13,12 @@
 package scala.tools.nsc.jpms
 
 import java.io.File.pathSeparator
-import java.lang.module.{FindException, ModuleFinder}
+import java.lang.module.{FindException, ModuleFinder, ModuleReference}
 import java.net.URL
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 
 import scala.jdk.CollectionConverters._
-import scala.tools.nsc.Settings
+import scala.tools.nsc.{CacheManager, DiskFile, FileProviderPathFactory, InputFile, Settings}
 import scala.tools.nsc.classpath._
 import scala.tools.nsc.io.AbstractFile
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
@@ -66,8 +66,8 @@ object ModulePathClassPath {
       case Some(release) if release < 9 =>
         settings.errorFn(s"-release $release cannot be used with -Yjpms: Java SE $release has no module system")
         ModuleFinder.ofSystem()
-      case Some(release) => SystemModules.ofRelease(release)
-      case None          => settings.systemPathValue.map(SystemModules.ofJdk).getOrElse(ModuleFinder.ofSystem())
+      case Some(release) => SystemModules.ofRelease(release, classPathFactory.registry)
+      case None          => settings.systemPathValue.map(SystemModules.ofJdk(_, classPathFactory.registry)).getOrElse(ModuleFinder.ofSystem())
     }
 
     val patches = JpmsSettings.patches(settings)
@@ -78,15 +78,22 @@ object ModulePathClassPath {
     // A module path entry that is not a module, such as a jar whose automatic module name can't be derived from
     // its file name (`foo_2.13-1.0.jar`: "2" is not a Java identifier), is an error, as with javac. It is skipped
     // rather than failing the whole module path.
-    val validModulePath = modulePath.filter { p =>
-      try { ModuleFinder.of(p).findAll(); true }
-      catch {
-        case ex: FindException =>
-          settings.errorFn(s"module path entry $p: ${ex.getMessage}${Option(ex.getCause).fold("")(c => s" (${c.getMessage})")}")
-          false
-      }
+    val registry = classPathFactory.registry
+    def input(p: Path): InputFile = settings.pathFactory match {
+      case files: FileProviderPathFactory => files.inputFile(p)
+      case _                              => new DiskFile(p)
     }
-    val modulePathFinder = ModuleFinder.of(validModulePath: _*)
+    // Finding the module of a JAR opens the JAR and, for an automatic module, lists its packages. A JAR's answer
+    // is leased from the cache manager, so that it is found once for the compilers that share the JAR.
+    def find(p: Path): FoundModules =
+      if (Files.isRegularFile(p)) registry.acquire[FoundModules](CacheManager.ModulePathEntry, CacheKey(p.toString), input(p) :: Nil)(FoundModules.at(p))
+      else FoundModules.at(p)
+    val found = modulePath.map(p => p -> find(p))
+    for ((p, entry) <- found; error <- entry.error) settings.errorFn(s"module path entry $p: $error")
+    // As `ModuleFinder.of` has it for several entries: the first entry that has a module of a name is where it is found.
+    val references = new java.util.LinkedHashMap[String, ModuleReference]
+    for ((_, entry) <- found; ref <- entry.modules) references.putIfAbsent(ref.descriptor.name, ref)
+    val modulePathFinder: ModuleFinder = new FixedModuleFinder(new java.util.ArrayList(references.values))
     val moduleEntries = modulePathFinder.findAll().asScala.toSeq.sortBy(_.descriptor.name).flatMap { ref =>
       val location = Paths.get(ref.location.get)
       tagged(ref.descriptor.name)(classPathFactory.classesInPath(location.toString))
@@ -115,6 +122,19 @@ object ModulePathClassPath {
       JpmsSettings.addModules(settings).asJava, settings.addExports.value.asJava, settings.addReads.value.asJava, patchModuleOfSource)
     new ModulePathClassPath(aggregate, resolver)
   }
+}
+
+/** What the JDK finds at a module path entry: its modules, or why it is not one. */
+private final class FoundModules(val modules: List[ModuleReference], val error: Option[String]) extends AutoCloseable {
+  // A module reference names its JAR and holds nothing open.
+  def close(): Unit = ()
+}
+private object FoundModules {
+  def at(p: Path): FoundModules =
+    try new FoundModules(ModuleFinder.of(p).findAll().asScala.toList.sortBy(_.descriptor.name), None)
+    catch {
+      case ex: FindException => new FoundModules(Nil, Some(s"${ex.getMessage}${Option(ex.getCause).fold("")(c => s" (${c.getMessage})")}"))
+    }
 }
 
 /** Tags the classes of `underlying` with their module. Sources are left alone, their module is determined per run. */

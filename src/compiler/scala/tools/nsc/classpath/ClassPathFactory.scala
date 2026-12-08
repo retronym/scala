@@ -23,6 +23,9 @@ import scala.tools.nsc.util.ClassPath, ClassPath.{expandDir, expandPath}
  */
 class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry = new CloseableRegistry) {
 
+  /** Where the entries this factory creates are registered, to be closed with the compiler. */
+  private[nsc] def registry: CloseableRegistry = closeableRegistry
+
   /**
     * Create a new classpath based on the abstract file.
     */

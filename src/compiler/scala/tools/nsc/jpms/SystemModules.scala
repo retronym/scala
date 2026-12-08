@@ -18,21 +18,32 @@ import java.nio.file.{FileSystems, Files, Path, Paths}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.PlainNioFile
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile}
+import scala.tools.nsc.classpath.CacheKey
 import scala.tools.nsc.io.AbstractFile
 import scala.util.Using
 
 /** The system modules when they are not those of the running JDK: for `-release` and `-system`. */
 private[nsc] object SystemModules {
   /** The modules of the JDK at `javaHome`, as `-system` names it, read from its `jrt:` file system. */
-  def ofJdk(javaHome: String): ModuleFinder = {
+  def ofJdk(javaHome: String, registry: CloseableRegistry): ModuleFinder =
+    registry.acquire[Leased](CacheManager.SystemModules, CacheKey(("system", javaHome)), new DiskFile(Paths.get(javaHome, "lib", "modules")) :: Nil)(new Leased(readJdk(javaHome))).finder
+
+  private def readJdk(javaHome: String): ModuleFinder = {
     val fs = FileSystems.newFileSystem(URI.create("jrt:/"), Map("java.home" -> javaHome).asJava)
-    val modules = Files.list(fs.getPath("/modules")).iterator.asScala.toList.flatMap { dir =>
-      val moduleInfo = dir.resolve("module-info.class")
-      if (Files.isRegularFile(moduleInfo)) Using.resource(Files.newInputStream(moduleInfo))(in => List(ModuleDescriptor.read(in)))
-      else Nil
-    }
-    FixedModuleFinder.newModuleFinder(modules.asJava)
+    try {
+      val modules = Using.resource(Files.list(fs.getPath("/modules")))(_.iterator.asScala.toList).flatMap { dir =>
+        val moduleInfo = dir.resolve("module-info.class")
+        if (Files.isRegularFile(moduleInfo)) Using.resource(Files.newInputStream(moduleInfo))(in => List(ModuleDescriptor.read(in)))
+        else Nil
+      }
+      FixedModuleFinder.newModuleFinder(modules.asJava)
+    } finally fs.close()
   }
+
+  // The descriptors of the modules of a JDK or of a release. Reading them walks an image or `ct.sym`, so they are
+  // leased from the cache manager. They are data: the file system they were read from is closed by then.
+  private final class Leased(val finder: ModuleFinder) extends AutoCloseable { def close(): Unit = () }
 
   /** The modules of Java SE `release` (9 or later), as the running JDK's `ct.sym` describes them (JEP 247).
    *
@@ -40,9 +51,17 @@ private[nsc] object SystemModules {
    *  (`9`, `A` for 10, `B` for 11, ...). Below that is a directory per module, holding its `module-info.sig` and
    *  its packages' `.sig` files. A module's packages for a release may be spread over several of these.
    */
-  def ofRelease(release: Int): ModuleFinder = {
+  def ofRelease(release: Int, registry: CloseableRegistry): ModuleFinder = {
     val ctSym = Paths.get(System.getProperty("java.home"), "lib", "ct.sym")
+    registry.acquire[Leased](CacheManager.SystemModules, CacheKey(("release", release)), new DiskFile(ctSym) :: Nil)(new Leased(readRelease(ctSym, release))).finder
+  }
+
+  private def readRelease(ctSym: Path, release: Int): ModuleFinder = {
     val fs = FileSystems.newFileSystem(ctSym, null: ClassLoader)
+    try readRelease(fs, release) finally fs.close()
+  }
+
+  private def readRelease(fs: java.nio.file.FileSystem, release: Int): ModuleFinder = {
     val code = if (release < 10) release.toString else ('A' + (release - 10)).toChar.toString
     val roots = Files.list(fs.getRootDirectories.iterator.next).iterator.asScala.toList.filter { root =>
       val name = root.getFileName.toString.stripSuffix("/")
