@@ -35,7 +35,7 @@ import java.util.zip.Inflater;
  *  `Foo.class` and `Foo.tasty` are neighbours with one name.
  */
 public final class JarIndex implements AutoCloseable {
-  static final int MAGIC = 0x58494A53, VERSION = 3, HEADER = 60, PKG_REC = 24, ENT_REC = 24, SLOT = 8;
+  static final int MAGIC = 0x58494A53, VERSION = 3, HEADER = 68, PKG_REC = 24, ENT_REC = 24, SLOT = 8;
   public static final int MULTI_RELEASE = 1;
   /** The index records what javac calls the JAR as a module, or that javac has no name for it. */
   public static final int MODULE_NAMED = 2;
@@ -52,7 +52,7 @@ public final class JarIndex implements AutoCloseable {
 
   public final Path jar;
   private final ByteBuffer buf;
-  private final int nPackages, nEntries, offPackages, offEntries, offStrings, moduleRef, offSlots, slotMask;
+  private final int nPackages, nEntries, offPackages, offEntries, offStrings, moduleRef, offSlots, slotMask, offClassPath, classPathLength;
   public final int flags;
   private FileChannel channel;
 
@@ -68,12 +68,34 @@ public final class JarIndex implements AutoCloseable {
     moduleRef = buf.getInt(48);
     offSlots = buf.getInt(52);
     slotMask = buf.getInt(56) - 1;
+    offClassPath = buf.getInt(60);
+    classPathLength = buf.getInt(64);
   }
 
   // ---- packages
 
   /** The name of the JAR as a module, if the index records one. */
   public String moduleName() { return moduleRef < 0 ? null : string(moduleRef); }
+
+  /** The entries that the manifest of the JAR adds to a class path after the JAR, from its `Class-Path`: relative
+   *  URLs against the JAR, and `file:` URLs. They may not exist.
+   */
+  public List<Path> classPath() {
+    if (classPathLength == 0) return List.of();
+    byte[] bytes = new byte[classPathLength];
+    buf.get(offClassPath, bytes);
+    List<Path> result = new ArrayList<>();
+    java.net.URI base = jar.toAbsolutePath().toUri();
+    for (StringTokenizer tokens = new StringTokenizer(new String(bytes, StandardCharsets.UTF_8)); tokens.hasMoreTokens(); ) {
+      try {
+        java.net.URI uri = base.resolve(tokens.nextToken());
+        if ("file".equalsIgnoreCase(uri.getScheme())) result.add(Path.of(uri));
+      } catch (RuntimeException e) {
+        // not a URL of a file: left out, as javac does
+      }
+    }
+    return result;
+  }
 
   public int packageCount() { return nPackages; }
   public int entryCount() { return nEntries; }
@@ -424,6 +446,7 @@ public final class JarIndex implements AutoCloseable {
       TreeMap<String, List<Entry>> packages = new TreeMap<>();
       packages.put("", new ArrayList<>());
       int flags = 0;
+      String classPath = null;
       for (int p = 0; p + 46 <= cenSize && cen.getInt(p) == 0x02014b50; ) {
         int method = cen.getShort(p + 10) & 0xffff;
         long csize = cen.getInt(p + 20) & 0xffffffffL, size = cen.getInt(p + 24) & 0xffffffffL, loc = cen.getInt(p + 42) & 0xffffffffL;
@@ -432,6 +455,9 @@ public final class JarIndex implements AutoCloseable {
         String name = new String(cen.array(), p + 46, nameLen, StandardCharsets.UTF_8);
         if (!name.endsWith("/")) {
           if (name.startsWith("META-INF/versions/")) flags |= MULTI_RELEASE;
+          if (name.equalsIgnoreCase("META-INF/MANIFEST.MF") && classPath == null)
+            classPath = new java.util.jar.Manifest(new java.io.ByteArrayInputStream(content(ch, loc, (int) csize, (int) size, method)))
+                .getMainAttributes().getValue(java.util.jar.Attributes.Name.CLASS_PATH);
           int slash = name.lastIndexOf('/');
           String pkg = slash < 0 ? "" : name.substring(0, slash).replace('/', '.');
           String simple = name.substring(slash + 1);
@@ -483,11 +509,13 @@ public final class JarIndex implements AutoCloseable {
         String moduleName = moduleNamer.apply(jar);
         if (moduleName != null) moduleRef = intern(strings, interned, moduleName.getBytes(StandardCharsets.UTF_8));
       }
+      // After the string pool, since it can be longer than a string of the pool.
+      byte[] classPathBytes = classPath == null ? new byte[0] : classPath.getBytes(StandardCharsets.UTF_8);
       int slots = Integer.highestOneBit(Math.max(1, names.size() * 2 - 1)) * 2;
       int offPackages = HEADER, offEntries = offPackages + names.size() * PKG_REC, offSlots = offEntries + nEntries * ENT_REC, offStrings = offSlots + slots * SLOT;
       ByteBuffer tables = ByteBuffer.allocate(offStrings).order(ByteOrder.LITTLE_ENDIAN);
       tables.putInt(MAGIC).putInt(VERSION).putLong(attrs.size()).putLong(attrs.lastModifiedTime().toMillis())
-          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef).putInt(offSlots).putInt(slots);
+          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef).putInt(offSlots).putInt(slots).putInt(0).putInt(classPathBytes.length);
       int entry = 0;
       for (int i = 0; i < names.size(); i++) {
         String pkg = names.get(i);
@@ -506,8 +534,10 @@ public final class JarIndex implements AutoCloseable {
         while (tables.getInt(offSlots + slot * SLOT + 4) >= 0) slot = (slot + 1) & (slots - 1);
         tables.putInt(offSlots + slot * SLOT, h).putInt(offSlots + slot * SLOT + 4, i);
       }
-      byte[] out = Arrays.copyOf(tables.array(), offStrings + strings.size());
+      tables.putInt(60, offStrings + strings.size());
+      byte[] out = Arrays.copyOf(tables.array(), offStrings + strings.size() + classPathBytes.length);
       System.arraycopy(strings.toByteArray(), 0, out, offStrings, strings.size());
+      System.arraycopy(classPathBytes, 0, out, offStrings + strings.size(), classPathBytes.length);
       return out;
     }
   }
@@ -521,6 +551,28 @@ public final class JarIndex implements AutoCloseable {
     strings.write(s.length >>> 8);
     strings.write(s, 0, s.length);
     return ref;
+  }
+
+  /** The content of an entry of the JAR being indexed. */
+  private static byte[] content(FileChannel ch, long loc, int csize, int size, int method) throws IOException {
+    ByteBuffer header = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+    readFully(ch, header, loc);
+    long data = loc + 30 + (header.getShort(26) & 0xffff) + (header.getShort(28) & 0xffff);
+    byte[] raw = new byte[csize];
+    readFully(ch, ByteBuffer.wrap(raw), data);
+    if (method == 0) return raw;
+    Inflater inflater = new Inflater(true);
+    try {
+      inflater.setInput(raw);
+      byte[] out = new byte[size];
+      int n = 0;
+      while (n < size) { int r = inflater.inflate(out, n, size - n); if (r == 0) break; n += r; }
+      return out;
+    } catch (java.util.zip.DataFormatException e) {
+      throw new IOException(e);
+    } finally {
+      inflater.end();
+    }
   }
 
   /** What a class file is to a Scala compiler, from the attribute names in its constant pool. */

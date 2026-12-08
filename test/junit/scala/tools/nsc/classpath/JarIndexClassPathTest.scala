@@ -278,5 +278,49 @@ class JarIndexClassPathTest {
       assertEquals(List("Src.class", "Src.java"), List("Src.class", "Src.java").map(n => index.fileName(index.findEntry(p, n))))
     } finally { cp.close(); registry.close() }
   }
-}
 
+  /** A JAR with no entries but a manifest whose `Class-Path` is the given value. */
+  private def pathingJar(dir: java.nio.file.Path, name: String, classPath: String): java.nio.file.Path = {
+    val manifest = new java.util.jar.Manifest()
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.CLASS_PATH, classPath)
+    val jar = dir.resolve(name)
+    new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest).close()
+    jar
+  }
+
+  @Test def theClassPathOfAManifestIsFollowed(): Unit = {
+    val listed = jarOfC("listed", indexable = true)
+    val nested = jarOfC("nested", indexable = true)
+    val later = jarOfC("later", indexable = true)
+    val dir = Files.createTempDirectory("jar-index-pathing")
+    Files.createDirectory(dir.resolve("lib"))
+    Files.copy(listed, dir.resolve("lib/listed.jar"))
+    // A relative entry, one that is missing, and a `file:` URL of a JAR that lists another and the first one again.
+    val inner = pathingJar(dir, "inner.jar", s"${nested.toUri} lib/listed.jar")
+    val pathing = pathingJar(dir, "pathing.jar", s"lib/listed.jar missing.jar ${inner.toUri}")
+    val compiler = ToolProvider.getSystemJavaCompiler
+    def compiles(classPath: List[java.nio.file.Path], method: String, indexed: Boolean): Boolean = {
+      val source = Files.createTempDirectory("jar-index-src").resolve("Use.java")
+      Files.writeString(source, s"public class Use { int n = new p.C().$method(); }")
+      val standard = compiler.getStandardFileManager(null, null, null)
+      standard.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, java.util.List.of(Files.createTempDirectory("jar-index-out")))
+      val fileManager =
+        if (indexed) new IndexedJavaFileManager(standard, classPath.asJava, Files.createTempDirectory("jar-index"), null)
+        else { standard.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath.asJava); standard }
+      try compiler.getTask(new java.io.StringWriter, fileManager, null, java.util.List.of("-proc:none"), null, standard.getJavaFileObjects(source)).call()
+      finally fileManager.close()
+    }
+    // With an index as without one: the entries of a manifest come right after its JAR, in order.
+    for (indexed <- List(false, true)) {
+      assertTrue(s"indexed=$indexed", compiles(List(pathing), "listed", indexed))
+      assertFalse(s"indexed=$indexed", compiles(List(pathing), "nested", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(inner), "nested", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(pathing, later), "listed", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(later, pathing), "later", indexed))
+    }
+    val index = JarIndex.open(pathing, Files.createTempDirectory("jar-index"), false)
+    try assertEquals(List(dir.resolve("lib/listed.jar"), dir.resolve("missing.jar"), inner), index.classPath.asScala.toList)
+    finally index.close()
+  }
+}

@@ -49,26 +49,41 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
     this.cacheDir = cacheDir;
     classPathIndexed = entries != null;
     if (entries == null) return;
-    for (Path entry : entries) {
-      JarIndex index = null;
-      if (Files.isRegularFile(entry)) {
-        index = shared == null ? null : shared.get(entry);
-        if (index == null) {
-          index = JarIndex.open(entry, cacheDir, false);
-          if (index != null && (index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
-          if (index != null && shared != null) shared.put(entry, index);
-          else if (index != null) owned.add(index);
-        }
-      }
-      if (index != null) classPath.add(index);
-      else if (Files.isDirectory(entry)) classPath.add(entry);
-      else {
-        classPath.add(new Forwarded(entry));
-        unindexed.add(entry);
-        unindexedByUri.put(entry.toUri().normalize().toString(), entry);
-      }
-    }
+    Set<Path> seen = new HashSet<>();
+    for (Path entry : entries) addClassPathEntry(entry, shared, seen, true);
     delegate.setLocationFromPaths(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  /** Adds an entry of the class path and, after it, the entries that its manifest lists, as javac does. An entry
+   *  is added once, where it is first met.
+   *
+   *  @param given whether the entry is one that the class path was given with: one that a manifest lists is left
+   *               out if it does not exist
+   */
+  private void addClassPathEntry(Path entry, Map<Path, JarIndex> shared, Set<Path> seen, boolean given) throws IOException {
+    if (!seen.add(entry.toAbsolutePath().normalize())) return;
+    List<Path> listed = List.of();
+    JarIndex index = null;
+    if (Files.isRegularFile(entry)) {
+      index = shared == null ? null : shared.get(entry);
+      if (index == null) {
+        index = JarIndex.open(entry, cacheDir, false);
+        if (index != null) {
+          listed = index.classPath();
+          if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
+          else if (shared != null) shared.put(entry, index);
+          else owned.add(index);
+        }
+      } else listed = index.classPath();
+    }
+    if (index != null) classPath.add(index);
+    else if (Files.isDirectory(entry)) classPath.add(entry);
+    else if (given || Files.exists(entry)) {
+      classPath.add(new Forwarded(entry));
+      unindexed.add(entry);
+      unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+    }
+    for (Path next : listed) addClassPathEntry(next, shared, seen, false);
   }
 
   /** A class path entry that javac's file manager reads. */
