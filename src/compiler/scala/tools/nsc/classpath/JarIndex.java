@@ -365,6 +365,9 @@ public final class JarIndex implements AutoCloseable {
     }
   }
 
+  /** The modification time of the JAR that this is the index of. */
+  public long jarLastModified() { return buf.getLong(16); }
+
   @Override public synchronized void close() throws IOException {
     if (channel != null) { channel.close(); channel = null; }
   }

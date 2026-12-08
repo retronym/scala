@@ -27,7 +27,7 @@ import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
  */
 final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
-  private[this] val jarModified = jar.lastModified
+  private[this] val jarModified = index.jarLastModified
   private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
     def input(entry: Int): java.io.InputStream = new ByteArrayInputStream(index.read(entry))
     def size(entry: Int): Int = index.size(entry)
@@ -62,27 +62,27 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
     if (cached != null) cached
     else {
       val pkg = index.packageIndex(name)
-      val result =
-        if (pkg < 0) Vector.empty
-        else {
-          val first = index.firstEntry(pkg)
-          val builder = Vector.newBuilder[ClassFileEntry]
-          val prefix = pathPrefix(name)
-          var e = first
-          while (e < first + index.entryCount(pkg)) {
-            // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
-            // file is the class to a compiler, as it is in a JAR read without an index.
-            // A pickle written by `-Ypickle-write` is the class to a compiler that reads the output of a pipelined build.
-            val kind = index.kind(e)
-            if (kind == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
-            else if (kind == JarIndex.SIG_FILE) builder += classFile(prefix, index.entryName(e), ".sig", e)
-            else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
-            e += 1
-          }
-          builder.result()
+      // Most JARs of a class path lack most packages, which is not worth an entry in the map of each.
+      if (pkg < 0) Vector.empty
+      else {
+        val first = index.firstEntry(pkg)
+        val builder = Vector.newBuilder[ClassFileEntry]
+        val prefix = pathPrefix(name)
+        var e = first
+        while (e < first + index.entryCount(pkg)) {
+          // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
+          // file is the class to a compiler, as it is in a JAR read without an index.
+          // A pickle written by `-Ypickle-write` is the class to a compiler that reads the output of a pipelined build.
+          val kind = index.kind(e)
+          if (kind == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
+          else if (kind == JarIndex.SIG_FILE) builder += classFile(prefix, index.entryName(e), ".sig", e)
+          else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
+          e += 1
         }
-      val raced = classesOf.putIfAbsent(name, result)
-      if (raced != null) raced else result
+        val result = builder.result()
+        val raced = classesOf.putIfAbsent(name, result)
+        if (raced != null) raced else result
+      }
     }
   }
 
