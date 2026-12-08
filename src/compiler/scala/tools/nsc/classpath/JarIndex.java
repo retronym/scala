@@ -390,11 +390,16 @@ public final class JarIndex implements AutoCloseable {
    *  otherwise. Null if the JAR cannot be indexed (zip64).
    */
   public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds) throws IOException {
-    BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
+    return open(jar, cacheDir, scanKinds, null);
+  }
+
+  /** As `open`, for a caller that has just read the attributes of the JAR. */
+  public static JarIndex open(Path jar, Path cacheDir, boolean scanKinds, BasicFileAttributes known) throws IOException {
+    BasicFileAttributes attrs = known != null ? known : Files.readAttributes(jar, BasicFileAttributes.class);
     Path file = cacheDir.resolve(key(jar) + ".sjix");
     ByteBuffer b = map(file);
-    JarIndex known = b == null ? null : of(jar, b, attrs);
-    if (known != null) return known;
+    JarIndex found = b == null ? null : of(jar, b, attrs);
+    if (found != null) return found;
     byte[] bytes = build(jar, attrs, scanKinds);
     if (bytes == null) return null;
     Files.createDirectories(cacheDir);

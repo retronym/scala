@@ -61,9 +61,15 @@ trait FileProvider {
 final class DiskFile(file: Path) extends InputFile {
   private[this] val absolute = file.toAbsolutePath.normalize
   val id: String = absolute.toString
+  @volatile private[this] var read: BasicFileAttributes = null
+  /** The attributes that the last look at `version` read, once, or null. Saves whoever creates a value from this file,
+   *  for the version it was just asked for, from reading them again.
+   */
+  private[nsc] def takeAttributesOfVersion(): BasicFileAttributes = { val result = read; read = null; result }
   def version: AnyRef =
     try {
       val attrs = Files.readAttributes(absolute, classOf[BasicFileAttributes])
+      read = attrs
       // The file key is only null on some platforms, where the other attributes have to suffice.
       val fileKey = attrs.fileKey()
       DiskFile.Stamp(attrs.lastModifiedTime(), attrs.size(), if (fileKey == null) DiskFile.NoFileKey else fileKey)

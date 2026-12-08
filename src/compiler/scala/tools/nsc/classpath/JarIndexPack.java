@@ -68,11 +68,14 @@ public final class JarIndexPack implements AutoCloseable {
   /** The index of a JAR, which is read from the pack if the one there is of the JAR as it is now, and added otherwise.
    *  Null if the JAR cannot be indexed (zip64).
    */
-  public JarIndex index(Path jar) throws IOException {
-    BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
+  public JarIndex index(Path jar) throws IOException { return index(jar, null); }
+
+  /** As `index(jar)`, for a caller that has just read the attributes of the JAR. */
+  public JarIndex index(Path jar, BasicFileAttributes known) throws IOException {
+    BasicFileAttributes attrs = known != null ? known : Files.readAttributes(jar, BasicFileAttributes.class);
     Key key = key(jar);
-    JarIndex known = lookup(jar, key, attrs);
-    if (known != null) return known;
+    JarIndex found = lookup(jar, key, attrs);
+    if (found != null) return found;
     byte[] bytes = JarIndex.build(jar, attrs, false);
     if (bytes == null) return null;
     Files.createDirectories(file.getParent());
@@ -81,8 +84,8 @@ public final class JarIndexPack implements AutoCloseable {
         // Another process may have added indexes, this one among them.
         if (buf == null || ch.size() > buf.capacity()) {
           read(ch);
-          known = lookup(jar, key, attrs);
-          if (known != null) return known;
+          found = lookup(jar, key, attrs);
+          if (found != null) return found;
         }
         if (ch.size() < FILE_HEADER)
           ch.write((ByteBuffer) ByteBuffer.allocate(FILE_HEADER).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC).putInt(JarIndex.VERSION).flip(), 0);
