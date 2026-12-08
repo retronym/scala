@@ -6,7 +6,6 @@ import java.nio.file.Files
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.jdk.CollectionConverters._
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.util.ClassPath
 

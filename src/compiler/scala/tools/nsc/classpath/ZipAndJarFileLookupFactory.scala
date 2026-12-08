@@ -34,7 +34,7 @@ sealed trait ZipAndJarFileLookupFactory {
   def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
     val release = settings.releaseValue
-    if (disabled || !Jar.isJarOrZip(zipFile.file)) {
+    if (disabled || !isJarOnDisk(zipFile)) {
       // Includes a JAR without a file, which `ClassPathFactory` handles unless it is a `ManifestResources`.
       val result = createForZipFile(zipFile, release)
       closeableRegistry.registerCloseable(result)
@@ -44,6 +44,13 @@ sealed trait ZipAndJarFileLookupFactory {
       val input = inputFile(zipFile, settings)
       closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), input :: Nil)(createForZipFile(zipFile, release))
     }
+  }
+
+  // An archive that `AbstractFile.getDirectory` made was a JAR on disk when it looked. Its version is read next, so
+  // one that has gone since is found then, without a further look at the file system here.
+  protected def isJarOnDisk(zipFile: AbstractFile): Boolean = zipFile match {
+    case _: scala.reflect.io.FileZipArchive => true
+    case _                                  => Jar.isJarOrZip(zipFile.file)
   }
 
   protected def inputFile(zipFile: AbstractFile, settings: Settings): InputFile = settings.pathFactory match {
@@ -64,7 +71,7 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
   /** With a directory of JAR indexes, a JAR on disk is read through its index, kept under a key of its own beside the unindexed entry. */
   override def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val directory = JarIndexes.directory(settings, closeableRegistry)
-    val input: InputFile = if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) null else inputFile(zipFile, settings)
+    val input: InputFile = if (directory.isEmpty || zipFile.file == null || !isJarOnDisk(zipFile)) null else inputFile(zipFile, settings)
     if (input == null || input.path.isEmpty) super.create(zipFile, settings, closeableRegistry)
     else {
       val indexDirectory = directory.get

@@ -18,17 +18,21 @@ import java.nio.file.{Path => JPath}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.reflect.io.{AbstractFile, ForeignZipArchive}
-import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
+import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
 
 /** The classes of a JAR, found through its [[JarIndex]].
  *
  *  Creating one reads nothing of the index. The JAR is not opened until a class file is read, and its central
  *  directory is never read: the index was written from it and is valid for the JAR's size and modification time.
  */
-final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with NoSourcePaths with Closeable {
+final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
-  private[this] val archive = new ForeignZipArchive(jar)
   private[this] val jarModified = jar.lastModified
+  private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
+    def input(entry: Int): java.io.InputStream = new ByteArrayInputStream(index.read(entry))
+    def size(entry: Int): Int = index.size(entry)
+    def lastModified: Long = jarModified
+  })
   private[this] val classesOf = new ConcurrentHashMap[String, Vector[ClassFileEntry]]
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
@@ -85,10 +89,37 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
   private def pathPrefix(pkg: String): String = if (pkg.isEmpty) "" else pkg.replace('.', '/') + "/"
 
   private def classFile(pathPrefix: String, className: String, extension: String, entry: Int): ClassFileEntry =
-    new JarIndexClassPath.ClassFile(className,
-      new archive.Member(pathPrefix + className + extension, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry)))
+    new ClassFile(pathPrefix, className, extension, entry)
 
-  private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
+  /** A class of this JAR. The index has the name of the class apart from its extension.
+   *
+   *  A listing creates one for every class of a package, and a class that an earlier class path entry also has is
+   *  never read. So the file, with its path, is not made until it is asked for.
+   */
+  private final class ClassFile(pathPrefix: String, val name: String, extension: String, entry: Int) extends ClassFileEntry {
+    private[this] var made: Some[AbstractFile] = null
+    def fileName: String = name + extension
+    def binary: Option[AbstractFile] = {
+      // Two threads may each make one. Either will do.
+      var result = made
+      if (result == null) {
+        val fileName = name + extension
+        result = Some(new archive.Member(fileName, pathPrefix + fileName, entry))
+        made = result
+      }
+      result
+    }
+    def file: AbstractFile = binary.get
+    def source: Option[AbstractFile] = None
+    override def toString: String = s"ClassFileEntry($jar($pathPrefix$name$extension))"
+  }
+
+  override private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
+
+  private[nsc] def list(inPackage: PackageName, onPackageEntry: PackageEntry => Unit, onClassesAndSources: ClassRepresentation => Unit): Unit = {
+    packages(inPackage).foreach(onPackageEntry)
+    classes(inPackage).foreach(onClassesAndSources)
+  }
 
   override def findClass(className: String): Option[ClassRepresentation] = {
     // Found in the index by name, without listing the package or taking the name apart.
@@ -117,14 +148,6 @@ private[nsc] object JarIndexes {
 }
 
 object JarIndexClassPath {
-  /** A class of an indexed JAR. The index has the name of the class apart from `.class`. */
-  private final class ClassFile(val name: String, val file: AbstractFile) extends ClassFileEntry {
-    def fileName: String = file.name
-    def binary: Option[AbstractFile] = Some(file)
-    def source: Option[AbstractFile] = None
-    override def toString: String = s"ClassFileEntry($file)"
-  }
-
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */

@@ -37,6 +37,7 @@ trait PathFactory {
 }
 
 object DefaultPathFactory extends PathFactory {
-  override def getDirectory(path: String): AbstractFile = AbstractFile.getDirectory(path)
+  // Not through `Path.apply`, which looks at the file system to say what kind of path it is, as `getDirectory` then does again.
+  override def getDirectory(path: String): AbstractFile = AbstractFile.getDirectory(new scala.reflect.io.File(new java.io.File(path)))
   override def getFile(path: String): AbstractFile = new PlainFile(path)
 }

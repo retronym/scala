@@ -2,7 +2,7 @@ package scala.tools.nsc.classpath
 
 import java.nio.file.{Files, Path}
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.{assertEquals, assertTrue}
 import org.junit.{Assume, Test}
 
 import scala.util.Properties
@@ -27,11 +27,17 @@ class JavacClassPathOracleTest {
 
   private def show(view: View): String = view.toList.sortBy(_._1).map { case (c, ms) => s"$c(${ms.mkString(",")})" }.mkString(" ")
 
+  private val indexes = Files.createTempDirectory("oracle-indexes")
+
+  // The compiler reads the JAR as a zip, and through its index, which leaves a multi-release JAR to the zip reader.
   private def check(jar: Path, release: Option[String]): Unit = {
     val expected = javacView(jar :: Nil, release, names)
-    val (byName, listed) = compilerView(jar :: Nil, release, names)
-    assertEquals(s"-release $release, classes found by name", show(expected), show(byName))
-    assertEquals(s"-release $release, classes listed", show(expected), show(listed))
+    for (index <- List(false, true)) {
+      val (byName, listed) = compilerView(jar :: Nil, release, names, settings => if (index) settings.YjarIndex.value = indexes.toString)
+      val how = s"-release $release${if (index) ", with JAR indexes" else ""}"
+      assertEquals(s"$how, classes found by name", show(expected), show(byName))
+      assertEquals(s"$how, classes listed", show(expected), show(listed))
+    }
   }
 
   @Test def multiReleaseJarUnderEachRelease(): Unit = {
@@ -64,5 +70,15 @@ class JavacClassPathOracleTest {
     val jar = writeJar(Files.createTempFile("oracle-not-mr", ".jar"), base ++ v9.map { case (n, b) => s"META-INF/versions/9/$n" -> b }, multiRelease = false)
     try for (release <- List(Some("8"), Some("11"), None)) check(jar, release)
     finally Files.delete(jar)
+  }
+
+  /** A JAR that is not multi-release is read through its index under every release. */
+  @Test def plainJarThroughItsIndex(): Unit = {
+    Assume.assumeTrue(Properties.isJavaAtLeast("17"))
+    val classes = javac(cls("p.Base", "public void base() {}"), cls("p.Versioned", "public void v8() {} public static class Nested { public void n8() {} }"), cls("q.NewPackage17", "public void q() {}"))
+    val jar = writeJar(Files.createTempFile("oracle-plain", ".jar"), classes, multiRelease = false)
+    try for (release <- List(Some("8"), Some("17"), None)) check(jar, release)
+    finally Files.delete(jar)
+    assertTrue(Files.list(indexes).count() >= 1)
   }
 }
