@@ -17,12 +17,13 @@ object JarIndexDifferential {
   }
 
   /** The differences, and how many classes were compared. `readEvery` reads the bytes of one class in that many. */
-  def differences(jar: File, indexDirectory: Path, readEvery: Int = 50): (List[String], Int) = {
+  def differences(jar: File, indexDirectory: Path, readEvery: Int = 50, pack: Boolean = false): (List[String], Int) = {
     val registry = new CloseableRegistry
     try {
       def classPath(index: Boolean): ClassPath = {
         val settings = new Settings
         if (index) settings.YjarIndex.value = indexDirectory.toString
+        if (index && pack) settings.YjarIndexPack.value = true
         ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar), settings, registry)
       }
       val plain = classPath(index = false)
@@ -64,8 +65,10 @@ object JarIndexDifferential {
   def main(args: Array[String]): Unit = {
     val dir = Files.createTempDirectory("jar-index-differential")
     var failed = false
+    // `-Ddifferential.pack=true`: through one pack of the indexes.
+    val pack = java.lang.Boolean.getBoolean("differential.pack")
     for (arg <- args) {
-      val (diffs, compared) = differences(new File(arg), dir, readEvery = 1)
+      val (diffs, compared) = differences(new File(arg), dir, readEvery = 1, pack)
       println(s"$arg: $compared classes compared, ${diffs.size} differences")
       diffs.take(20).foreach(d => println("  " + d))
       failed ||= diffs.nonEmpty
