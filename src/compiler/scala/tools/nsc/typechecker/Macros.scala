@@ -924,8 +924,9 @@ trait Macros extends MacroRuntimes with Traces with Helpers {
 }
 
 object Macros {
+  // Keyed by the parent of the loader, which is the loader of the compiler that asks.
   final val macroClassLoadersCache =
-    new scala.tools.nsc.classpath.FileBasedCache[Unit, ScalaClassLoader.URLClassLoader]()
+    new scala.tools.nsc.classpath.FileBasedCache[ClassLoader, ScalaClassLoader.URLClassLoader]()
 }
 
 trait MacrosStats {
