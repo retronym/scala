@@ -104,9 +104,9 @@ trait Plugins { global: Global =>
    * Sharing avoids repeating the classloading, static initialization and JIT warmup of
    * plugins and macros in each compiler, as measured in https://github.com/scala/scala-dev/issues/458.
    */
-  private def cachedClassLoader(kind: String, parent: ClassLoader, classpath: Seq[URL], policy: String, registry: CloseableRegistry,
+  private def cachedClassLoader[L <: ClassLoader with AutoCloseable](kind: String, parent: ClassLoader, classpath: Seq[URL], policy: String, registry: CloseableRegistry,
                                 onUncacheable: String => Unit = _ => ())
-                               (newLoader: () => ScalaClassLoader.URLClassLoader): ScalaClassLoader.URLClassLoader = {
+                               (newLoader: () => L): L = {
     def uncached(reason: String) = {
       onUncacheable(reason)
       val loader = newLoader()
@@ -223,9 +223,31 @@ trait Plugins { global: Global =>
     } else global.classPath.asURLs
     // The parent is part of what a loader is: compilers defined by different class loaders must not share one.
     val parent = getClass.getClassLoader
-    def newLoader: () => ScalaClassLoader.URLClassLoader = () => {
+    // Where the class path is read through JAR indexes, so are the classes of macros: a `URLClassLoader` opens
+    // every JAR that precedes the one with the class it is asked for.
+    def indexedEntries: Option[Array[AnyRef]] =
+      if (settings.YmacroClasspath.isSetByUser) None
+      else {
+        def flatten(cp: ClassPath): Seq[ClassPath] = cp match {
+          case scala.tools.nsc.classpath.AggregateClassPath(entries) => entries.flatMap(flatten)
+          case entry                                                 => entry :: Nil
+        }
+        val entries = flatten(global.classPath)
+        if (!entries.exists(_.isInstanceOf[scala.tools.nsc.classpath.JarIndexClassPath])) None
+        else Some(entries.iterator.flatMap {
+          case indexed: scala.tools.nsc.classpath.JarIndexClassPath => indexed.indexForClassLoader match {
+            case Some(index) => index :: Nil
+            case None        => indexed.asURLs
+          }
+          case entry                                                => entry.asURLs.filterNot(_.getProtocol == "jrt")
+        }.toArray[AnyRef])
+      }
+    def newLoader: () => ClassLoader with java.io.Closeable = () => {
       analyzer.macroLogVerbose("macro classloader: initializing from -cp: %s".format(classpath))
-      ScalaClassLoader.fromURLs(classpath, parent)
+      indexedEntries match {
+        case Some(entries) => new scala.tools.nsc.classpath.IndexedClassLoader(entries, parent)
+        case None          => ScalaClassLoader.fromURLs(classpath, parent)
+      }
     }
 
     // A loader is asked for in each run, and held until the end of that run.

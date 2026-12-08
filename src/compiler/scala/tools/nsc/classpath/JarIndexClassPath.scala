@@ -37,6 +37,11 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
 
+  /** A reader of the index of this JAR for a class loader, which closes it. None for a JAR whose manifest lists
+   *  others, which a `URLClassLoader` follows.
+   */
+  private[nsc] def indexForClassLoader: Option[JarIndex] = if (index.classPath().isEmpty) Some(index.duplicate()) else None
+
   private[nsc] def packages(inPackage: PackageName): Seq[PackageEntry] = {
     val name = inPackage.dottedString
     packagesOf(name, index.packageIndex(name))
