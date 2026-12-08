@@ -56,6 +56,14 @@ trait CacheManager {
     case Some(file) => io.Jar.isJarOrZip(file.toFile)
     case None       => scala.reflect.io.Path.isExtensionJarOrZip(classPathEntry.id)
   }
+
+  /** The directory of JAR indexes, if the compilers of this manager are to read JARs through them.
+   *
+   *  An index is a file per JAR that holds its package tree and where each of its files is, so that a JAR's
+   *  central directory is read once per machine and not once per JVM. A tool that sets this owns the directory:
+   *  it can write the indexes ahead of the build and prune them. `-Yjar-index` takes precedence.
+   */
+  def jarIndexDirectory: Option[java.nio.file.Path] = None
 }
 
 object CacheManager {

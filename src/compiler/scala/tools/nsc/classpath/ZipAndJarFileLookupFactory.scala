@@ -41,12 +41,14 @@ sealed trait ZipAndJarFileLookupFactory {
       result
     } else
     {
-      val input = settings.pathFactory match {
-        case files: FileProviderPathFactory => files.inputFile(zipFile.file.toPath)
-        case _                              => new DiskFile(zipFile.file.toPath)
-      }
+      val input = inputFile(zipFile, settings)
       closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), input :: Nil)(createForZipFile(zipFile, release))
     }
+  }
+
+  protected def inputFile(zipFile: AbstractFile, settings: Settings): InputFile = settings.pathFactory match {
+    case files: FileProviderPathFactory => files.inputFile(zipFile.file.toPath)
+    case _                              => new DiskFile(zipFile.file.toPath)
   }
 
   protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable
@@ -58,6 +60,25 @@ sealed trait ZipAndJarFileLookupFactory {
  */
 object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
   protected def kind: String = CacheManager.ClasspathJar
+
+  /** With a directory of JAR indexes, a JAR on disk is read through its index, kept under a key of its own beside the unindexed entry. */
+  override def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
+    val directory = JarIndexes.directory(settings, closeableRegistry)
+    val input = if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) null else inputFile(zipFile, settings)
+    if (input == null || input.path.isEmpty) super.create(zipFile, settings, closeableRegistry)
+    else {
+      val indexDirectory = directory.get
+      val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
+      def indexed: ClassPath with Closeable =
+        JarIndexClassPath.create(zipFile.file, indexDirectory).getOrElse(createForZipFile(zipFile, settings.releaseValue))
+      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, settings.releaseValue)), input :: Nil)(indexed)
+      else {
+        val result = indexed
+        closeableRegistry.registerCloseable(result)
+        result
+      }
+    }
+  }
 
   private case class ZipArchiveClassPath(zipFile: File, override val release: Option[String])
     extends ZipArchiveFileLookup[ClassFileEntryImpl]
