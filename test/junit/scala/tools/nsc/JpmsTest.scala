@@ -13,11 +13,7 @@ import scala.reflect.internal.util.SourceFile
 import scala.tools.asm.{ClassWriter, Opcodes}
 import scala.tools.nsc.reporters.StoreReporter
 
-/** Runs the JPMS tests against both class path implementations. */
-class JpmsNativeClassPathTest extends JpmsTest("native")
-class JpmsJavacClassPathTest extends JpmsTest("javac")
-
-abstract class JpmsTest(classPathImpl: String) {
+class JpmsTest {
   private var fileFactory: FileFactory = _
 
   @Before def before(): Unit = {
@@ -39,7 +35,7 @@ abstract class JpmsTest(classPathImpl: String) {
   private def newGlobal(outputDir: Path, modulePath: List[Path] = Nil, extraArgs: List[String] = Nil): Global = {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     val fullModulePath = (scalaLibraryModule :: modulePath).mkString(File.pathSeparator)
-    val args = List("-Yjpms", s"-Yjpms-classpath:$classPathImpl", "-d", outputDir.toString, "--module-path", fullModulePath, s"--patch-module:scala.library=$libraryClasses") ++ extraArgs
+    val args = List("-Yjpms", "-d", outputDir.toString, "--module-path", fullModulePath, s"--patch-module:scala.library=$libraryClasses") ++ extraArgs
     val (ok, residual) = settings.processArguments(args, processAll = true)
     assertTrue(args.toString, ok && residual.isEmpty)
     new Global(settings, new StoreReporter(settings))
@@ -212,7 +208,6 @@ abstract class JpmsTest(classPathImpl: String) {
   }
 
   @Test def checksJdkInternalsWithoutModulePath(): Unit = {
-    Assume.assumeTrue("the javac class path is only used with --module-path", classPathImpl == "native")
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     settings.processArguments(List("-Yjpms", "-usejavacp", "-d", fileFactory.tempDir().toString), processAll = true)
     val reporter = new StoreReporter(settings)
@@ -222,7 +217,6 @@ abstract class JpmsTest(classPathImpl: String) {
   }
 
   @Test def macroFromModulePath(): Unit = {
-    Assume.assumeTrue("JpmsClassPath.asURLs is not implemented (PLAN.md, Track 2 step 1)", classPathImpl == "native")
     val macroOut = fileFactory.tempDir()
     val macroLib = fileFactory("mac/M.scala",
       """package mac
@@ -530,7 +524,7 @@ abstract class JpmsTest(classPathImpl: String) {
     assertNoErrors(compile(code :: fileFactory("module-info.java", "module p1 { requires scala.library; }") :: Nil, fileFactory.tempDir()))
     // With the library on the class path, a named module cannot read it.
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
-    settings.processArguments(List("-Yjpms", s"-Yjpms-classpath:$classPathImpl", "-usejavacp", "-d", fileFactory.tempDir().toString), processAll = true)
+    settings.processArguments(List("-Yjpms", "-usejavacp", "-d", fileFactory.tempDir().toString), processAll = true)
     val reporter = new StoreReporter(settings)
     val global = new Global(settings, reporter)
     new global.Run().compileSources(code :: fileFactory("module-info.java", "module p1 { }") :: Nil)
@@ -538,7 +532,6 @@ abstract class JpmsTest(classPathImpl: String) {
   }
 
   @Test def releaseUsesThatReleasesModules(): Unit = {
-    Assume.assumeTrue("the javac class path's ct.sym support predates JDK 12's layout", classPathImpl == "native")
     // jdk.scripting.nashorn is in Java SE 11, and is a default root module there. It was removed in 15.
     val nashorn = fileFactory("p1/C.scala", "package p1; class C { def f = jdk.nashorn.api.scripting.ScriptUtils.parse(\"1\", \"\", false) }")
     assertNoErrors(compile(nashorn :: Nil, fileFactory.tempDir(), extraArgs = List("--release", "11")))
@@ -555,14 +548,12 @@ abstract class JpmsTest(classPathImpl: String) {
   }
 
   @Test def systemOption(): Unit = {
-    Assume.assumeTrue("-system needs the native class path", classPathImpl == "native")
     val code = fileFactory("class C { def c: java.sql.Connection = null; jdk.internal.misc.Unsafe.getUnsafe }")
     assertSingleError(compile(code :: Nil, fileFactory.tempDir(), extraArgs = List("-system", sys.props("java.home"))),
       "package jdk.internal.misc is declared in module java.base, which does not export it to the unnamed module")
   }
 
   @Test def incrementalCompilationSeesEarlierClassesInSameModule(): Unit = {
-    Assume.assumeTrue("JpmsClassPath does not list the output directory's classes (PLAN.md, Track 2 step 1)", classPathImpl == "native")
     // As Zinc does: the second compilation only has the changed source, with the output directory on the class path,
     // and module-info.java is not recompiled. The classes from the first compilation are part of module p1.
     val out = fileFactory.tempDir()
@@ -577,7 +568,6 @@ abstract class JpmsTest(classPathImpl: String) {
   }
 
   @Test def modulePathEntryThatIsNotAModule(): Unit = {
-    Assume.assumeTrue("checked by the native class path", classPathImpl == "native")
     // No Automatic-Module-Name, and no valid name can be derived from the file name.
     val jar = createAutomaticModuleJar(fileFactory.tempDir().resolve("foo_2.13-1.0.jar"), automaticModuleName = null)
     val errors = collection.mutable.ListBuffer[String]()

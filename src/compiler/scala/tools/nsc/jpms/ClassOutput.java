@@ -12,21 +12,15 @@
 
 package scala.tools.nsc.jpms;
 
-import javax.tools.StandardJavaFileManager;
-import javax.tools.StandardLocation;
 import java.io.IOException;
 import java.lang.module.ModuleFinder;
 import java.lang.module.ModuleReference;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Collections;
 import java.util.Set;
 import java.util.function.Supplier;
 
 public abstract class ClassOutput {
-    public void configure(StandardJavaFileManager fileManager) {
-    }
-
     /** A finder for the `module-info.class` in the class output, or null if there is none. */
     public abstract ModuleFinder moduleFinder() throws IOException;
 
@@ -35,15 +29,6 @@ public abstract class ClassOutput {
 
         public OutputPathClassOutput(Path path) {
             this.path = path;
-        }
-
-        @Override
-        public void configure(StandardJavaFileManager fileManager) {
-            try {
-                fileManager.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, Collections.singleton(path));
-            } catch (IOException ex) {
-                throw new RuntimeException(ex);
-            }
         }
 
         @Override

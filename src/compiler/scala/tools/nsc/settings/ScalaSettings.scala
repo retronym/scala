@@ -61,7 +61,6 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val outdir        = OutputSetting (".").withPostSetHook(s => try outputDirs.setSingleOutput(s.value) catch { case FatalError(msg) => errorFn(msg) }).tap(_.postSetHook())
 
   val Yjpms             = BooleanSetting("-Yjpms", "Enable experimental (and incomplete) support for JPMS.").internalOnly()
-  val YjpmsClassPath    = ChoiceSetting("-Yjpms-classpath", "impl", "Class path implementation under -Yjpms: scalac's own, or one backed by javac's file manager.", List("native", "javac"), "native").internalOnly()
 
   // The JPMS options, with javac's names and syntax: one value per occurrence, repeatable where javac's are.
   val modulePath        = StringSetting("--module-path", "path", "Where to find application modules.").withAbbreviation("-p").internalOnly()
@@ -71,7 +70,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val addExports        = RepeatableStringSetting("--add-exports", "module/package=other-module(,other-module)*", "Export a package to other modules, or to ALL-UNNAMED, in addition to its module's declaration.").internalOnly()
   val addReads          = RepeatableStringSetting("--add-reads", "module=other-module(,other-module)*", "Make a module read other modules, or ALL-UNNAMED, in addition to its declaration.").internalOnly()
   val patchModule       = RepeatableStringSetting("--patch-module", "module=path", "Override or augment a module with classes, or the sources being compiled, in the given paths.").internalOnly()
-  def jpmsOptions: List[Setting] = List(YjpmsClassPath, modulePath, upgradeModulePath, addModules, limitModules, addExports, addReads, patchModule)
+  def jpmsOptions: List[Setting] = List(modulePath, upgradeModulePath, addModules, limitModules, addExports, addReads, patchModule)
 
   val nospecialization = BooleanSetting("-no-specialization", "Ignore @specialize annotations.") withAbbreviation "--no-specialization"
 

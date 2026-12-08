@@ -148,7 +148,7 @@ private[nsc] final case class JpmsClassFileEntry(file: AbstractFile, override va
   override def source: Option[AbstractFile] = None
 }
 
-/** Interpretation of the JPMS settings shared by both class path implementations. */
+/** Interpretation of the JPMS settings. */
 private[nsc] object JpmsSettings {
   private val EqualsPattern = """(.*)=(.*)""".r
 
