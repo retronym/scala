@@ -145,14 +145,23 @@ private[nsc] object JarIndexes {
   def directory(settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JPath] =
     if (settings.YjarIndex.value.nonEmpty) Some(java.nio.file.Paths.get(settings.YjarIndex.value))
     else registry.cacheManager.jarIndexDirectory
+
+  /** The pack of the indexes of a directory, shared by the compilers that read through it, if `-Yjar-index-pack` asks for one. */
+  def pack(directory: JPath, settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JarIndexPack] =
+    if (!settings.YjarIndexPack.value) None
+    else Some(registry.jarIndexPack(directory))
 }
 
 object JarIndexClassPath {
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */
-  def create(jar: File, indexDirectory: JPath): Option[JarIndexClassPath] = {
-    val index = try JarIndex.open(jar.toPath, indexDirectory, false) catch { case _: java.io.IOException => null }
+  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None): Option[JarIndexClassPath] = {
+    val index =
+      try pack match {
+        case Some(p) => p.index(jar.toPath)
+        case None    => JarIndex.open(jar.toPath, indexDirectory, false)
+      } catch { case _: java.io.IOException => null }
     if (index == null) None
     else if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); None }
     else Some(new JarIndexClassPath(index, jar))

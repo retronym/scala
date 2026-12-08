@@ -76,9 +76,11 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     else {
       val indexDirectory = directory.get
       val caching = !settings.YdisableFlatCpCaching.value || settings.YforceFlatCpCaching.value
+      val pack = JarIndexes.pack(indexDirectory, settings, closeableRegistry)
+      val packed = pack.isDefined
       def indexed: ClassPath with Closeable =
-        JarIndexClassPath.create(zipFile.file, indexDirectory).getOrElse(createForZipFile(zipFile, settings.releaseValue))
-      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, settings.releaseValue)), input :: Nil)(indexed)
+        JarIndexClassPath.create(zipFile.file, indexDirectory, pack).getOrElse(createForZipFile(zipFile, settings.releaseValue))
+      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, packed, settings.releaseValue)), input :: Nil)(indexed)
       else {
         val result = indexed
         closeableRegistry.registerCloseable(result)

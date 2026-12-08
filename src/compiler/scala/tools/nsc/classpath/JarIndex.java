@@ -393,9 +393,8 @@ public final class JarIndex implements AutoCloseable {
     BasicFileAttributes attrs = Files.readAttributes(jar, BasicFileAttributes.class);
     Path file = cacheDir.resolve(key(jar) + ".sjix");
     ByteBuffer b = map(file);
-    if (b != null && b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
-        && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
-      return new JarIndex(jar, b);
+    JarIndex known = b == null ? null : of(jar, b, attrs);
+    if (known != null) return known;
     byte[] bytes = build(jar, attrs, scanKinds);
     if (bytes == null) return null;
     Files.createDirectories(cacheDir);
@@ -403,6 +402,14 @@ public final class JarIndex implements AutoCloseable {
     Files.write(tmp, bytes);
     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     return new JarIndex(jar, map(file));
+  }
+
+  /** The index in a buffer, or null if it is not one of the JAR as it is now. */
+  static JarIndex of(Path jar, ByteBuffer b, BasicFileAttributes attrs) {
+    if (b.capacity() >= HEADER && b.getInt(0) == MAGIC && b.getInt(4) == VERSION
+        && b.getLong(8) == attrs.size() && b.getLong(16) == attrs.lastModifiedTime().toMillis())
+      return new JarIndex(jar, b);
+    return null;
   }
 
   /** The file, or null if there is none. */
@@ -443,7 +450,7 @@ public final class JarIndex implements AutoCloseable {
     return a.length - b.length;
   }
 
-  private static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds) throws IOException {
+  static byte[] build(Path jar, BasicFileAttributes attrs, boolean scanKinds) throws IOException {
     try (FileChannel ch = FileChannel.open(jar, StandardOpenOption.READ)) {
       long fileSize = ch.size();
       int tailLen = (int) Math.min(fileSize, 65557);
