@@ -103,7 +103,8 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
   def absolute  = unsupported()
 
   /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
-  sealed abstract class Entry(path: String) extends VirtualFile(baseName(path), path) {
+  sealed abstract class Entry(name: String, path: String) extends VirtualFile(name, path) {
+    def this(path: String) = this(baseName(path), path)
     // have to keep this name for compat with sbt's compiler-interface
     def getArchive: ZipFile = null
     override def underlyingSource = Some(self)
@@ -168,17 +169,27 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 
   def close(): Unit
 }
+object ForeignZipArchive {
+  /** Reads the entries of a [[ForeignZipArchive]]. */
+  trait Reader {
+    def input(entry: Int): InputStream
+    def size(entry: Int): Int
+    def lastModified: Long
+  }
+}
+
 /** A JAR whose entries are read by other means than this class, such as through an index of the JAR.
  *
  *  It is an archive so that a tool that asks a class file for its JAR, as Zinc does through the type of the file, gets one.
  *
  *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
  */
-final class ForeignZipArchive(file: JFile) extends ZipArchive(file, None) {
-  final class Member(path: String, open: () => InputStream, modified: () => Long, size: () => Int) extends Entry(path) {
-    override def input: InputStream = open()
-    override def lastModified: Long = modified()
-    override def sizeOption: Option[Int] = Some(size())
+final class ForeignZipArchive(file: JFile, reader: ForeignZipArchive.Reader) extends ZipArchive(file, None) {
+  /** An entry that the reader knows by a number. A package listing creates one for each class, so it holds no more than that. */
+  final class Member(name: String, path: String, entry: Int) extends Entry(name, path) {
+    override def input: InputStream = reader.input(entry)
+    override def lastModified: Long = reader.lastModified
+    override def sizeOption: Option[Int] = Some(reader.size(entry))
   }
 
   def iterator: Iterator[Entry] = Iterator.empty

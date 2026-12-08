@@ -18,17 +18,21 @@ import java.nio.file.{Path => JPath}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.reflect.io.{AbstractFile, ForeignZipArchive}
-import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
+import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
 
 /** The classes of a JAR, found through its [[JarIndex]].
  *
  *  Creating one reads nothing of the index. The JAR is not opened until a class file is read, and its central
  *  directory is never read: the index was written from it and is valid for the JAR's size and modification time.
  */
-final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with NoSourcePaths with Closeable {
+final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
-  private[this] val archive = new ForeignZipArchive(jar)
   private[this] val jarModified = jar.lastModified
+  private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
+    def input(entry: Int): java.io.InputStream = new ByteArrayInputStream(index.read(entry))
+    def size(entry: Int): Int = index.size(entry)
+    def lastModified: Long = jarModified
+  })
   private[this] val classesOf = new ConcurrentHashMap[String, Vector[ClassFileEntry]]
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
@@ -84,11 +88,17 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
 
   private def pathPrefix(pkg: String): String = if (pkg.isEmpty) "" else pkg.replace('.', '/') + "/"
 
-  private def classFile(pathPrefix: String, className: String, extension: String, entry: Int): ClassFileEntry =
-    new JarIndexClassPath.ClassFile(className,
-      new archive.Member(pathPrefix + className + extension, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry)))
+  private def classFile(pathPrefix: String, className: String, extension: String, entry: Int): ClassFileEntry = {
+    val fileName = className + extension
+    new JarIndexClassPath.ClassFile(className, new archive.Member(fileName, pathPrefix + fileName, entry))
+  }
 
-  private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
+  override private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
+
+  private[nsc] def list(inPackage: PackageName, onPackageEntry: PackageEntry => Unit, onClassesAndSources: ClassRepresentation => Unit): Unit = {
+    packages(inPackage).foreach(onPackageEntry)
+    classes(inPackage).foreach(onClassesAndSources)
+  }
 
   override def findClass(className: String): Option[ClassRepresentation] = {
     // Found in the index by name, without listing the package or taking the name apart.
