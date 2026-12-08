@@ -186,6 +186,63 @@ class JarIndexClassPathTest {
     assertEquals("one file", 1L, Files.list(dir).count)
   }
 
+  /** A macro is loaded through the indexes of the class path: its own class, a class of another JAR that it uses, and a resource. */
+  @Test def macrosAreLoadedThroughTheIndexes(): Unit = for (pack <- List(false, true)) {
+    import scala.tools.nsc.{Global, Settings}
+    val dir = Files.createTempDirectory("indexed-macros")
+    var macroLoaders = List.empty[ClassLoader]
+    def compile(name: String, code: String, classPath: List[java.nio.file.Path], indexes: Boolean): java.nio.file.Path = {
+      val out = Files.createDirectory(dir.resolve(name))
+      val settings = new Settings(msg => throw new IllegalArgumentException(msg))
+      settings.usejavacp.value = true
+      settings.classpath.value = (classPath.map(_.toString) :+ settings.classpath.value).mkString(java.io.File.pathSeparator)
+      settings.outputDirs.setSingleOutput(out.toString)
+      if (indexes) { settings.YjarIndex.value = dir.resolve("indexes").toString; settings.YjarIndexPack.value = pack }
+      val reporter = new scala.tools.nsc.reporters.StoreReporter(settings)
+      val global = new Global(settings, reporter) {
+        override def findMacroClassLoader(): ClassLoader = { val loader = super.findMacroClassLoader(); macroLoaders ::= loader; loader }
+      }
+      try {
+        new global.Run().compileSources(List(new scala.reflect.internal.util.BatchSourceFile(name + ".scala", code)))
+        assertTrue(reporter.infos.mkString("; "), !reporter.hasErrors)
+      } finally global.close()
+      out
+    }
+    def jar(name: String, classes: java.nio.file.Path, resources: Map[String, String] = Map.empty): java.nio.file.Path = {
+      val file = dir.resolve(name + ".jar")
+      val out = new java.util.jar.JarOutputStream(Files.newOutputStream(file))
+      try {
+        Files.walk(classes).filter(Files.isRegularFile(_)).forEach { f =>
+          out.putNextEntry(new java.util.zip.ZipEntry(classes.relativize(f).toString.replace(java.io.File.separatorChar, '/')))
+          out.write(Files.readAllBytes(f))
+          out.closeEntry()
+        }
+        for ((n, content) <- resources) { out.putNextEntry(new java.util.zip.ZipEntry(n)); out.write(content.getBytes); out.closeEntry() }
+      } finally out.close()
+      file
+    }
+    val helper = jar("helper", compile("helper",
+      """package helper
+        |object Helper {
+        |  def text: String = {
+        |    val in = getClass.getClassLoader.getResourceAsStream("helper/data.txt")
+        |    try scala.io.Source.fromInputStream(in).mkString finally in.close()
+        |  }
+        |}""".stripMargin, Nil, indexes = false), Map("helper/data.txt" -> "from a resource"))
+    val macros = jar("macros", compile("macros",
+      """package lib
+        |import scala.language.experimental.macros
+        |import scala.reflect.macros.blackbox.Context
+        |object Macros {
+        |  def answer: String = macro impl
+        |  def impl(c: Context): c.Tree = { import c.universe._; q"${helper.Helper.text}" }
+        |}""".stripMargin, List(helper), indexes = false))
+    macroLoaders = Nil
+    val out = compile("use", "object Use { val x: String = lib.Macros.answer }", List(macros, helper), indexes = true)
+    assertTrue(Files.exists(out.resolve("Use.class")))
+    assertTrue(macroLoaders.toString, macroLoaders.nonEmpty && macroLoaders.forall(_.isInstanceOf[IndexedClassLoader]))
+  }
+
   @Test def packagesAreFoundByComponent(): Unit = {
     val jar = Files.createTempFile("packages", ".jar")
     val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))

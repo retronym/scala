@@ -375,6 +375,9 @@ public final class JarIndex implements AutoCloseable {
     }
   }
 
+  /** Another reader of the same index, which opens and closes the JAR for itself. */
+  public JarIndex duplicate() { return new JarIndex(jar, buf); }
+
   /** The modification time of the JAR that this is the index of. */
   public long jarLastModified() { return buf.getLong(16); }
 
