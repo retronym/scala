@@ -47,6 +47,7 @@ private final class ZincResources(resources: CompilerResources) extends CacheMan
 
   // The build tool decides where the indexes of JARs are kept, so that every compiler of a build shares them.
   override def jarIndexDirectory: Option[Path] = Option(resources.jarIndexDirectory())
+  override def jarIndexPack: Boolean = resources.jarIndexPack()
 }
 
 private object ZincResources {

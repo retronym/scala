@@ -159,9 +159,11 @@ private[nsc] object JarIndexes {
     if (settings.YjarIndex.value.nonEmpty) Some(java.nio.file.Paths.get(settings.YjarIndex.value))
     else registry.cacheManager.jarIndexDirectory
 
-  /** The pack of the indexes of a directory, shared by the compilers that read through it, if `-Yjar-index-pack` asks for one. */
+  /** The pack of the indexes of a directory, shared by the compilers that read through it, if `-Yjar-index-pack` or
+   *  the cache manager whose directory it is asks for one.
+   */
   def pack(directory: JPath, settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JarIndexPack] =
-    if (!settings.YjarIndexPack.value) None
+    if (!settings.YjarIndexPack.value && !(settings.YjarIndex.value.isEmpty && registry.cacheManager.jarIndexPack)) None
     else Some(registry.jarIndexPack(directory))
 }
 
