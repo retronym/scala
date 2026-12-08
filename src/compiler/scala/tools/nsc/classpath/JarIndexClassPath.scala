@@ -25,7 +25,7 @@ import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
  *  Creating one reads nothing of the index. The JAR is not opened until a class file is read, and its central
  *  directory is never read: the index was written from it and is valid for the JAR's size and modification time.
  */
-final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with Closeable {
+final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClassPath with NoSourcePaths with KnowsItsPackages with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
   private[this] val jarModified = index.jarLastModified
   private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
@@ -36,6 +36,13 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
   private[this] val listed = new ConcurrentHashMap[String, Vector[ClassFileEntry]]
 
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
+
+  private[nsc] def packageHashCount: Int = if (index.hasPackageHashes) index.packageCount else -1
+  private[nsc] def foreachPackageHash(f: Int => Unit): Unit = {
+    var slot = 0
+    val slots = index.slotCount
+    while (slot < slots) { if (index.slotPackage(slot) >= 0) f(index.slotHash(slot)); slot += 1 }
+  }
 
   /** A reader of the index of this JAR for a class loader, which closes it. None for a JAR whose manifest lists
    *  others, which a `URLClassLoader` follows.
@@ -156,6 +163,15 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
   def close(): Unit = index.close()
 
   override def toString: String = s"JarIndexClassPath($jar)"
+}
+
+/** A class path entry that can give `String.hashCode` of the dotted name of every package it has, the ancestors of its
+ *  packages included, for less than it costs to be asked about each package.
+ */
+private[nsc] trait KnowsItsPackages {
+  /** How many `foreachPackageHash` gives, or -1 if this entry cannot. */
+  private[nsc] def packageHashCount: Int
+  private[nsc] def foreachPackageHash(f: Int => Unit): Unit
 }
 
 private[nsc] object JarIndexes {

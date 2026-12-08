@@ -123,6 +123,50 @@ class JarIndexClassPathTest {
     jar
   }
 
+  /** An aggregate of many indexed JARs asks a package of the JARs that have it, and answers as one that asks them all. */
+  @Test def anAggregateAsksTheJarsThatHaveAPackage(): Unit = {
+    val indexes = Files.createTempDirectory("jar-index")
+    // `Aa` and `BB` have the same hash.
+    val jars = (0 until 20).map(i => jarOf(s"p/C$i.class", "shared/S.class", s"only$i/q/D.class", "shared/deep/T.class", if (i == 3) "Aa/X.class" else if (i == 5) "BB/Y.class" else s"e$i/E.class"))
+    // An entry that does not know its packages, in the middle of the class path.
+    val classes = Files.createTempDirectory("classes")
+    for (name <- List("shared/S.class", "shared/U.class", "dir/E.class")) {
+      Files.createDirectories(classes.resolve(name).getParent)
+      Files.write(classes.resolve(name), Array[Byte]())
+    }
+    val registry = new CloseableRegistry
+    try {
+      def aggregate(index: Boolean): ClassPath = {
+        val settings = new Settings
+        if (index) settings.YjarIndex.value = indexes.toString
+        val entries = jars.map(jar => ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar.toFile), settings, registry))
+        assertEquals(index, entries.forall(_.isInstanceOf[JarIndexClassPath]))
+        val (before, after) = entries.splitAt(10)
+        AggregateClassPath(before ++ List(DirectoryClassPath(classes.toFile)) ++ after)
+      }
+      val plain = aggregate(index = false)
+      val indexed = aggregate(index = true)
+      val packages = allPackages(plain)
+      assertTrue(packages.toString, List("p", "shared.deep", "only7.q", "dir").forall(packages.contains))
+      assertEquals(packages, allPackages(indexed))
+      // The entry a file is of, and its path there.
+      def origin(f: scala.reflect.io.AbstractFile) = f.underlyingSource.fold("")(_.path) + "!" + f.path.replace(File.separatorChar, '/')
+      def where(cp: ClassPath, name: String) = cp.findClassFile(name).map(origin)
+      for (pkg <- packages) {
+        val name = PackageName(pkg)
+        assertEquals(pkg, plain.hasPackage(name), indexed.hasPackage(name))
+        // In class path order: the first entry with a class is the one that is read.
+        assertEquals(pkg, plain.classes(name).map(e => origin(e.file)), indexed.classes(name).map(e => origin(e.file)))
+        assertEquals(pkg, plain.list(name).classesAndSources.map(e => origin(e.binary.get)), indexed.list(name).classesAndSources.map(e => origin(e.binary.get)))
+        assertEquals(pkg, plain.list(name).packages.map(_.name).sorted, indexed.list(name).packages.map(_.name).sorted)
+      }
+      for (name <- List("shared.S", "shared.U", "p.C13", "only19.q.D", "dir.E", "shared.deep.T", "nowhere.X", "p.Missing", "Aa.X", "BB.Y", "BB.X"))
+        assertEquals(name, where(plain, name), where(indexed, name))
+      assertFalse(indexed.hasPackage(PackageName("nowhere")))
+      assertTrue(where(indexed, "shared.S").get, where(indexed, "shared.S").get.startsWith(jars.head.toString))
+    } finally registry.close()
+  }
+
   /** One file holds the indexes of a directory: read by a second process, added to, and whole after a writer that was interrupted. */
   @Test def indexesInOnePack(): Unit = {
     val dir = Files.createTempDirectory("jar-index-pack")
