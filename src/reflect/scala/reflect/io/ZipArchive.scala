@@ -168,6 +168,33 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 
   def close(): Unit
 }
+/** A JAR whose entries are read by other means than this class, such as through an index of the JAR.
+ *
+ *  It is an archive so that a tool that asks a class file for its JAR, as Zinc does through the type of the file, gets one.
+ *
+ *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
+ */
+final class ForeignZipArchive(file: JFile) extends ZipArchive(file, None) {
+  final class Member(path: String, open: () => InputStream, modified: () => Long, size: () => Int) extends Entry(path) {
+    override def input: InputStream = open()
+    override def lastModified: Long = modified()
+    override def sizeOption: Option[Int] = Some(size())
+  }
+
+  def iterator: Iterator[Entry] = Iterator.empty
+  def name         = file.getName
+  def path         = file.getPath
+  def input        = File(file).inputStream()
+  def lastModified = file.lastModified
+  def close(): Unit = ()
+
+  override def canEqual(other: Any) = other.isInstanceOf[ForeignZipArchive]
+  override def hashCode() = file.hashCode
+  override def equals(that: Any) = that match {
+    case x: ForeignZipArchive => file.getAbsoluteFile == x.file.getAbsoluteFile
+    case _                    => false
+  }
+}
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
 final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArchive(file, release) {
   def this(file: JFile) = this(file, None)

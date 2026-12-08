@@ -14,7 +14,7 @@ package scala.tools.nsc
 
 import java.io.Closeable
 import java.nio.file.Path
-import java.util.{Timer, TimerTask}
+import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
@@ -31,12 +31,12 @@ import scala.util.control.NonFatal
  *                           A tool whose inputs are immutable can turn this off.
  */
 class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) extends CacheManager with Closeable {
-  import DefaultCacheManager.timer
+  import DefaultCacheManager.closer
 
   private case class Key(kind: String, key: AnyRef, inputs: Seq[String])
   private final class Entry(val key: Key, val stamps: Seq[AnyRef], create: () => AutoCloseable) {
     var leases = 0
-    var deferredClose: TimerTask = null
+    var deferredClose: ScheduledFuture[_] = null
 
     // Created on first use under the monitor of the entry, so that compilers creating different
     // values do not wait for each other.
@@ -129,18 +129,18 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
   }
 
   private def deferClose(entry: Entry): Unit = {
-    val task: TimerTask = new TimerTask {
+    lazy val scheduled: ScheduledFuture[_] = closer.schedule(new Runnable {
       override def run(): Unit = entries.synchronized {
-        if (entry.deferredClose eq this) retire(entry)
+        if (entry.deferredClose eq scheduled) retire(entry)
       }
-    }
-    entry.deferredClose = task
-    timer.schedule(task, deferCloseMillis)
+    }, deferCloseMillis, TimeUnit.MILLISECONDS)
+    // Under the monitor of `entries`, so the task does not look at the entry before this assignment.
+    entry.deferredClose = scheduled
   }
 
   private def cancelDeferredClose(entry: Entry): Unit =
     if (entry.deferredClose != null) {
-      entry.deferredClose.cancel()
+      entry.deferredClose.cancel(false)
       entry.deferredClose = null
     }
 }
@@ -150,7 +150,25 @@ object DefaultCacheManager {
   // holds open cannot be overwritten. Too short, and it is closed before the next sub-project
   // compilation can reuse it. A build tool can do better with a manager of its own.
   private val defaultDeferCloseMillis: Long = Integer.getInteger("scalac.filebasedcache.defer.close.ms", 1000).toLong
-  private lazy val timer = new Timer("scalac-cache-close", true)
+
+  // One thread that ends when it has been idle, so that it does not hold on to what it inherited from the thread
+  // that happened to close the first compiler: an `InheritableThreadLocal` such as the streams of `Console`.
+  // Its context class loader would be that thread's too.
+  private lazy val closer: ScheduledThreadPoolExecutor = {
+    val executor = new ScheduledThreadPoolExecutor(1, new ThreadFactory {
+      override def newThread(r: Runnable): Thread = {
+        val thread = new Thread(r, "scalac-cache-close")
+        thread.setDaemon(true)
+        thread.setContextClassLoader(null)
+        thread
+      }
+    })
+    executor.setKeepAliveTime(2000L, TimeUnit.MILLISECONDS)
+    executor.allowCoreThreadTimeOut(true)
+    executor.setRemoveOnCancelPolicy(true)
+    executor
+  }
+
 
   /** The manager used by a compiler that is not given one, shared by all such compilers in the JVM. */
   val global: DefaultCacheManager = new DefaultCacheManager(defaultDeferCloseMillis)

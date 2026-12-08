@@ -18,7 +18,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.reflect.io.{AbstractFile, FileZipArchive, ManifestResources}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
-import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, FileProviderPathFactory, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, FileProviderPathFactory, InputFile, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
 
@@ -64,7 +64,7 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
   /** With a directory of JAR indexes, a JAR on disk is read through its index, kept under a key of its own beside the unindexed entry. */
   override def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val directory = JarIndexes.directory(settings, closeableRegistry)
-    val input = if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) null else inputFile(zipFile, settings)
+    val input: InputFile = if (directory.isEmpty || zipFile.file == null || !Jar.isJarOrZip(zipFile.file)) null else inputFile(zipFile, settings)
     if (input == null || input.path.isEmpty) super.create(zipFile, settings, closeableRegistry)
     else {
       val indexDirectory = directory.get
