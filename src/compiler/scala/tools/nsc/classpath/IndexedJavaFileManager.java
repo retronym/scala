@@ -49,26 +49,41 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
     this.cacheDir = cacheDir;
     classPathIndexed = entries != null;
     if (entries == null) return;
-    for (Path entry : entries) {
-      JarIndex index = null;
-      if (Files.isRegularFile(entry)) {
-        index = shared == null ? null : shared.get(entry);
-        if (index == null) {
-          index = JarIndex.open(entry, cacheDir, false);
-          if (index != null && (index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
-          if (index != null && shared != null) shared.put(entry, index);
-          else if (index != null) owned.add(index);
-        }
-      }
-      if (index != null) classPath.add(index);
-      else if (Files.isDirectory(entry)) classPath.add(entry);
-      else {
-        classPath.add(new Forwarded(entry));
-        unindexed.add(entry);
-        unindexedByUri.put(entry.toUri().normalize().toString(), entry);
-      }
-    }
+    Set<Path> seen = new HashSet<>();
+    for (Path entry : entries) addClassPathEntry(entry, shared, seen, true);
     delegate.setLocationFromPaths(StandardLocation.CLASS_PATH, unindexed);
+  }
+
+  /** Adds an entry of the class path and, after it, the entries that its manifest lists, as javac does. An entry
+   *  is added once, where it is first met.
+   *
+   *  @param given whether the entry is one that the class path was given with: one that a manifest lists is left
+   *               out if it does not exist
+   */
+  private void addClassPathEntry(Path entry, Map<Path, JarIndex> shared, Set<Path> seen, boolean given) throws IOException {
+    if (!seen.add(entry.toAbsolutePath().normalize())) return;
+    List<Path> listed = List.of();
+    JarIndex index = null;
+    if (Files.isRegularFile(entry)) {
+      index = shared == null ? null : shared.get(entry);
+      if (index == null) {
+        index = JarIndex.open(entry, cacheDir, false);
+        if (index != null) {
+          listed = index.classPath();
+          if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); index = null; }
+          else if (shared != null) shared.put(entry, index);
+          else owned.add(index);
+        }
+      } else listed = index.classPath();
+    }
+    if (index != null) classPath.add(index);
+    else if (Files.isDirectory(entry)) classPath.add(entry);
+    else if (given || Files.exists(entry)) {
+      classPath.add(new Forwarded(entry));
+      unindexed.add(entry);
+      unindexedByUri.put(entry.toUri().normalize().toString(), entry);
+    }
+    for (Path next : listed) addClassPathEntry(next, shared, seen, false);
   }
 
   /** A class path entry that javac's file manager reads. */
@@ -222,12 +237,16 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
 
   private void list(JarIndex index, int pkg, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) {
     int first = index.firstEntry(pkg), n = index.entryCount(pkg);
-    String pkgName = index.packageName(pkg);
+    // javac asks for dotted names: the one of this package is put together when one of its files is listed.
+    String pkgName = null;
     for (int e = first; e < first + n; e++) {
       Kind kind = kindOf(index.kind(e));
-      if (kinds.contains(kind)) result.add(new Entry(index, e, pkgName, index.entryName(e), kind));
+      if (kinds.contains(kind)) {
+        if (pkgName == null) pkgName = index.packageName(pkg);
+        result.add(new Entry(index, e, pkgName, null, kind));
+      }
     }
-    if (recurse) for (int sub : index.subpackages(pkg)) list(index, sub, kinds, true, result);
+    if (recurse) for (int sub = index.firstSubpackage(pkg), end = sub + index.subpackageCount(pkg); sub < end; sub++) list(index, sub, kinds, true, result);
   }
 
   private void list(Path dir, String packageName, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) throws IOException {
@@ -313,7 +332,8 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
     private final JarIndex index;
     private final int entry;
     private final Path path;
-    private final String pkg, fileName;
+    private final String pkg;
+    private String fileName; // of an entry of an index: put together when asked for
     private final Kind kind;
 
     Entry(JarIndex index, int entry, String pkg, String fileName, Kind kind) {
@@ -323,21 +343,29 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
       this.index = null; this.entry = -1; this.path = path; this.pkg = pkg; this.fileName = fileName; this.kind = kind;
     }
 
+    private String fileName() {
+      if (fileName == null) fileName = index.fileName(entry);
+      return fileName;
+    }
+
     String binaryName() {
-      String simple = fileName.substring(0, fileName.length() - kind.extension.length());
+      String simple;
+      // The index has the name of a class or of a source file without its extension.
+      if (fileName == null && (kind == Kind.CLASS || kind == Kind.SOURCE)) simple = index.entryName(entry);
+      else simple = fileName().substring(0, fileName().length() - kind.extension.length());
       return pkg.isEmpty() ? simple : pkg + "." + simple;
     }
 
     @Override public Kind getKind() { return kind; }
-    @Override public boolean isNameCompatible(String simpleName, Kind k) { return k == kind && fileName.equals(simpleName + k.extension); }
+    @Override public boolean isNameCompatible(String simpleName, Kind k) { return k == kind && fileName().equals(simpleName + k.extension); }
     @Override public NestingKind getNestingKind() { return null; }
     @Override public Modifier getAccessLevel() { return null; }
     @Override public URI toUri() {
       if (path != null) return path.toUri();
-      String inner = pkg.isEmpty() ? fileName : pkg.replace('.', '/') + "/" + fileName;
+      String inner = pkg.isEmpty() ? fileName() : pkg.replace('.', '/') + "/" + fileName();
       return URI.create("jar:" + index.jar.toUri() + "!/" + inner);
     }
-    @Override public String getName() { return path != null ? path.toString() : index.jar + "(" + fileName + ")"; }
+    @Override public String getName() { return path != null ? path.toString() : index.jar + "(" + fileName() + ")"; }
     @Override public InputStream openInputStream() throws IOException {
       return path != null ? Files.newInputStream(path) : new ByteArrayInputStream(index.read(entry));
     }
