@@ -54,21 +54,24 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
     packagesOf(name, index.packageIndex(name))
   }
 
-  private def packagesOf(name: String, pkg: Int): Seq[PackageEntry] =
-    if (pkg < 0 || index.subpackageCount(pkg) == 0) Nil
+  // Asked of every JAR that has the package, for each package a compiler opens: most have one subpackage or none.
+  private def packagesOf(name: String, pkg: Int): Seq[PackageEntry] = {
+    val count = if (pkg < 0) 0 else index.subpackageCount(pkg)
+    if (count == 0) Nil
     else {
       val prefix = if (name.isEmpty) "" else name + "."
       val first = index.firstSubpackage(pkg)
-      val builder = Vector.newBuilder[PackageEntry]
-      var i = 0
-      while (i < index.subpackageCount(pkg)) {
+      var result: List[PackageEntry] = Nil
+      var i = count - 1
+      while (i >= 0) {
         val simple = index.packageSimpleName(first + i)
         // As for a JAR read without an index: `META-INF` and its like are directories, and not packages.
-        if (FileUtils.mayBeValidPackage(simple)) builder += PackageEntryImpl(prefix + simple)
-        i += 1
+        if (FileUtils.mayBeValidPackage(simple)) result ::= PackageEntryImpl(prefix + simple)
+        i -= 1
       }
-      builder.result()
+      result
     }
+  }
 
   private[nsc] def classes(inPackage: PackageName): Seq[ClassFileEntry] = {
     val name = inPackage.dottedString
