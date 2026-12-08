@@ -118,9 +118,9 @@ final class JavacModulePathEntry(val path: JPath, leasedIndex: JarIndex = null) 
           var e = first
           while (e < first + index.entryCount(pkg)) {
             val entry = e
-            val fileName = index.entryName(entry)
+            val fileName = if (index.isClass(entry)) index.fileName(entry) else ""
             if (pkgName.isEmpty && fileName == "module-info.class") declaration = Some(index.read(entry))
-            else if (fileName.endsWith(".class")) {
+            else if (fileName.nonEmpty) {
               val inJar = if (pkgName.isEmpty) fileName else pkgName.replace('.', '/') + "/" + fileName
               builder += JpmsClassFileEntry(new archive.Member(inJar, () => new java.io.ByteArrayInputStream(index.read(entry)), () => modified, () => index.size(entry)), name)
             }

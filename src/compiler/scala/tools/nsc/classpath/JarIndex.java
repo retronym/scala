@@ -25,25 +25,35 @@ import java.util.zip.Inflater;
 
 /** A sidecar index of a JAR: its package tree and, for each file, where its bytes are and what kind of class it is.
  *
- *  The index is one memory-mapped file of fixed-width tables, so opening it reads the package names and nothing else.
- *  It is valid for a JAR of the size and modification time recorded in its header.
+ *  The index is one memory-mapped file of fixed-width tables and a pool of names. Opening it decodes nothing, and
+ *  a lookup by name compares the name with the mapped bytes. It is valid for a JAR of the size and modification
+ *  time recorded in its header.
+ *
+ *  Names are stored in components. A package has its last component only; its subpackages are a range of the
+ *  package table sorted by name, and a table keyed by the hash of the dotted name finds it without a walk from the
+ *  root. A class, TASTy or Java source file has its name without the extension, which its kind implies, so
+ *  `Foo.class` and `Foo.tasty` are neighbours with one name.
  */
 public final class JarIndex implements AutoCloseable {
-  static final int MAGIC = 0x58494A53, VERSION = 2, HEADER = 52, PKG_REC = 16, ENT_REC = 24;
+  static final int MAGIC = 0x58494A53, VERSION = 3, HEADER = 60, PKG_REC = 24, ENT_REC = 24, SLOT = 8;
   public static final int MULTI_RELEASE = 1;
   /** The index records what javac calls the JAR as a module, or that javac has no name for it. */
   public static final int MODULE_NAMED = 2;
+  /** The JAR has a `.tasty` file. */
+  public static final int HAS_TASTY = 4;
 
   public static final byte OTHER = 0, JAVA_CLASS = 1, SCALA2_PICKLE = 2, SCALA_MARKER = 3, TASTY_CLASS = 4, JAVA_SOURCE = 5, TASTY_FILE = 6, CLASS_UNSCANNED = 7;
 
+  /** The root package. */
+  public static final int ROOT = 0;
+
+  // What a file name ends with decides which of the entries of one name it is.
+  private static final int ANY_OTHER = 0, ANY_CLASS = 1, ANY_SOURCE = 2, ANY_TASTY = 3;
+
   public final Path jar;
   private final ByteBuffer buf;
-  private final int nPackages, nEntries, offPackages, offEntries, offStrings, moduleRef;
+  private final int nPackages, nEntries, offPackages, offEntries, offStrings, moduleRef, offSlots, slotMask;
   public final int flags;
-  private final String[] packageNames;
-  private final Map<String, Integer> packageIndex;
-  private volatile int[][] children;
-  private final byte[] hasTasty; // per package: 0 not looked at, 1 no, 2 yes
   private FileChannel channel;
 
   private JarIndex(Path jar, ByteBuffer buf) {
@@ -56,101 +66,228 @@ public final class JarIndex implements AutoCloseable {
     offEntries = buf.getInt(40);
     offStrings = buf.getInt(44);
     moduleRef = buf.getInt(48);
-    hasTasty = new byte[nPackages];
-    packageNames = new String[nPackages];
-    packageIndex = new HashMap<>(nPackages * 2);
-    for (int i = 0; i < nPackages; i++) {
-      packageNames[i] = string(buf.getInt(offPackages + i * PKG_REC));
-      packageIndex.put(packageNames[i], i);
-    }
+    offSlots = buf.getInt(52);
+    slotMask = buf.getInt(56) - 1;
   }
 
-  // ---- reading
+  // ---- packages
 
   /** The name of the JAR as a module, if the index records one. */
   public String moduleName() { return moduleRef < 0 ? null : string(moduleRef); }
 
   public int packageCount() { return nPackages; }
   public int entryCount() { return nEntries; }
-  public String packageName(int pkg) { return packageNames[pkg]; }
+
+  public int parent(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 4); }
+  /** The subpackages of a package are `subpackageCount` packages from this one, sorted by name. */
+  public int firstSubpackage(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 8); }
+  public int subpackageCount(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 12); }
+  public int firstEntry(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 16); }
+  public int entryCount(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 20); }
+
+  /** The last component of the name of a package. */
+  public String packageSimpleName(int pkg) { return string(buf.getInt(offPackages + pkg * PKG_REC)); }
+
+  /** The dotted name of a package, put together from its components. */
+  public String packageName(int pkg) {
+    if (pkg == ROOT) return "";
+    int parent = parent(pkg);
+    if (parent == ROOT) return packageSimpleName(pkg);
+    int length = -1;
+    for (int p = pkg; p != ROOT; p = parent(p)) length += 1 + packageNameLength(p);
+    byte[] bytes = new byte[length];
+    for (int p = pkg, end = length; p != ROOT; p = parent(p)) {
+      int len = packageNameLength(p);
+      packageNameBytes(p, bytes, end - len);
+      end -= len + 1;
+      if (end >= 0) bytes[end] = '.';
+    }
+    return new String(bytes, StandardCharsets.UTF_8);
+  }
 
   /** The index of a package given its dotted name, or -1. */
-  public int packageIndex(String dotted) {
-    Integer i = packageIndex.get(dotted);
-    return i == null ? -1 : i;
-  }
+  public int packageIndex(String dotted) { return packageIndex(dotted, 0, dotted.length()); }
 
-  public int[] subpackages(int pkg) {
-    int[][] c = children;
-    if (c == null) {
-      int[] counts = new int[nPackages];
-      for (int i = 0; i < nPackages; i++) { int p = parent(i); if (p >= 0) counts[p]++; }
-      c = new int[nPackages][];
-      for (int i = 0; i < nPackages; i++) c[i] = new int[counts[i]];
-      Arrays.fill(counts, 0);
-      for (int i = 0; i < nPackages; i++) { int p = parent(i); if (p >= 0) c[p][counts[p]++] = i; }
-      children = c;
+  /** The index of the package whose dotted name is `s[from, to)`, or -1.
+   *
+   *  An ASCII name is found through the table of the index that is keyed by `String.hashCode` of the dotted name,
+   *  and then compared with the components of the package, last to first. Any other name is found a component at
+   *  a time from the root.
+   */
+  public int packageIndex(String s, int from, int to) {
+    int h = 0;
+    if (from == 0 && to == s.length()) h = s.hashCode(); // which a String keeps
+    for (int i = from; i < to; i++) {
+      char c = s.charAt(i);
+      if (c >= 0x80) {
+        byte[] key = s.substring(from, to).getBytes(StandardCharsets.UTF_8);
+        return packageIndex(key);
+      }
+      if (from != 0 || to != s.length()) h = 31 * h + c;
     }
-    return c[pkg];
+    for (int i = (h ^ (h >>> 16)) & slotMask; ; i = (i + 1) & slotMask) {
+      int slot = offSlots + i * SLOT, pkg = buf.getInt(slot + 4);
+      if (pkg < 0) return -1;
+      if (buf.getInt(slot) == h && isNamed(pkg, s, from, to)) return pkg;
+    }
   }
 
-  public int parent(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 12); }
-  public int firstEntry(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 4); }
-  public int entryCount(int pkg) { return buf.getInt(offPackages + pkg * PKG_REC + 8); }
+  private boolean isNamed(int pkg, String s, int from, int to) {
+    int end = to;
+    while (pkg != ROOT) {
+      int at = offStrings + buf.getInt(offPackages + pkg * PKG_REC), len = buf.getShort(at) & 0xffff;
+      int start = end - len;
+      if (start < from) return false;
+      for (int i = 0; i < len; i++) if (buf.get(at + 2 + i) != s.charAt(start + i)) return false;
+      pkg = parent(pkg);
+      if (pkg == ROOT) return start == from;
+      if (start == from || s.charAt(start - 1) != '.') return false;
+      end = start - 1;
+    }
+    return from == to;
+  }
 
-  /** The file name of an entry, without its package. */
+  // A package found from the root, a component at a time.
+  private int packageIndex(byte[] key) {
+    int pkg = ROOT, from = 0, to = key.length;
+    while (from < to && pkg >= 0) {
+      int dot = from;
+      while (dot < to && key[dot] != '.') dot++;
+      int first = firstSubpackage(pkg);
+      pkg = search(offPackages, PKG_REC, first, first + subpackageCount(pkg) - 1, null, key, from, dot);
+      from = dot + 1;
+    }
+    // A name that ends with a dot is not the name of a package.
+    return from == to && to > 0 ? -1 : pkg;
+  }
+
+  /** The subpackage of a package whose last component is `s[from, to)`, or -1. */
+  public int subpackage(int pkg, String s, int from, int to) {
+    int first = firstSubpackage(pkg), last = first + subpackageCount(pkg) - 1;
+    for (int i = from; i < to; i++)
+      if (s.charAt(i) >= 0x80) {
+        byte[] key = s.substring(from, to).getBytes(StandardCharsets.UTF_8);
+        return search(offPackages, PKG_REC, first, last, null, key, 0, key.length);
+      }
+    return search(offPackages, PKG_REC, first, last, s, null, from, to);
+  }
+
+  // ---- names as bytes: a compiler can make its own name from them without a String in between
+
+  /** The length in UTF-8 of the last component of the name of a package. */
+  public int packageNameLength(int pkg) { return length(buf.getInt(offPackages + pkg * PKG_REC)); }
+  /** Copies the last component of the name of a package, as UTF-8. */
+  public void packageNameBytes(int pkg, byte[] dst, int at) { copy(buf.getInt(offPackages + pkg * PKG_REC), dst, at); }
+  /** The length in UTF-8 of `entryName`. */
+  public int entryNameLength(int entry) { return length(buf.getInt(offEntries + entry * ENT_REC)); }
+  /** Copies `entryName`, as UTF-8. */
+  public void entryNameBytes(int entry, byte[] dst, int at) { copy(buf.getInt(offEntries + entry * ENT_REC), dst, at); }
+
+  // ---- entries
+
+  /** The name of an entry in its package: of a class, TASTy or Java source file without the extension, and of any
+   *  other file as it is.
+   */
   public String entryName(int entry) { return string(buf.getInt(offEntries + entry * ENT_REC)); }
+  /** The file name of an entry, without its package. */
+  public String fileName(int entry) {
+    String extension = extension(kind(entry));
+    return extension.isEmpty() ? entryName(entry) : entryName(entry) + extension;
+  }
   public byte kind(int entry) { return (byte) (buf.getInt(offEntries + entry * ENT_REC + 20) >>> 8); }
   public int size(int entry) { return buf.getInt(offEntries + entry * ENT_REC + 16); }
 
-  /** Whether an entry is a class file. */
-  public boolean isClass(int entry) {
-    byte k = kind(entry);
-    return k != OTHER && k != JAVA_SOURCE && k != TASTY_FILE;
+  /** What the file name of an entry of this kind ends with, that `entryName` leaves out. */
+  public static String extension(byte kind) {
+    return switch (kind) {
+      case OTHER -> "";
+      case JAVA_SOURCE -> ".java";
+      case TASTY_FILE -> ".tasty";
+      default -> ".class";
+    };
   }
 
-  /** Whether a package has a `.tasty` file. */
-  public boolean hasTasty(int pkg) {
-    byte known = hasTasty[pkg];
-    if (known == 0) {
-      known = 1;
-      int first = firstEntry(pkg), n = entryCount(pkg);
-      for (int e = first; e < first + n && known == 1; e++) if (kind(e) == TASTY_FILE) known = 2;
-      hasTasty[pkg] = known;
+  private static int extensionOf(byte kind) {
+    return switch (kind) {
+      case OTHER -> ANY_OTHER;
+      case JAVA_SOURCE -> ANY_SOURCE;
+      case TASTY_FILE -> ANY_TASTY;
+      default -> ANY_CLASS;
+    };
+  }
+
+  /** Whether an entry is a class file. */
+  public boolean isClass(int entry) { return extensionOf(kind(entry)) == ANY_CLASS; }
+
+  /** Whether a class file of a package has a TASTy file beside it: one of the same name, or for the class of a
+   *  standalone object, `Foo$`, that of `Foo`.
+   */
+  public boolean hasTastySibling(int pkg, int entry) {
+    if ((flags & HAS_TASTY) == 0) return false;
+    int first = firstEntry(pkg), last = first + entryCount(pkg) - 1;
+    int ref = buf.getInt(offEntries + entry * ENT_REC);
+    // Entries of one name are neighbours and share the name.
+    for (int e = entry - 1; e >= first && buf.getInt(offEntries + e * ENT_REC) == ref; e--) if (kind(e) == TASTY_FILE) return true;
+    for (int e = entry + 1; e <= last && buf.getInt(offEntries + e * ENT_REC) == ref; e++) if (kind(e) == TASTY_FILE) return true;
+    int at = offStrings + ref, len = buf.getShort(at) & 0xffff;
+    if (len < 2 || buf.get(at + 1 + len) != '$' || is(at, len, "Null$") || is(at, len, "Nothing$")) return false;
+    // `Foo` sorts before `Foo$`, with only longer names that start with `Foo` between them.
+    for (int e = entry - 1; e >= first; e--) {
+      int other = offStrings + buf.getInt(offEntries + e * ENT_REC), otherLen = buf.getShort(other) & 0xffff;
+      if (otherLen < len - 1) return false;
+      for (int i = 0; i < len - 1; i++) if (buf.get(other + 2 + i) != buf.get(at + 2 + i)) return false;
+      if (otherLen == len - 1 && kind(e) == TASTY_FILE) return true;
     }
-    return known == 2;
+    return false;
+  }
+
+  private boolean is(int at, int len, String name) {
+    if (len != name.length()) return false;
+    for (int i = 0; i < len; i++) if (buf.get(at + 2 + i) != name.charAt(i)) return false;
+    return true;
   }
 
   /** The entry of a package with the given file name, or -1. */
-  public int findEntry(int pkg, String fileName) { return findEntry(pkg, fileName, ""); }
+  public int findEntry(int pkg, String fileName) {
+    int length = fileName.length();
+    if (fileName.endsWith(".class")) return find(pkg, fileName, 0, length - 6, ANY_CLASS);
+    if (fileName.endsWith(".tasty")) return find(pkg, fileName, 0, length - 6, ANY_TASTY);
+    if (fileName.endsWith(".java")) return find(pkg, fileName, 0, length - 5, ANY_SOURCE);
+    return find(pkg, fileName, 0, length, ANY_OTHER);
+  }
 
-  /** The entry of a package whose file name is `base` followed by `extension`, or -1. */
-  public int findEntry(int pkg, String base, String extension) {
-    int baseLen = base.length(), keyLen = baseLen + extension.length();
-    // An ASCII name is compared with the bytes of the index as it is, without encoding it.
-    for (int i = 0; i < keyLen; i++)
-      if ((i < baseLen ? base.charAt(i) : extension.charAt(i - baseLen)) >= 0x80)
-        return findEntry(pkg, (base + extension).getBytes(StandardCharsets.UTF_8));
-    int lo = firstEntry(pkg), hi = lo + entryCount(pkg) - 1;
-    while (lo <= hi) {
-      int mid = (lo + hi) >>> 1;
-      int at = offStrings + buf.getInt(offEntries + mid * ENT_REC);
-      int len = buf.getShort(at) & 0xffff;
-      int n = Math.min(len, keyLen), c = 0;
-      for (int i = 0; i < n && c == 0; i++)
-        c = (buf.get(at + 2 + i) & 0xff) - (i < baseLen ? base.charAt(i) : extension.charAt(i - baseLen));
-      if (c == 0) c = len - keyLen;
-      if (c == 0) return mid;
-      if (c < 0) lo = mid + 1; else hi = mid - 1;
+  /** The class file of a package whose name without `.class` is `s[from, to)`, or -1. */
+  public int findClass(int pkg, String s, int from, int to) { return find(pkg, s, from, to, ANY_CLASS); }
+
+  private int find(int pkg, String s, int from, int to, int extension) {
+    int first = firstEntry(pkg), last = first + entryCount(pkg) - 1, found;
+    boolean ascii = true;
+    for (int i = from; i < to && ascii; i++) ascii = s.charAt(i) < 0x80;
+    if (ascii) found = search(offEntries, ENT_REC, first, last, s, null, from, to);
+    else {
+      byte[] key = s.substring(from, to).getBytes(StandardCharsets.UTF_8);
+      found = search(offEntries, ENT_REC, first, last, null, key, 0, key.length);
     }
+    if (found < 0) return -1;
+    int ref = buf.getInt(offEntries + found * ENT_REC);
+    for (int e = found; e >= first && buf.getInt(offEntries + e * ENT_REC) == ref; e--) if (extensionOf(kind(e)) == extension) return e;
+    for (int e = found + 1; e <= last && buf.getInt(offEntries + e * ENT_REC) == ref; e++) if (extensionOf(kind(e)) == extension) return e;
     return -1;
   }
 
-  private int findEntry(int pkg, byte[] key) {
-    int lo = firstEntry(pkg), hi = lo + entryCount(pkg) - 1;
+  /** A record of a table whose name is the key, among records `lo` to `hi`, which are sorted by name; or -1.
+   *  The key is `s[from, to)` if it is ASCII, and otherwise its UTF-8 bytes `b[from, to)`.
+   */
+  private int search(int table, int rec, int lo, int hi, String s, byte[] b, int from, int to) {
+    int keyLen = to - from;
     while (lo <= hi) {
       int mid = (lo + hi) >>> 1;
-      int c = compare(buf.getInt(offEntries + mid * ENT_REC), key);
+      int at = offStrings + buf.getInt(table + mid * rec);
+      int len = buf.getShort(at) & 0xffff;
+      int n = Math.min(len, keyLen), c = 0;
+      if (s != null) for (int i = 0; i < n && c == 0; i++) c = (buf.get(at + 2 + i) & 0xff) - s.charAt(from + i);
+      else for (int i = 0; i < n && c == 0; i++) c = (buf.get(at + 2 + i) & 0xff) - (b[from + i] & 0xff);
+      if (c == 0) c = len - keyLen;
       if (c == 0) return mid;
       if (c < 0) lo = mid + 1; else hi = mid - 1;
     }
@@ -207,21 +344,16 @@ public final class JarIndex implements AutoCloseable {
 
   private String string(int ref) {
     int at = offStrings + ref;
-    int len = buf.getShort(at) & 0xffff;
-    byte[] bytes = new byte[len];
+    byte[] bytes = new byte[buf.getShort(at) & 0xffff];
     buf.get(at + 2, bytes);
     return new String(bytes, StandardCharsets.UTF_8);
   }
 
-  private int compare(int ref, byte[] key) {
-    int at = offStrings + ref;
-    int len = buf.getShort(at) & 0xffff;
-    int n = Math.min(len, key.length);
-    for (int i = 0; i < n; i++) {
-      int c = (buf.get(at + 2 + i) & 0xff) - (key[i] & 0xff);
-      if (c != 0) return c;
-    }
-    return len - key.length;
+  private int length(int ref) { return buf.getShort(offStrings + ref) & 0xffff; }
+
+  private void copy(int ref, byte[] dst, int at) {
+    int from = offStrings + ref;
+    buf.get(from + 2, dst, at, buf.getShort(from) & 0xffff);
   }
 
   // ---- opening and writing
@@ -306,9 +438,10 @@ public final class JarIndex implements AutoCloseable {
           byte kind = OTHER;
           if (simple.endsWith(".class")) kind = scanKinds ? classKind(ch, loc, (int) csize, (int) size, method) : CLASS_UNSCANNED;
           else if (simple.endsWith(".java")) kind = JAVA_SOURCE;
-          else if (simple.endsWith(".tasty")) kind = TASTY_FILE;
+          else if (simple.endsWith(".tasty")) { kind = TASTY_FILE; flags |= HAS_TASTY; }
+          String stored = simple.substring(0, simple.length() - extension(kind).length());
           packages.computeIfAbsent(pkg, k -> new ArrayList<>())
-              .add(new Entry(simple.getBytes(StandardCharsets.UTF_8), loc, (int) csize, (int) size, method, kind));
+              .add(new Entry(stored.getBytes(StandardCharsets.UTF_8), loc, (int) csize, (int) size, method, kind));
         }
         p += 46 + nameLen + extraLen + commentLen;
       }
@@ -316,41 +449,73 @@ public final class JarIndex implements AutoCloseable {
         for (int dot = pkg.lastIndexOf('.'); dot > 0; dot = pkg.lastIndexOf('.', dot - 1))
           packages.putIfAbsent(pkg.substring(0, dot), new ArrayList<>());
 
-      List<String> names = new ArrayList<>(packages.keySet());
-      Map<String, Integer> indexOf = new HashMap<>();
-      for (int i = 0; i < names.size(); i++) indexOf.put(names.get(i), i);
+      // Packages breadth first, so that the subpackages of a package are a range, sorted by their last component.
+      Map<String, List<String>> subpackages = new HashMap<>();
+      for (String pkg : packages.keySet())
+        if (!pkg.isEmpty()) {
+          int dot = pkg.lastIndexOf('.');
+          subpackages.computeIfAbsent(dot < 0 ? "" : pkg.substring(0, dot), k -> new ArrayList<>()).add(pkg);
+        }
+      Comparator<String> byLastComponent = (a, b) -> Arrays.compareUnsigned(
+          a.substring(a.lastIndexOf('.') + 1).getBytes(StandardCharsets.UTF_8), b.substring(b.lastIndexOf('.') + 1).getBytes(StandardCharsets.UTF_8));
+      List<String> names = new ArrayList<>(packages.size());
+      int[] parents = new int[packages.size()], firstSubpackage = new int[packages.size()], subpackageCount = new int[packages.size()];
+      names.add("");
+      parents[0] = -1;
+      for (int i = 0; i < names.size(); i++) {
+        List<String> subs = subpackages.getOrDefault(names.get(i), List.of());
+        if (subs.size() > 1) subs.sort(byLastComponent);
+        firstSubpackage[i] = names.size();
+        subpackageCount[i] = subs.size();
+        for (String sub : subs) { parents[names.size()] = i; names.add(sub); }
+      }
       int nEntries = 0;
-      for (List<Entry> es : packages.values()) { es.sort((a, b) -> Arrays.compareUnsigned(a.name, b.name)); nEntries += es.size(); }
+      for (List<Entry> es : packages.values()) {
+        es.sort((a, b) -> { int c = Arrays.compareUnsigned(a.name, b.name); return c != 0 ? c : a.kind - b.kind; });
+        nEntries += es.size();
+      }
 
       java.io.ByteArrayOutputStream strings = new java.io.ByteArrayOutputStream();
+      Map<String, Integer> interned = new HashMap<>();
       int moduleRef = -1;
       if (moduleNamer != null) {
         flags |= MODULE_NAMED;
         String moduleName = moduleNamer.apply(jar);
-        if (moduleName != null) moduleRef = intern(strings, moduleName.getBytes(StandardCharsets.UTF_8));
+        if (moduleName != null) moduleRef = intern(strings, interned, moduleName.getBytes(StandardCharsets.UTF_8));
       }
-      int offPackages = HEADER, offEntries = offPackages + names.size() * PKG_REC, offStrings = offEntries + nEntries * ENT_REC;
+      int slots = Integer.highestOneBit(Math.max(1, names.size() * 2 - 1)) * 2;
+      int offPackages = HEADER, offEntries = offPackages + names.size() * PKG_REC, offSlots = offEntries + nEntries * ENT_REC, offStrings = offSlots + slots * SLOT;
       ByteBuffer tables = ByteBuffer.allocate(offStrings).order(ByteOrder.LITTLE_ENDIAN);
       tables.putInt(MAGIC).putInt(VERSION).putLong(attrs.size()).putLong(attrs.lastModifiedTime().toMillis())
-          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef);
+          .putInt(flags).putInt(names.size()).putInt(nEntries).putInt(offPackages).putInt(offEntries).putInt(offStrings).putInt(moduleRef).putInt(offSlots).putInt(slots);
       int entry = 0;
-      for (String pkg : names) {
+      for (int i = 0; i < names.size(); i++) {
+        String pkg = names.get(i);
         List<Entry> es = packages.get(pkg);
-        int dot = pkg.lastIndexOf('.');
-        int parent = pkg.isEmpty() ? -1 : indexOf.get(dot < 0 ? "" : pkg.substring(0, dot));
-        tables.putInt(intern(strings, pkg.getBytes(StandardCharsets.UTF_8))).putInt(entry).putInt(es.size()).putInt(parent);
+        byte[] last = pkg.substring(pkg.lastIndexOf('.') + 1).getBytes(StandardCharsets.UTF_8);
+        tables.putInt(intern(strings, interned, last)).putInt(parents[i]).putInt(firstSubpackage[i]).putInt(subpackageCount[i]).putInt(entry).putInt(es.size());
         entry += es.size();
       }
       for (String pkg : names)
         for (Entry e : packages.get(pkg))
-          tables.putInt(intern(strings, e.name)).putLong(e.loc).putInt(e.csize).putInt(e.size).putInt((e.kind & 0xff) << 8 | e.method);
+          tables.putInt(intern(strings, interned, e.name)).putLong(e.loc).putInt(e.csize).putInt(e.size).putInt((e.kind & 0xff) << 8 | e.method);
+      // Packages by the hash of their dotted names: open addressing, with the next slot on a collision.
+      for (int i = 0; i < slots; i++) tables.putInt(0).putInt(-1);
+      for (int i = 0; i < names.size(); i++) {
+        int h = names.get(i).hashCode(), slot = (h ^ (h >>> 16)) & (slots - 1);
+        while (tables.getInt(offSlots + slot * SLOT + 4) >= 0) slot = (slot + 1) & (slots - 1);
+        tables.putInt(offSlots + slot * SLOT, h).putInt(offSlots + slot * SLOT + 4, i);
+      }
       byte[] out = Arrays.copyOf(tables.array(), offStrings + strings.size());
       System.arraycopy(strings.toByteArray(), 0, out, offStrings, strings.size());
       return out;
     }
   }
 
-  private static int intern(java.io.ByteArrayOutputStream strings, byte[] s) {
+  // A name is stored once: entries of one name are told to be so by their reference to it.
+  private static int intern(java.io.ByteArrayOutputStream strings, Map<String, Integer> interned, byte[] s) {
+    Integer known = interned.putIfAbsent(new String(s, StandardCharsets.ISO_8859_1), strings.size());
+    if (known != null) return known;
     int ref = strings.size();
     strings.write(s.length & 0xff);
     strings.write(s.length >>> 8);

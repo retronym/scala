@@ -222,12 +222,16 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
 
   private void list(JarIndex index, int pkg, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) {
     int first = index.firstEntry(pkg), n = index.entryCount(pkg);
-    String pkgName = index.packageName(pkg);
+    // javac asks for dotted names: the one of this package is put together when one of its files is listed.
+    String pkgName = null;
     for (int e = first; e < first + n; e++) {
       Kind kind = kindOf(index.kind(e));
-      if (kinds.contains(kind)) result.add(new Entry(index, e, pkgName, index.entryName(e), kind));
+      if (kinds.contains(kind)) {
+        if (pkgName == null) pkgName = index.packageName(pkg);
+        result.add(new Entry(index, e, pkgName, null, kind));
+      }
     }
-    if (recurse) for (int sub : index.subpackages(pkg)) list(index, sub, kinds, true, result);
+    if (recurse) for (int sub = index.firstSubpackage(pkg), end = sub + index.subpackageCount(pkg); sub < end; sub++) list(index, sub, kinds, true, result);
   }
 
   private void list(Path dir, String packageName, Set<Kind> kinds, boolean recurse, List<JavaFileObject> result) throws IOException {
@@ -313,7 +317,8 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
     private final JarIndex index;
     private final int entry;
     private final Path path;
-    private final String pkg, fileName;
+    private final String pkg;
+    private String fileName; // of an entry of an index: put together when asked for
     private final Kind kind;
 
     Entry(JarIndex index, int entry, String pkg, String fileName, Kind kind) {
@@ -323,21 +328,29 @@ public final class IndexedJavaFileManager extends ForwardingJavaFileManager<Stan
       this.index = null; this.entry = -1; this.path = path; this.pkg = pkg; this.fileName = fileName; this.kind = kind;
     }
 
+    private String fileName() {
+      if (fileName == null) fileName = index.fileName(entry);
+      return fileName;
+    }
+
     String binaryName() {
-      String simple = fileName.substring(0, fileName.length() - kind.extension.length());
+      String simple;
+      // The index has the name of a class or of a source file without its extension.
+      if (fileName == null && (kind == Kind.CLASS || kind == Kind.SOURCE)) simple = index.entryName(entry);
+      else simple = fileName().substring(0, fileName().length() - kind.extension.length());
       return pkg.isEmpty() ? simple : pkg + "." + simple;
     }
 
     @Override public Kind getKind() { return kind; }
-    @Override public boolean isNameCompatible(String simpleName, Kind k) { return k == kind && fileName.equals(simpleName + k.extension); }
+    @Override public boolean isNameCompatible(String simpleName, Kind k) { return k == kind && fileName().equals(simpleName + k.extension); }
     @Override public NestingKind getNestingKind() { return null; }
     @Override public Modifier getAccessLevel() { return null; }
     @Override public URI toUri() {
       if (path != null) return path.toUri();
-      String inner = pkg.isEmpty() ? fileName : pkg.replace('.', '/') + "/" + fileName;
+      String inner = pkg.isEmpty() ? fileName() : pkg.replace('.', '/') + "/" + fileName();
       return URI.create("jar:" + index.jar.toUri() + "!/" + inner);
     }
-    @Override public String getName() { return path != null ? path.toString() : index.jar + "(" + fileName + ")"; }
+    @Override public String getName() { return path != null ? path.toString() : index.jar + "(" + fileName() + ")"; }
     @Override public InputStream openInputStream() throws IOException {
       return path != null ? Files.newInputStream(path) : new ByteArrayInputStream(index.read(entry));
     }

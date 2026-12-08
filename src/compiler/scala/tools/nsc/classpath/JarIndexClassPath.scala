@@ -22,9 +22,8 @@ import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
 
 /** The classes of a JAR, found through its [[JarIndex]].
  *
- *  Creating one reads the package names of the index. The JAR is not opened until a class file is read, and its
- *  central directory is never read: the index was written from it and is valid for the JAR's size and
- *  modification time.
+ *  Creating one reads nothing of the index. The JAR is not opened until a class file is read, and its central
+ *  directory is never read: the index was written from it and is valid for the JAR's size and modification time.
  */
 final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with NoSourcePaths with Closeable {
   // Zinc finds the JAR of a class through the type of its file.
@@ -35,9 +34,14 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
   private[nsc] def hasPackage(pkg: PackageName): Boolean = index.packageIndex(pkg.dottedString) >= 0
 
   private[nsc] def packages(inPackage: PackageName): Seq[PackageEntry] = {
-    val pkg = index.packageIndex(inPackage.dottedString)
-    if (pkg < 0) Nil
-    else index.subpackages(pkg).iterator.map(sub => PackageEntryImpl(index.packageName(sub))).toVector
+    val name = inPackage.dottedString
+    val pkg = index.packageIndex(name)
+    if (pkg < 0 || index.subpackageCount(pkg) == 0) Nil
+    else {
+      val prefix = if (name.isEmpty) "" else name + "."
+      val first = index.firstSubpackage(pkg)
+      Vector.tabulate(index.subpackageCount(pkg))(i => PackageEntryImpl(prefix + index.packageSimpleName(first + i)))
+    }
   }
 
   private[nsc] def classes(inPackage: PackageName): Seq[ClassFileEntry] = {
@@ -51,17 +55,13 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
         else {
           val first = index.firstEntry(pkg)
           val builder = Vector.newBuilder[ClassFileEntry]
-          val hasTasty = index.hasTasty(pkg)
           val prefix = pathPrefix(name)
           var e = first
           while (e < first + index.entryCount(pkg)) {
-            // The name of a file that is not a class is not decoded.
-            if (index.isClass(e)) {
-              val fileName = index.entryName(e)
-              // A class file with a TASTy file beside it is for the JVM, not for a compiler.
-              if (!hasTasty || index.findEntry(pkg, FileUtils.classNameToTasty(fileName)) < 0)
-                builder += ClassFileEntryImpl(member(prefix, fileName, e))
-            }
+            // The name of any other file is not decoded. Where a class file has a TASTy file beside it, the TASTy
+            // file is the class to a compiler, as it is in a JAR read without an index.
+            if (index.kind(e) == JarIndex.TASTY_FILE) builder += classFile(prefix, index.entryName(e), ".tasty", e)
+            else if (index.isClass(e) && !index.hasTastySibling(pkg, e)) builder += classFile(prefix, index.entryName(e), ".class", e)
             e += 1
           }
           builder.result()
@@ -73,18 +73,19 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends ClassPath with
 
   private def pathPrefix(pkg: String): String = if (pkg.isEmpty) "" else pkg.replace('.', '/') + "/"
 
-  private def member(pathPrefix: String, fileName: String, entry: Int): AbstractFile =
-    new archive.Member(pathPrefix + fileName, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry))
+  private def classFile(pathPrefix: String, className: String, extension: String, entry: Int): ClassFileEntry =
+    new JarIndexClassPath.ClassFile(className,
+      new archive.Member(pathPrefix + className + extension, () => new ByteArrayInputStream(index.read(entry)), () => jarModified, () => index.size(entry)))
 
   private[nsc] def list(inPackage: PackageName): ClassPathEntries = ClassPathEntries(packages(inPackage), classes(inPackage))
 
   override def findClass(className: String): Option[ClassRepresentation] = {
-    val (pkgName, simpleName) = PackageNameUtils.separatePkgAndClassNames(className)
-    // Found in the index by name, without listing the package.
-    val pkg = index.packageIndex(pkgName)
-    val entry = if (pkg < 0) -1 else index.findEntry(pkg, simpleName, ".class")
-    if (entry < 0 || (index.hasTasty(pkg) && index.findEntry(pkg, FileUtils.classNameToTasty(simpleName + ".class")) >= 0)) None
-    else Some(ClassFileEntryImpl(member(pathPrefix(pkgName), simpleName + ".class", entry)))
+    // Found in the index by name, without listing the package or taking the name apart.
+    val dot = className.lastIndexOf('.')
+    val pkg = if (dot < 0) JarIndex.ROOT else index.packageIndex(className, 0, dot)
+    val entry = if (pkg < 0) -1 else index.findClass(pkg, className, dot + 1, className.length)
+    if (entry < 0) None
+    else Some(classFile(if (dot < 0) "" else pathPrefix(className.substring(0, dot)), className.substring(dot + 1), ".class", entry))
   }
 
   def findClassFile(className: String): Option[AbstractFile] = findClass(className).flatMap(_.binary)
@@ -119,6 +120,14 @@ private[nsc] object JarIndexes {
 }
 
 object JarIndexClassPath {
+  /** A class of an indexed JAR. The index has the name of the class apart from `.class`. */
+  private final class ClassFile(val name: String, val file: AbstractFile) extends ClassFileEntry {
+    def fileName: String = file.name
+    def binary: Option[AbstractFile] = Some(file)
+    def source: Option[AbstractFile] = None
+    override def toString: String = s"ClassFileEntry($file)"
+  }
+
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */
