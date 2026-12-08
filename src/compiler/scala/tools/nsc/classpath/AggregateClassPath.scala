@@ -37,7 +37,20 @@ case class AggregateClassPath(aggregates: Seq[ClassPath]) extends ClassPath {
   }
   private[this] val packageIndex: collection.mutable.Map[String, Seq[ClassPath]] = collection.mutable.Map()
   private def aggregatesForPackage(pkg: PackageName): Seq[ClassPath] = packageIndex.synchronized {
-    packageIndex.getOrElseUpdate(pkg.dottedString, aggregates.filter(_.hasPackage(pkg)))
+    packageIndex.getOrElseUpdate(pkg.dottedString, candidates(pkg).filter(_.hasPackage(pkg)))
+  }
+
+  // Where many entries know their packages (a class path of indexed JARs), the entries to ask about a package are
+  // found in a table of package to entries, in place of asking each entry whether it has the package. That is work
+  // of entries times packages opened for every compiler, however its class path is cached.
+  private[this] lazy val packageTable: AggregateClassPath.PackageTable =
+    if (aggregates.count(AggregateClassPath.knowsItsPackages) < AggregateClassPath.MinEntriesForPackageTable) null
+    else new AggregateClassPath.PackageTable(aggregates)
+
+  /** The entries that may have the package, in class path order. */
+  private def candidates(pkg: PackageName): Seq[ClassPath] = {
+    val table = packageTable
+    if (table == null) aggregates else table.entries(pkg.dottedString)
   }
 
   // This method is performance sensitive as it is used by sbt's ExtractDependencies phase.
@@ -82,24 +95,24 @@ case class AggregateClassPath(aggregates: Seq[ClassPath]) extends ClassPath {
   override def asSourcePathString: String = ClassPath.join(aggregates map (_.asSourcePathString): _*)
 
   override private[nsc] def packages(inPackage: PackageName): Seq[PackageEntry] = {
-    val aggregatedPackages = aggregates.flatMap(_.packages(inPackage)).distinct
+    val aggregatedPackages = candidates(inPackage).flatMap(_.packages(inPackage)).distinct
     aggregatedPackages
   }
 
   override private[nsc] def classes(inPackage: PackageName): Seq[ClassFileEntry] =
-    getDistinctEntries(_.classes(inPackage))
+    getDistinctEntries(inPackage, _.classes(inPackage))
 
   override private[nsc] def sources(inPackage: PackageName): Seq[SourceFileEntry] =
-    getDistinctEntries(_.sources(inPackage))
+    getDistinctEntries(inPackage, _.sources(inPackage))
 
-  override private[nsc] def hasPackage(pkg: PackageName) = aggregates.exists(_.hasPackage(pkg))
+  override private[nsc] def hasPackage(pkg: PackageName) = candidates(pkg).exists(_.hasPackage(pkg))
   override private[nsc] def list(inPackage: PackageName): ClassPathEntries = {
     val packages: java.util.HashSet[PackageEntry] = new java.util.HashSet[PackageEntry]()
     val classesAndSourcesBuffer = collection.mutable.ArrayBuffer[ClassRepresentation]()
     val onPackage: PackageEntry => Unit = packages.add(_)
     val onClassesAndSources: ClassRepresentation => Unit = classesAndSourcesBuffer += _
 
-    aggregates.foreach { cp =>
+    candidates(inPackage).foreach { cp =>
       try {
         cp match {
           case ecp: EfficientClassPath =>
@@ -153,11 +166,11 @@ case class AggregateClassPath(aggregates: Seq[ClassPath]) extends ClassPath {
     if (mergedEntries.isEmpty) Nil else mergedEntries.toIndexedSeq
   }
 
-  private def getDistinctEntries[EntryType <: ClassRepresentation](getEntries: ClassPath => Seq[EntryType]): Seq[EntryType] = {
+  private def getDistinctEntries[EntryType <: ClassRepresentation](inPackage: PackageName, getEntries: ClassPath => Seq[EntryType]): Seq[EntryType] = {
     val seenNames = collection.mutable.HashSet[String]()
     val entriesBuffer = new ArrayBuffer[EntryType](1024)
     for {
-      cp <- aggregates
+      cp <- candidates(inPackage)
       entry <- getEntries(cp)
     } {
       if (seenNames.add(entry.name)) entriesBuffer += entry
@@ -167,6 +180,89 @@ case class AggregateClassPath(aggregates: Seq[ClassPath]) extends ClassPath {
 }
 
 object AggregateClassPath {
+  // Below this a table costs more to build than the questions it saves.
+  private final val MinEntriesForPackageTable = 16
+
+  private def knowsItsPackages(cp: ClassPath): Boolean = cp match {
+    case k: KnowsItsPackages => k.packageHashCount >= 0
+    case _                   => false
+  }
+
+  /** Which entries have a package, by the hash of its name. Two packages may share a hash, so the entries given for
+   *  a package are those that may have it, and each is still asked.
+   *
+   *  Each compiler makes its own, so it is made without decoding a name or allocating per package.
+   */
+  private final class PackageTable(aggregates: Seq[ClassPath]) {
+    private[this] val all = aggregates.toArray
+    // Entries that do not know their packages are asked about every package.
+    private[this] val always: Array[Int] = all.indices.filterNot(i => knowsItsPackages(all(i))).toArray
+    private[this] val alwaysOnly: Seq[ClassPath] = always.iterator.map(all).toIndexedSeq
+    private[this] val merged = new java.util.concurrent.ConcurrentHashMap[String, Seq[ClassPath]]
+
+    // Open addressing by hash. `last(slot)` is the latest entry with the hash, and `previous` chains to those before it.
+    private[this] val total = all.iterator.collect { case k: KnowsItsPackages if k.packageHashCount > 0 => k.packageHashCount }.sum
+    private[this] val mask = Integer.highestOneBit(math.max(1, total * 2 - 1)) * 2 - 1
+    private[this] val hashes = new Array[Int](mask + 1)
+    private[this] val last = new Array[Int](mask + 1)
+    private[this] val previous = new Array[Int](total)
+    private[this] val ordinals = new Array[Int](total)
+
+    {
+      java.util.Arrays.fill(last, -1)
+      var n = 0
+      var ordinal = 0
+      val add: Int => Unit = { h =>
+        var slot = (h ^ (h >>> 16)) & mask
+        while (last(slot) >= 0 && hashes(slot) != h) slot = (slot + 1) & mask
+        // An index that gives more hashes than it said is not relied on for any.
+        if (n < total) {
+          hashes(slot) = h
+          previous(n) = last(slot)
+          ordinals(n) = ordinal
+          last(slot) = n
+          n += 1
+        }
+      }
+      while (ordinal < all.length) {
+        all(ordinal) match {
+          case k: KnowsItsPackages if k.packageHashCount >= 0 => k.foreachPackageHash(add)
+          case _ =>
+        }
+        ordinal += 1
+      }
+    }
+
+    def entries(pkg: String): Seq[ClassPath] = {
+      val h = pkg.hashCode
+      var slot = (h ^ (h >>> 16)) & mask
+      while (last(slot) >= 0 && hashes(slot) != h) slot = (slot + 1) & mask
+      if (last(slot) < 0) alwaysOnly
+      else {
+        val cached = merged.get(pkg)
+        if (cached != null) cached
+        else {
+          var count = 0
+          var at = last(slot)
+          while (at >= 0) { count += 1; at = previous(at) }
+          // The chain is in descending class path order.
+          val result = new Array[ClassPath](count + always.length)
+          var n = result.length - 1
+          var b = always.length - 1
+          at = last(slot)
+          while (n >= 0) {
+            if (b < 0 || (at >= 0 && ordinals(at) > always(b))) { result(n) = all(ordinals(at)); at = previous(at) }
+            else { result(n) = all(always(b)); b -= 1 }
+            n -= 1
+          }
+          val seq: Seq[ClassPath] = unsafeWrapArray(result)
+          merged.put(pkg, seq)
+          seq
+        }
+      }
+    }
+  }
+
   def createAggregate(parts: ClassPath*): ClassPath = {
     val elems = new ArrayBuffer[ClassPath]()
     parts foreach {

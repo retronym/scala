@@ -375,6 +375,15 @@ public final class JarIndex implements AutoCloseable {
     }
   }
 
+  /** Whether every package of this JAR is in a slot under `String.hashCode` of its dotted name, so that a table of the
+   *  packages of many JARs can be made from the slots without a name being decoded.
+   */
+  public boolean hasPackageHashes() { return (flags & ASCII_PACKAGES) != 0; }
+  public int slotCount() { return slotMask + 1; }
+  /** The package of a slot, or -1 for an empty one. */
+  public int slotPackage(int slot) { return buf.getInt(offSlots + slot * SLOT + 4); }
+  public int slotHash(int slot) { return buf.getInt(offSlots + slot * SLOT); }
+
   /** Another reader of the same index, which opens and closes the JAR for itself. */
   public JarIndex duplicate() { return new JarIndex(jar, buf); }
 
