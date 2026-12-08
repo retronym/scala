@@ -196,19 +196,131 @@ class JarIndexClassPathTest {
       for (name <- List("A.class", "\u00dcn\u00ef.class", "B.tasty", "notes.txt")) {
         val e = index.findEntry(p, name)
         assertTrue(name, e >= 0)
-        assertEquals(name, index.entryName(e))
-        assertEquals(e, index.findEntry(p, name.takeWhile(_ != '.'), name.dropWhile(_ != '.')))
+        assertEquals(name, index.fileName(e))
       }
+      // The index has the name of a class without `.class`, as a String and as bytes.
+      val a = index.findClass(p, "p.A", 2, 3)
+      assertEquals(index.findEntry(p, "A.class"), a)
+      assertEquals("A", index.entryName(a))
+      val bytes = new Array[Byte](index.entryNameLength(a))
+      index.entryNameBytes(a, bytes, 0)
+      assertEquals("A", new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
       assertEquals(-1, index.findEntry(p, "C.class"))
       assertEquals(-1, index.findEntry(p, "A.clas"))
       assertEquals(-1, index.findEntry(p, "A.classes"))
-      // A class file with a TASTy file beside it is left out, of the listing and of a lookup by name.
-      assertEquals(List("A", "\u00dcn\u00ef"), cp.classes(PackageName("p")).map(_.name).toList.sorted)
+      assertEquals(-1, index.findEntry(p, "A"))
+      assertEquals(-1, index.findEntry(p, "notes.class"))
+      // Where a class file has a TASTy file beside it, the listing has the TASTy file.
+      assertEquals(List("A.class", "B.tasty", "\u00dcn\u00ef.class"), cp.classes(PackageName("p")).map(_.fileName).toList.sorted)
       assertTrue(cp.findClassFile("p.A").isDefined)
       assertTrue(cp.findClassFile("p.\u00dcn\u00ef").isDefined)
-      assertTrue(cp.findClassFile("p.B").isEmpty)
+      assertTrue(cp.findClassFile("p.B").isDefined)
       assertTrue(cp.findClassFile("p.C").isEmpty)
       assertEquals("q/C.class", cp.findClassFile("q.C").get.path.replace(java.io.File.separatorChar, '/').split("!?/").takeRight(2).mkString("/"))
     } finally cp.close()
+  }
+
+  @Test def packagesAreFoundByComponent(): Unit = {
+    val jar = Files.createTempFile("packages", ".jar")
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    try List("a/b/c/d/e/f/Deep.class", "a/b/x/X.class", "a/bb/Y.class", "\u00fc/\u00e9/Z.class", "Top.class").foreach { name =>
+      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.closeEntry()
+    } finally out.close()
+    val index = JarIndex.open(jar, Files.createTempDirectory("jar-index"), false)
+    val cp = new JarIndexClassPath(index, jar.toFile)
+    try {
+      val names = List("", "a", "a.b", "a.b.c", "a.b.c.d", "a.b.c.d.e", "a.b.c.d.e.f", "a.b.x", "a.bb", "\u00fc", "\u00fc.\u00e9")
+      assertEquals(names.size, index.packageCount)
+      for (name <- names) {
+        val pkg = index.packageIndex(name)
+        assertTrue(name, pkg >= 0)
+        assertEquals(name, index.packageName(pkg))
+        assertEquals(pkg, index.packageIndex("x." + name + ".y", 2, 2 + name.length))
+        if (name.nonEmpty) assertEquals(name, pkg, index.subpackage(index.parent(pkg), name, name.lastIndexOf('.') + 1, name.length))
+      }
+      for (name <- List("b", "a.", ".a", "a..b", "a.b.", "a.c", "a.b.c.d.e.f.g", "a.bbb", "\u00fc.e")) assertEquals(name, -1, index.packageIndex(name))
+      assertEquals(names.sorted, allPackages(cp))
+      assertEquals(List("a.b", "a.bb"), cp.packages(PackageName("a")).map(_.name).toList)
+      assertTrue(cp.hasPackage(PackageName("a.b.c.d.e.f")))
+      assertFalse(cp.hasPackage(PackageName("a.b.c.d.e.g")))
+      assertTrue(cp.findClassFile("a.b.c.d.e.f.Deep").isDefined)
+      assertTrue(cp.findClassFile("Top").isDefined)
+      assertTrue(cp.findClassFile("\u00fc.\u00e9.Z").isDefined)
+      assertTrue(cp.findClassFile("a.b.Deep").isEmpty)
+    } finally cp.close()
+  }
+
+  @Test def aClassWithTastyBesideItIsLeftOut(): Unit = {
+    val jar = Files.createTempFile("tasty", ".jar")
+    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    // `Obj$` is the class of a standalone object, whose TASTy is `Obj.tasty`. `Obj$Inner` has none.
+    try List("p/Obj.class", "p/Obj.tasty", "p/Obj$.class", "p/Obj$Inner.class", "p/Obj#.class", "p/Plain.class", "p/Plain$.class",
+             "p/Null$.class", "p/Null.tasty", "p/Nothing$.class", "p/Nothing.tasty", "p/$.class", "p/Src.java", "p/Src.class", "p/Obj").foreach { name =>
+      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.closeEntry()
+    } finally out.close()
+    val index = JarIndex.open(jar, Files.createTempDirectory("jar-index"), false)
+    val cp = new JarIndexClassPath(index, jar.toFile)
+    val registry = new CloseableRegistry
+    try {
+      // As in a JAR read without an index, the TASTy file stands for the class.
+      val plain = ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar.toFile), new Settings, registry)
+      val expected = List("$.class", "Nothing$.class", "Nothing.tasty", "Null$.class", "Null.tasty", "Obj#.class", "Obj$Inner.class", "Obj.tasty", "Plain$.class", "Plain.class", "Src.class")
+      assertEquals(expected, plain.classes(PackageName("p")).map(_.fileName).toList.sorted)
+      assertEquals(expected, cp.classes(PackageName("p")).map(_.fileName).toList.sorted)
+      assertEquals(plain.classes(PackageName("p")).map(_.name).toList.sorted, cp.classes(PackageName("p")).map(_.name).toList.sorted)
+      for (name <- List("Obj", "Obj$", "Plain", "Null$", "$", "Missing"))
+        assertEquals(name, plain.findClassFile("p." + name).map(_.name), cp.findClassFile("p." + name).map(_.name))
+      val p = index.packageIndex("p")
+      // Files of one name are told apart by what their names end with.
+      assertEquals(List("Obj", "Obj.class", "Obj.tasty"), List("Obj", "Obj.class", "Obj.tasty").map(n => index.fileName(index.findEntry(p, n))))
+      assertEquals(List("Src.class", "Src.java"), List("Src.class", "Src.java").map(n => index.fileName(index.findEntry(p, n))))
+    } finally { cp.close(); registry.close() }
+  }
+
+  /** A JAR with no entries but a manifest whose `Class-Path` is the given value. */
+  private def pathingJar(dir: java.nio.file.Path, name: String, classPath: String): java.nio.file.Path = {
+    val manifest = new java.util.jar.Manifest()
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
+    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.CLASS_PATH, classPath)
+    val jar = dir.resolve(name)
+    new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest).close()
+    jar
+  }
+
+  @Test def theClassPathOfAManifestIsFollowed(): Unit = {
+    val listed = jarOfC("listed", indexable = true)
+    val nested = jarOfC("nested", indexable = true)
+    val later = jarOfC("later", indexable = true)
+    val dir = Files.createTempDirectory("jar-index-pathing")
+    Files.createDirectory(dir.resolve("lib"))
+    Files.copy(listed, dir.resolve("lib/listed.jar"))
+    // A relative entry, one that is missing, and a `file:` URL of a JAR that lists another and the first one again.
+    val inner = pathingJar(dir, "inner.jar", s"${nested.toUri} lib/listed.jar")
+    val pathing = pathingJar(dir, "pathing.jar", s"lib/listed.jar missing.jar ${inner.toUri}")
+    val compiler = ToolProvider.getSystemJavaCompiler
+    def compiles(classPath: List[java.nio.file.Path], method: String, indexed: Boolean): Boolean = {
+      val source = Files.createTempDirectory("jar-index-src").resolve("Use.java")
+      Files.writeString(source, s"public class Use { int n = new p.C().$method(); }")
+      val standard = compiler.getStandardFileManager(null, null, null)
+      standard.setLocationFromPaths(StandardLocation.CLASS_OUTPUT, java.util.List.of(Files.createTempDirectory("jar-index-out")))
+      val fileManager =
+        if (indexed) new IndexedJavaFileManager(standard, classPath.asJava, Files.createTempDirectory("jar-index"), null)
+        else { standard.setLocationFromPaths(StandardLocation.CLASS_PATH, classPath.asJava); standard }
+      try compiler.getTask(new java.io.StringWriter, fileManager, null, java.util.List.of("-proc:none"), null, standard.getJavaFileObjects(source)).call()
+      finally fileManager.close()
+    }
+    // With an index as without one: the entries of a manifest come right after its JAR, in order.
+    for (indexed <- List(false, true)) {
+      assertTrue(s"indexed=$indexed", compiles(List(pathing), "listed", indexed))
+      assertFalse(s"indexed=$indexed", compiles(List(pathing), "nested", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(inner), "nested", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(pathing, later), "listed", indexed))
+      assertTrue(s"indexed=$indexed", compiles(List(later, pathing), "later", indexed))
+    }
+    val index = JarIndex.open(pathing, Files.createTempDirectory("jar-index"), false)
+    try assertEquals(List(dir.resolve("lib/listed.jar"), dir.resolve("missing.jar"), inner), index.classPath.asScala.toList)
+    finally index.close()
   }
 }
