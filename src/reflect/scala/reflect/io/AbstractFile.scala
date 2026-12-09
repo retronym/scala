@@ -47,8 +47,13 @@ object AbstractFile {
    * backed by it. Otherwise, returns `null`.
    */
   def getDirectory(file: File): AbstractFile =
-    if (file.isDirectory) new PlainFile(file)
-    else if (file.isFile && Path.isExtensionJarOrZip(file.jfile)) ZipArchive.fromFile(file)
+    // A compiler asks this of every class path entry, most of which are JARs: one look at the file system for those.
+    if (Path.isExtensionJarOrZip(file.jfile)) {
+      if (file.isFile) ZipArchive.fromFile(file)
+      else if (file.isDirectory) new PlainFile(file)
+      else null
+    }
+    else if (file.isDirectory) new PlainFile(file)
     else null
 
   /**

@@ -32,7 +32,8 @@ trait StandardScalaSettings { _: MutableSettings =>
   val javaextdirs =       PathSetting ("-javaextdirs", "Override java extdirs classpath.", Defaults.javaExtDirs) withAbbreviation "--java-extension-directories"
   val sourcepath =        PathSetting ("-sourcepath", "Specify location(s) of source files.", "") withAbbreviation "--source-path" // Defaults.scalaSourcePath
   val rootdir =           PathSetting ("-rootdir", "The absolute path of the project root directory, usually the git/scm checkout. Used by -Wconf.", "") withAbbreviation "--root-directory"
-  val systemPath =        PathSetting ("-system", "Override location of Java system modules", "") withAbbreviation "--system"
+  val systemPath: PathSetting = PathSetting("-system", "Override location of Java system modules", "").withAbbreviation("--system")
+    .withPostSetHook(_ => if (release.isSetByUser) errorFn("-release cannot be used with -system"))
 
   /** Other settings.
    */
