@@ -14,10 +14,9 @@ package scala.tools.nsc.classpath
 
 import java.io.{Closeable, File}
 import java.net.URL
-import java.nio.file.Files
+import java.nio.file.{Files, NoSuchFileException}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
-import java.util.{Timer, TimerTask}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -26,6 +25,7 @@ import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
+import scala.util.control.NonFatal
 
 /**
  * A trait providing an optional cache for classpath entries obtained from zip and jar files.
@@ -191,67 +191,46 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
   override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
-final class FileBasedCache[K, T] {
+/**
+ * A cache of values derived from a set of files, shared by every compiler in the JVM.
+ *
+ * A compiler that obtains a value holds a reference to it until its `CloseableRegistry` is closed.
+ * A value that is no longer referenced is closed and evicted, after a delay that gives the next
+ * compiler a chance to reuse it. A value whose files have since changed is replaced, and closed
+ * as soon as its last reference is released.
+ *
+ * @param deferCloseMs how long an unreferenced value stays in the cache, in milliseconds
+ */
+final class FileBasedCache[K, T] private[nsc] (deferCloseMs: Int) {
+  def this() = this(FileBasedCache.deferCloseMs)
+
   import java.nio.file.Path
+  import FileBasedCache.closer
+
+  private type Key = (K, Seq[Path])
+  private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
+  private final class Entry(val key: Key, val stamps: Seq[Stamp], val value: T) {
+    var references = 0
+    var deferredClose: ScheduledFuture[_] = null
+  }
+
+  // All state, including that of the entries, is guarded by the monitor of `cache`.
+  private val cache = mutable.Map.empty[Key, Entry]
   private val NoFileKey = new Object
 
-  private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
-  private case class Entry(k: K, stamps: Seq[Stamp], t: T) {
-    val referenceCount: AtomicInteger = new AtomicInteger(1)
-    var timerTask: TimerTask = null
-    def cancelTimer(): Unit =
-      timerTask match {
-        case null =>
-        case task => task.cancel()
-      }
-  }
-  private val cache = collection.mutable.Map.empty[(K, Seq[Path]), Entry]
-
-  private def referenceCountDecrementer(e: Entry, key: (K, Seq[Path])): Closeable = {
-    // Cancel the deferred close timer (if any) that was started when the reference count
-    // last dropped to zero.
-    e.cancelTimer()
-
-    new Closeable {
-      val closed = new AtomicBoolean(false)
-      override def close(): Unit = {
-        if (closed.compareAndSet(false, true)) {
-          val count = e.referenceCount.decrementAndGet()
-          if (count == 0) {
-            e.t match {
-              case cl: Closeable =>
-                FileBasedCache.timer match {
-                  case Some(timer) =>
-                    val task = new TimerTask {
-                      override def run(): Unit = {
-                        cache.synchronized {
-                          if (e.referenceCount.compareAndSet(0, -1)) {
-                            cache.subtractOne(key)
-                            cl.close()
-                          }
-                        }
-                      }
-                    }
-                    e.timerTask = task
-                    timer.schedule(task, FileBasedCache.deferCloseMs.toLong)
-                  case None =>
-                    cl.close()
-                }
-              case _ =>
-            }
-          }
-        }
-      }
+  def checkCacheability(urls: Seq[URL], checkStamps: Boolean, disableCache: Boolean): Either[String, Seq[Path]] = {
+    import scala.reflect.io.{AbstractFile, Path => IOPath}
+    // Null for a URL that is not of a file, as is that of a virtual directory.
+    lazy val urlsAndFiles = urls.filterNot(_.getProtocol == "jrt").map { u =>
+      u -> (try AbstractFile.getURL(u) catch { case _: IllegalArgumentException => null })
     }
-  }
-
-  def checkCacheability(urls: Seq[URL], checkStamps: Boolean, disableCache: Boolean): Either[String, Seq[java.nio.file.Path]] = {
-    import scala.reflect.io.{AbstractFile, Path}
-    lazy val urlsAndFiles = urls.filterNot(_.getProtocol == "jrt").map(u => u -> AbstractFile.getURL(u))
-    lazy val paths = urlsAndFiles.map(t => Path(t._2.file).jfile.toPath)
+    lazy val paths = urlsAndFiles.map(t => IOPath(t._2.file).jfile.toPath)
+    def notFiles = urlsAndFiles.filter { case (_, file) => file == null || file.file == null }
     if (disableCache) Left("caching is disabled due to a policy setting")
+    else if (notFiles.nonEmpty) Left(s"caching is disabled because of the following classpath elements, which are not files: ${notFiles.map(_._1).mkString(", ")}.")
     else if (!checkStamps) Right(paths)
     else {
+      // The contents of a directory can change without its attributes changing.
       val nonJarZips = urlsAndFiles.filter { case (_, file) => file == null || !Jar.isJarOrZip(file.file) }
       if (nonJarZips.nonEmpty) Left(s"caching is disabled because of the following classpath elements: ${nonJarZips.map(_._1).mkString(", ")}.")
       else Right(paths)
@@ -259,73 +238,105 @@ final class FileBasedCache[K, T] {
   }
 
   def getOrCreate(k: K, paths: Seq[Path], create: () => T, closeableRegistry: CloseableRegistry, checkStamps: Boolean): T = cache.synchronized {
-    val stamps = if (!checkStamps) Nil else paths.map { path =>
-      try {
+    val key: Key = (k, paths)
+    val stamps = if (checkStamps) paths.map(stamp) else Nil
+    val entry = cache.get(key) match {
+      // A compiler that does not check stamps takes the value as it is, and leaves it for those that do.
+      case Some(e) if !checkStamps || e.stamps == stamps => e
+      case stale =>
+        stale.foreach(retire)
+        val e = new Entry(key, stamps, create())
+        cache(key) = e
+        e
+    }
+    entry.references += 1
+    cancelDeferredClose(entry)
+    closeableRegistry.registerCloseable(new Reference(entry))
+    entry.value
+  }
+
+  /** Evicts all entries. Those still referenced are closed when their last reference is released. */
+  def clear(): Unit = cache.synchronized {
+    cache.values.toList.foreach(retire)
+  }
+
+  private def stamp(path: Path): Stamp =
+    try {
       val attrs = Files.readAttributes(path, classOf[BasicFileAttributes])
-      val lastModified = attrs.lastModifiedTime()
-      // only null on some platforms, but that's okay, we just use the last modified timestamp as our stamp
+      // The file key is only null on some platforms, where the other attributes have to suffice.
       val fileKey = attrs.fileKey()
-      Stamp(lastModified, attrs.size(), if (fileKey == null) NoFileKey else fileKey)
-      } catch {
-        case _: java.nio.file.NoSuchFileException =>
-          // Dummy stamp for (currently) non-existent file.
-          Stamp(FileTime.fromMillis(0), -1, new Object)
+      Stamp(attrs.lastModifiedTime(), attrs.size(), if (fileKey == null) NoFileKey else fileKey)
+    } catch {
+      case _: NoSuchFileException =>
+        // Equal to no other stamp, so that a value created from a missing file is never reused.
+        Stamp(FileTime.fromMillis(0), -1, new Object)
+    }
+
+  /** One compiler's hold on an entry, released when the compiler is closed. */
+  private final class Reference(entry: Entry) extends Closeable {
+    private[this] val released = new AtomicBoolean(false)
+    override def close(): Unit = if (released.compareAndSet(false, true)) cache.synchronized {
+      entry.references -= 1
+      if (entry.references == 0) {
+        if (isCurrent(entry) && deferCloseMs > 0) deferClose(entry)
+        else retire(entry)
       }
     }
-    val key = (k, paths)
+  }
 
-    cache.get(key) match {
-      case Some(e@Entry(k1, cachedStamps, cached)) =>
-        if (!checkStamps || cachedStamps == stamps) {
-          // Cache hit
-          val count = e.referenceCount.incrementAndGet()
-          assert(count > 0, (stamps, count))
-          closeableRegistry.registerCloseable(referenceCountDecrementer(e, (k1, paths)))
-          cached
-        } else {
-          // Cache miss: we found an entry but the underlying files have been modified
-          cached match {
-            case c: Closeable =>
-              if (e.referenceCount.get() == 0) {
-                c.close()
-              } else {
-                // TODO: What do do here? Maybe add to a list of closeables polled by a cleanup thread?
-              }
-            case x => throw new MatchError(x)
-          }
-          val value = create()
-          val entry = Entry(k, stamps, value)
-          cache.update(key, entry)
-          closeableRegistry.registerCloseable(referenceCountDecrementer(entry, key))
-          value
-        }
+  private def isCurrent(entry: Entry): Boolean = cache.get(entry.key).exists(_ eq entry)
+
+  /** Removes the entry from the cache, and closes its value unless a compiler is still using it. */
+  private def retire(entry: Entry): Unit = {
+    cancelDeferredClose(entry)
+    if (isCurrent(entry)) cache.remove(entry.key)
+    if (entry.references == 0) entry.value match {
+      case c: Closeable => try c.close() catch { case NonFatal(_) => }
       case _ =>
-        // Cache miss
-        val value = create()
-        val entry = Entry(k, stamps, value)
-        cache.update(key, entry)
-        closeableRegistry.registerCloseable(referenceCountDecrementer(entry, key))
-        value
     }
   }
 
-  def clear(): Unit = cache.synchronized {
-    // TODO support closing
-    // cache.valuesIterator.foreach(_.close())
-    cache.clear()
+  private def deferClose(entry: Entry): Unit = {
+    // A compiler may take and release the entry before the task runs, which cancels the task and schedules
+    // another. A task that had already started then finds that the entry no longer waits for it.
+    lazy val scheduled: ScheduledFuture[_] = closer.schedule(new Runnable {
+      override def run(): Unit = cache.synchronized {
+        if (entry.deferredClose eq scheduled) retire(entry)
+      }
+    }, deferCloseMs.toLong, TimeUnit.MILLISECONDS)
+    // Under the monitor of `cache`, so the task does not look at the entry before this assignment.
+    entry.deferredClose = scheduled
   }
+
+  private def cancelDeferredClose(entry: Entry): Unit =
+    if (entry.deferredClose != null) {
+      entry.deferredClose.cancel(false)
+      entry.deferredClose = null
+    }
 }
 
 object FileBasedCache {
-  // The tension here is that too long a delay could lead to an error (on Windows) with an inability
-  // to overwrite the JAR. To short a delay and the entry could be evicted before a subsequent
-  // sub-project compilation is able to get a cache hit. A more comprehensive solution would be to
-  // involve build tools in the policy: they could close entries with refcount of zero when that
-  // entry's JAR is about to be overwritten.
-  private val deferCloseMs = Integer.getInteger("scalac.filebasedcache.defer.close.ms", 1000)
-  private val timer: Option[Timer] = {
-    if (deferCloseMs > 0)
-      Some(new java.util.Timer(true))
-    else None
+  // How long an unreferenced value stays in the cache. Too long, and (on Windows) the JARs it holds
+  // open cannot be overwritten. Too short, and it is evicted before the next sub-project compilation
+  // can reuse it. A more comprehensive solution would involve build tools in the policy: they could
+  // ask for the eviction of an unreferenced value when one of its JARs is about to be overwritten.
+  private val deferCloseMs: Int = Integer.getInteger("scalac.filebasedcache.defer.close.ms", 1000)
+
+  // One thread that ends when it has been idle, so that it does not hold on to what it inherited from the thread
+  // that happened to close the first compiler: an `InheritableThreadLocal` such as the streams of `Console`.
+  // Its context class loader would be that thread's too.
+  private lazy val closer: ScheduledThreadPoolExecutor = {
+    val executor = new ScheduledThreadPoolExecutor(1, new ThreadFactory {
+      override def newThread(r: Runnable): Thread = {
+        val thread = new Thread(r, "scalac-filebasedcache-close")
+        thread.setDaemon(true)
+        thread.setContextClassLoader(null)
+        thread
+      }
+    })
+    executor.setKeepAliveTime(math.max(2L * deferCloseMs, 1000L), TimeUnit.MILLISECONDS)
+    executor.allowCoreThreadTimeOut(true)
+    executor.setRemoveOnCancelPolicy(true)
+    executor
   }
 }
