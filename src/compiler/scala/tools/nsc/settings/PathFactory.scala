@@ -12,7 +12,9 @@
 
 package scala.tools.nsc.settings
 
-import scala.reflect.io.{AbstractFile, PlainFile}
+import java.io.{File => JFile}
+
+import scala.reflect.io.{AbstractFile, File, PlainFile}
 
 /** Converts paths provided in compiler options (e.g elements of `-classpath` or the target directory of `-d`) to
  *  an `AbstractFile`. */
@@ -38,6 +40,6 @@ trait PathFactory {
 
 object DefaultPathFactory extends PathFactory {
   // Not through `Path.apply`, which looks at the file system to say what kind of path it is, as `getDirectory` then does again.
-  override def getDirectory(path: String): AbstractFile = AbstractFile.getDirectory(new scala.reflect.io.File(new java.io.File(path)))
+  override def getDirectory(path: String): AbstractFile = AbstractFile.getDirectory(new File(new JFile(path)))
   override def getFile(path: String): AbstractFile = new PlainFile(path)
 }

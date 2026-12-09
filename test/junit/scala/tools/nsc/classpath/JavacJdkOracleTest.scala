@@ -1,5 +1,7 @@
 package scala.tools.nsc.classpath
 
+import java.nio.file.Files
+
 import org.junit.Assert._
 import org.junit.{Assume, Before, Test}
 
@@ -9,7 +11,7 @@ import scala.tools.nsc.Settings
 class JavacJdkOracleTest {
   @Before def needsJava18(): Unit = Assume.assumeTrue("javac says which file a module was read from since Java 18", JavacJdkOracle.isSupported)
 
-  private lazy val emptyDir = java.nio.file.Files.createTempDirectory("javac-oracle").toString
+  private lazy val emptyDir = Files.createTempDirectory("javac-oracle").toString
 
   private def differences(args: String*): List[String] = {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
