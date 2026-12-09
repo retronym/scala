@@ -1,8 +1,9 @@
 package scala.tools.nsc.classpath
 
-import java.io.ByteArrayOutputStream
+import java.io.{ByteArrayOutputStream, File, OutputStream}
 import java.net.URI
 import java.nio.file.{Files, Path}
+import java.util.Collections
 import java.util.jar.{Attributes, JarEntry, JarOutputStream, Manifest}
 import javax.lang.model.element.{ExecutableElement, TypeElement}
 import javax.tools.{Diagnostic, DiagnosticListener, JavaFileObject, SimpleJavaFileObject, ToolProvider}
@@ -11,6 +12,7 @@ import com.sun.source.util.JavacTask
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.reflect.io.AbstractFile
 import scala.tools.asm.{ClassReader, ClassVisitor, MethodVisitor, Opcodes}
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.util.ClassPath
@@ -70,13 +72,13 @@ object JavacClassPathOracle {
   /** The compiler's view: each class as found by name, and as found by listing its package. They must agree. */
   def compilerView(classPath: Seq[Path], release: Option[String], classNames: Seq[String], configure: Settings => Unit = _ => ()): (View, View) = {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
-    settings.classpath.value = classPath.mkString(java.io.File.pathSeparator)
+    settings.classpath.value = classPath.mkString(File.pathSeparator)
     release.foreach(settings.release.value = _)
     configure(settings)
     val registry = new CloseableRegistry
     try {
       val cp: ClassPath = new PathResolver(settings, registry).result
-      def read(file: scala.reflect.io.AbstractFile) = methodsOf(file.toByteArray)
+      def read(file: AbstractFile) = methodsOf(file.toByteArray)
       val byName = classNames.flatMap(n => cp.findClassFile(n).map(f => n -> read(f))).toMap
       val listed = classNames.flatMap { n =>
         val (pkg, simple) = PackageNameUtils.separatePkgAndClassNames(n)
@@ -96,8 +98,8 @@ object JavacClassPathOracle {
     val listener = new DiagnosticListener[JavaFileObject] {
       def report(d: Diagnostic[_ <: JavaFileObject]): Unit = if (d.getKind == Diagnostic.Kind.ERROR) errors += d.getMessage(null)
     }
-    val options = release.toList.flatMap(List("--release", _)) ::: List("-classpath", classPath.mkString(java.io.File.pathSeparator), "-Xlint:-options", "-proc:none")
-    val task = ToolProvider.getSystemJavaCompiler.getTask(null, null, listener, options.asJava, null, java.util.Collections.singletonList(nothing)).asInstanceOf[JavacTask]
+    val options = release.toList.flatMap(List("--release", _)) ::: List("-classpath", classPath.mkString(File.pathSeparator), "-Xlint:-options", "-proc:none")
+    val task = ToolProvider.getSystemJavaCompiler.getTask(null, null, listener, options.asJava, null, Collections.singletonList(nothing)).asInstanceOf[JavacTask]
     task.analyze()
     assert(errors.isEmpty, errors.mkString("; "))
     val elements = task.getElements
@@ -109,5 +111,5 @@ object JavacClassPathOracle {
     }.toMap
   }
 
-  def bytes(write: java.io.OutputStream => Unit): Array[Byte] = { val b = new ByteArrayOutputStream; write(b); b.toByteArray }
+  def bytes(write: OutputStream => Unit): Array[Byte] = { val b = new ByteArrayOutputStream; write(b); b.toByteArray }
 }
