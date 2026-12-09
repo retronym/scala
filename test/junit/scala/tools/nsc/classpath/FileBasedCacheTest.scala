@@ -2,6 +2,7 @@ package scala.tools.nsc
 package classpath
 
 import java.io.Closeable
+import java.net.{URL, URLClassLoader}
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.FileTime
 
@@ -96,7 +97,7 @@ class FileBasedCacheTest {
   @Test def aClassPathThatIsNotOfFilesIsNotCached(): Unit = {
     val cache = new FileBasedCache[Unit, Value]
     // As `VirtualDirectoryClassPath.asURLs` has it.
-    val virtual = new java.net.URL("file://_VIRTUAL_/out")
+    val virtual = new URL("file://_VIRTUAL_/out")
     for (checkStamps <- List(true, false))
       assertTrue(cache.checkCacheability(virtual :: Nil, checkStamps, disableCache = false).isLeft)
   }
@@ -108,7 +109,7 @@ class FileBasedCacheTest {
     val value = cache.getOrCreate((), f :: Nil, () => new Value, registry, checkStamps = true)
     val thread = Thread.currentThread
     val saved = thread.getContextClassLoader
-    thread.setContextClassLoader(new java.net.URLClassLoader(Array(), saved))
+    thread.setContextClassLoader(new URLClassLoader(Array(), saved))
     try registry.close() finally thread.setContextClassLoader(saved)
     assertEquals(Some(null), closer.map(_.getContextClassLoader))
     Thread.sleep(pastDeferredClose)

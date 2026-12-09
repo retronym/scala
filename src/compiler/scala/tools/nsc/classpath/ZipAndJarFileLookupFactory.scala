@@ -14,7 +14,7 @@ package scala.tools.nsc.classpath
 
 import java.io.{Closeable, File}
 import java.net.URL
-import java.nio.file.Files
+import java.nio.file.{Files, NoSuchFileException}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
 import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -263,7 +263,7 @@ final class FileBasedCache[K, T] {
       val fileKey = attrs.fileKey()
       Stamp(attrs.lastModifiedTime(), attrs.size(), if (fileKey == null) NoFileKey else fileKey)
     } catch {
-      case _: java.nio.file.NoSuchFileException =>
+      case _: NoSuchFileException =>
         // Equal to no other stamp, so that a value created from a missing file is never reused.
         Stamp(FileTime.fromMillis(0), -1, new Object)
     }
