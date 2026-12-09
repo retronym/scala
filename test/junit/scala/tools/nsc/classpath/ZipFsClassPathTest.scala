@@ -15,7 +15,7 @@ import scala.tools.nsc.reporters.StoreReporter
 import scala.tools.nsc.{CloseableRegistry, Global, Settings}
 
 class ZipFsClassPathTest {
-  @Before def needsAZipFileSystemWithReleases(): Unit = assumeTrue(ZipFsClassPath.isSupported)
+  @Before def needsAZipFileSystemThatReadsWithoutALock(): Unit = assumeTrue(ZipFsClassPath.isSupported)
 
   private def libraryJar: File = {
     val url = classOf[Option[_]].getProtectionDomain.getCodeSource.getLocation
@@ -85,11 +85,15 @@ class ZipFsClassPathTest {
       assertTrue(cp.hasPackage(PackageName("p.q")))
       assertFalse(cp.hasPackage(PackageName("p.r")))
       assertEquals(None, cp.findClassFile("p.q"))
+      val b = cp.findClassFile("p.B").get
+      assertEquals("Zinc asks a class file for its JAR", Some(file.toFile), b.underlyingSource.map(_.file))
+      assertTrue(b.getClass.getName, b.isInstanceOf[scala.reflect.io.ZipArchive#Entry])
+      assertEquals("p/B.class", b.path)
     } finally registry.close()
   }
 
   @Test def aClassIsReadAfterClose(): Unit = {
-    val file = jar(multiRelease = false, "p/A.class" -> "content")
+    val file = jar(multiRelease = false, "p/A.class" -> "content", "q/B.class" -> "later")
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     settings.YclasspathZipfs.value = true
     settings.YdisableFlatCpCaching.value = true
@@ -99,6 +103,9 @@ class ZipFsClassPathTest {
     registry.close()
     assertEquals("content", text(a))
     assertEquals(Some(7), a.sizeOption)
+    assertEquals("a package that is first listed after close", List("later"), cp.classes(PackageName("q")).map(c => text(c.file)))
+    assertTrue(cp.hasPackage(PackageName("q")))
+    assertEquals(Some("later"), cp.findClassFile("q.B").map(text))
     assertTrue("the file system that was reopened for the read is closed again", Files.deleteIfExists(file))
   }
 

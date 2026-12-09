@@ -31,6 +31,7 @@ object JarIndexDifferential {
     try {
       def classPath(index: Boolean): ClassPath = {
         val settings = new Settings
+        settings.YclasspathZipfs.value = false
         if (index) configure(settings)
         ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar), settings, registry)
       }
