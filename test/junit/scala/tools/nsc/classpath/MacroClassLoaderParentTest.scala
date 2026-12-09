@@ -82,4 +82,37 @@ class MacroClassLoaderParentTest {
       assertSame(loader2, global2.findMacroClassLoader().getParent)
     } finally { global1.close(); global2.close(); Files.delete(macros) }
   }
+
+  // Zinc can make a new class loader for the bridge on each compile.
+  @Test def bridgesInDifferentClassLoadersShareAMacroClassLoader(): Unit = {
+    val macros = jarOf(Files.createTempDirectory("empty"), Files.createTempFile("macros", ".jar"))
+    val bridge = "scala.tools.xsbt."
+    def bridgeCompiler(): Global = {
+      val compilerLoader = classOf[Global].getClassLoader
+      val loader = new ClassLoader(compilerLoader) {
+        override def loadClass(name: String, resolve: Boolean): Class[_] = getClassLoadingLock(name).synchronized {
+          if (!name.startsWith(bridge)) super.loadClass(name, resolve)
+          else Option(findLoadedClass(name)).getOrElse {
+            val in = compilerLoader.getResourceAsStream(name.replace('.', '/') + ".class")
+            if (in == null) throw new ClassNotFoundException(name)
+            val bytes = try in.readAllBytes() finally in.close()
+            defineClass(name, bytes, 0, bytes.length)
+          }
+        }
+      }
+      val s = settings(s"-Ymacro-classpath:$macros", "-Ycache-macro-class-loader:last-modified")
+      val reporter = loader.loadClass(bridge + "DelegatingReporter").getDeclaredConstructors.head
+      reporter.setAccessible(true)
+      val compiler = loader.loadClass(bridge + "ZincCompiler").getDeclaredConstructors.head
+      compiler.setAccessible(true)
+      val global = compiler.newInstance(s, reporter.newInstance(s, null).asInstanceOf[AnyRef], null).asInstanceOf[Global]
+      assertSame(loader, global.getClass.getClassLoader)
+      global
+    }
+    val global1 = bridgeCompiler()
+    val global2 = bridgeCompiler()
+    try {
+      assertSame(global1.findMacroClassLoader(), global2.findMacroClassLoader())
+    } finally { global1.close(); global2.close(); Files.delete(macros) }
+  }
 }
