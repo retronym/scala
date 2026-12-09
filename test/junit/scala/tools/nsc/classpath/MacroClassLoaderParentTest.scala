@@ -103,7 +103,7 @@ class MacroClassLoaderParentTest {
       val s = settings(s"-Ymacro-classpath:$macros", "-Ycache-macro-class-loader:last-modified")
       val reporter = loader.loadClass(bridge + "DelegatingReporter").getDeclaredConstructors.head
       reporter.setAccessible(true)
-      val compiler = loader.loadClass(bridge + "ZincCompiler").getDeclaredConstructors.head
+      val compiler = loader.loadClass(bridge + "ZincCompiler").getDeclaredConstructors.find(_.getParameterCount == 3).get
       compiler.setAccessible(true)
       val global = compiler.newInstance(s, reporter.newInstance(s, null).asInstanceOf[AnyRef], null).asInstanceOf[Global]
       assertSame(loader, global.getClass.getClassLoader)
