@@ -1,9 +1,9 @@
 package scala.tools.nsc
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, InputStream}
-import java.net.URLClassLoader
+import java.net.{URL, URLClassLoader}
 import java.nio.file.{Files, Path}
-import java.util.jar.{JarEntry, JarOutputStream, Manifest}
+import java.util.jar.{Attributes, JarEntry, JarOutputStream, Manifest}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.{AbstractFile, FileZipArchive}
@@ -108,7 +108,7 @@ class FileProviderTest {
     val archive = new InMemoryArchive(lib)
     val classes = archive.load(Some("11"))
     assertSame("not being multi-release, it reads the same under every release", classes, archive.load(None))
-    new java.net.URL(archive.classLoaderURL, "lib/Lib.class").openStream().close()
+    new URL(archive.classLoaderURL, "lib/Lib.class").openStream().close()
     assertNotNull(archive.lookupName("lib", directory = true))
     assertEquals(1, lib.opened)
 
@@ -271,8 +271,8 @@ class FileProviderTest {
   @Test def multiReleaseJarInMemoryReadsLikeOneOnDisk(): Unit = withTempDir { dir =>
     val bytes = new ByteArrayOutputStream
     val manifest = new Manifest
-    manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
-    manifest.getMainAttributes.put(new java.util.jar.Attributes.Name("Multi-Release"), "true")
+    manifest.getMainAttributes.put(Attributes.Name.MANIFEST_VERSION, "1.0")
+    manifest.getMainAttributes.put(new Attributes.Name("Multi-Release"), "true")
     val jar = new JarOutputStream(bytes, manifest)
     for ((name, content) <- List("a.txt" -> "base", "META-INF/versions/9/a.txt" -> "nine", "META-INF/versions/9/b.txt" -> "nine", "META-INF/versions/99/a.txt" -> "future")) {
       jar.putNextEntry(new JarEntry(name))

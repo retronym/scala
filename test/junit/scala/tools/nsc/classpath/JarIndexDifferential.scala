@@ -2,6 +2,7 @@ package scala.tools.nsc.classpath
 
 import java.io.File
 import java.nio.file.{Files, Path}
+import java.util.Arrays
 
 import scala.reflect.io.AbstractFile
 import scala.tools.nsc.{CloseableRegistry, Settings}
@@ -55,7 +56,7 @@ object JarIndexDifferential {
           same(s"findClassFile $className", byName._1.map(_.name), byName._2.map(_.name))
           same(s"findClass $className", plain.findClass(className).map(_.name), indexed.findClass(className).map(_.name))
           same(s"size of $className", e.file.sizeOption, a.file.sizeOption)
-          if (compared % readEvery == 0 && !java.util.Arrays.equals(e.file.toByteArray, a.file.toByteArray)) out += s"bytes of $className"
+          if (compared % readEvery == 0 && !Arrays.equals(e.file.toByteArray, a.file.toByteArray)) out += s"bytes of $className"
         }
         same(s"a class that is not in $name", plain.findClassFile(name + ".NoSuchClass$$").isDefined, indexed.findClassFile(name + ".NoSuchClass$$").isDefined)
       }
