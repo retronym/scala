@@ -19,7 +19,7 @@ import java.net.URL
 import java.io.{ByteArrayInputStream, FilterInputStream, IOException, InputStream}
 import java.io.{File => JFile}
 import java.util.zip.{ZipEntry, ZipFile, ZipInputStream}
-import java.util.jar.Manifest
+import java.util.jar.{JarFile, Manifest}
 
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -191,7 +191,7 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
   }
 
   private[this] def isMultiRelease(zipFile: ZipFile): Boolean = {
-    val entry = zipFile.getEntry(java.util.jar.JarFile.MANIFEST_NAME)
+    val entry = zipFile.getEntry(JarFile.MANIFEST_NAME)
     entry != null && {
       val in = zipFile.getInputStream(entry)
       try "true".equalsIgnoreCase(new Manifest(in).getMainAttributes.getValue("Multi-Release"))

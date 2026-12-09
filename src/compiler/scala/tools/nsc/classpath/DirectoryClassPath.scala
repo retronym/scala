@@ -269,7 +269,7 @@ final class JrtClassPath private[classpath] (fs: FileSystem, closeFS: Boolean, r
       val (inPackage, _) = separatePkgAndClassNames(className)
       packageToModuleBases.getOrElse(inPackage, Nil).iterator.flatMap { x =>
         val file = x.resolve(className.replace('.', '/') + ".class")
-        if (reading(file, reopen)(Files.exists(_))) new scala.reflect.io.PlainNioFile(file, reopen) :: Nil else Nil
+        if (reading(file, reopen)(Files.exists(_))) new PlainNioFile(file, reopen) :: Nil else Nil
       }.take(1).toList.headOption
     }
   }
@@ -338,7 +338,7 @@ final class CtSymClassPath(ctSym: java.nio.file.Path, release: Int) extends Clas
       val (inPackage, classSimpleName) = separatePkgAndClassNames(className)
       packageIndex.getOrElse(inPackage, Nil).iterator.flatMap { p =>
         val file = p.resolve(classSimpleName + ".sig")
-        if (reading(file, reopen)(Files.exists(_))) new scala.reflect.io.PlainNioFile(file, reopen) :: Nil else Nil
+        if (reading(file, reopen)(Files.exists(_))) new PlainNioFile(file, reopen) :: Nil else Nil
       }.take(1).toList.headOption
     }
   }

@@ -14,8 +14,9 @@ package scala
 package reflect
 package io
 
+import java.io.{ByteArrayInputStream, InputStream}
 import java.nio.ByteBuffer
-import java.nio.file.StandardOpenOption
+import java.nio.file.{FileSystem, StandardOpenOption}
 import java.util
 
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
@@ -119,7 +120,7 @@ class PlainFile(val givenPath: Path) extends AbstractFile {
     new PlainFile(givenPath / name)
 }
 
-final class PlainNioFile private[scala] (val nioPath: java.nio.file.Path, reopen: () => java.nio.file.FileSystem) extends AbstractFile {
+final class PlainNioFile private[scala] (val nioPath: java.nio.file.Path, reopen: () => FileSystem) extends AbstractFile {
   import java.nio.file._
 
   def this(nioPath: java.nio.file.Path) = this(nioPath, null)
@@ -179,8 +180,8 @@ final class PlainNioFile private[scala] (val nioPath: java.nio.file.Path, reopen
   def absolute = new PlainNioFile(nioPath.toAbsolutePath)
 
   override def container: AbstractFile = new PlainNioFile(nioPath.getParent)
-  override def input: java.io.InputStream =
-    if (closed) new java.io.ByteArrayInputStream(readReopened()) else Files.newInputStream(nioPath)
+  override def input: InputStream =
+    if (closed) new ByteArrayInputStream(readReopened()) else Files.newInputStream(nioPath)
   override def output = Files.newOutputStream(nioPath)
   // The result type stays `Some[Int]` for binary compatibility, so a closed file is read to learn its size.
   override def sizeOption = Some(if (closed) readReopened().length else Files.size(nioPath).toInt)
