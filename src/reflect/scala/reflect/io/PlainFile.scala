@@ -119,8 +119,18 @@ class PlainFile(val givenPath: Path) extends AbstractFile {
     new PlainFile(givenPath / name)
 }
 
-final class PlainNioFile(val nioPath: java.nio.file.Path) extends AbstractFile {
+final class PlainNioFile private[scala] (val nioPath: java.nio.file.Path, reopen: () => java.nio.file.FileSystem) extends AbstractFile {
   import java.nio.file._
+
+  def this(nioPath: java.nio.file.Path) = this(nioPath, null)
+
+  // A file of `ct.sym` or of the image of a `-system` JDK is read when its symbol is completed, which can be after
+  // the compiler that opened the file system has closed it. `reopen` opens that file system again for one read.
+  private def closed = reopen != null && !nioPath.getFileSystem.isOpen
+  private def readReopened(): Array[Byte] = {
+    val fs = reopen()
+    try Files.readAllBytes(fs.getPath(nioPath.toString)) finally fs.close()
+  }
 
   assert(nioPath ne null)
 
@@ -169,9 +179,12 @@ final class PlainNioFile(val nioPath: java.nio.file.Path) extends AbstractFile {
   def absolute = new PlainNioFile(nioPath.toAbsolutePath)
 
   override def container: AbstractFile = new PlainNioFile(nioPath.getParent)
-  override def input = Files.newInputStream(nioPath)
+  override def input: java.io.InputStream =
+    if (closed) new java.io.ByteArrayInputStream(readReopened()) else Files.newInputStream(nioPath)
   override def output = Files.newOutputStream(nioPath)
-  override def sizeOption = Some(Files.size(nioPath).toInt)
+  // The result type stays `Some[Int]` for binary compatibility, so a closed file is read to learn its size.
+  override def sizeOption = Some(if (closed) readReopened().length else Files.size(nioPath).toInt)
+  override def toByteArray: Array[Byte] = if (closed) readReopened() else super.toByteArray
   override def hashCode(): Int = fpath.hashCode()
   override def equals(that: Any): Boolean = that match {
     case x: PlainNioFile => fpath == x.fpath

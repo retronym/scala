@@ -141,15 +141,15 @@ object JrtClassPath {
   private val jrtClassPathCache = new FileBasedCache[Option[String], JrtClassPath]()
   private val ctSymClassPathCache = new FileBasedCache[String, CtSymClassPath]()
 
-  // The file systems of `ct.sym` and of the run-time image of a `-system` JDK stay open for the life of the JVM.
-  // A class is read from them when its symbol is completed, which can be after its compiler was closed, and a
-  // file of a closed file system cannot be read by opening the file system again, as an entry of a JAR can.
-  private val jdkFileSystems = new java.util.HashMap[String, FileSystem]()
-  private def jdkFileSystem(key: String, open: => FileSystem): FileSystem = jdkFileSystems.synchronized {
-    var fs = jdkFileSystems.get(key)
-    if (fs == null || !fs.isOpen) { fs = open; jdkFileSystems.put(key, fs) }
-    fs
-  }
+  /** Applies `f` to `path`, or to the same path of a file system from `reopen` if the file system of `path` is closed.
+   *  A symbol can be completed after its compiler is closed, as it can for a class of a JAR. */
+  private[classpath] def reading[T](path: Path, reopen: () => FileSystem)(f: Path => T): T =
+    // A closed zip file system fails some reads with a NullPointerException, so ask before reading.
+    if (reopen == null || path.getFileSystem.isOpen) f(path)
+    else {
+      val fs = reopen()
+      try f(fs.getPath(path.toString)) finally fs.close()
+    }
   def apply(release: Option[String], systemPath: Option[String], unsafe: Option[List[String]], closeableRegistry: CloseableRegistry): List[ClassPath] =
     if (!isJavaAtLeast("9")) Nil
     else {
@@ -181,7 +181,7 @@ object JrtClassPath {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
       else {
-        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(jdkFileSystem(ctSym.toString, FileSystems.newFileSystem(ctSym, null: ClassLoader)), ctSym, v.toInt), closeableRegistry, checkStamps = true)
+        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(ctSym, v.toInt), closeableRegistry, checkStamps = true)
         List(classPath)
       }
     } catch {
@@ -190,11 +190,13 @@ object JrtClassPath {
   private def createJrt(systemPath: Option[String], closeableRegistry: CloseableRegistry): List[JrtClassPath] =
     try {
       val classPath = jrtClassPathCache.getOrCreate(systemPath, Nil, () => {
-        val fs = systemPath match {
-          case Some(javaHome) => jdkFileSystem("jrt:" + javaHome, FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome)))
-          case None => FileSystems.getFileSystem(URI.create("jrt:/"))
+        systemPath match {
+          case Some(javaHome) =>
+            val open = () => FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome))
+            new JrtClassPath(open(), closeFS = true, open)
+          case None =>
+            new JrtClassPath(FileSystems.getFileSystem(URI.create("jrt:/")), closeFS = false)
         }
-        new JrtClassPath(fs, closeFS = false)
       }, closeableRegistry, checkStamps = false)
       List(classPath)
     } catch {
@@ -223,7 +225,9 @@ final class FilteringJrtClassPath(delegate: JrtClassPath, allowed: String*) exte
   *
   * The implementation assumes that no classes exist in the empty package.
   */
-final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath with NoSourcePaths with Closeable {
+final class JrtClassPath private[classpath] (fs: FileSystem, closeFS: Boolean, reopen: () => FileSystem) extends ClassPath with NoSourcePaths with Closeable {
+  def this(fs: FileSystem, closeFS: Boolean) = this(fs, closeFS, null)
+  import JrtClassPath.reading
   type F = Path
   private val dir: Path = fs.getPath("/packages")
 
@@ -245,8 +249,8 @@ final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath wit
     if (inPackage.isRoot) Nil
     else {
       packageToModuleBases.getOrElse(inPackage.dottedString, Nil).flatMap(x =>
-        Files.list(x.resolve(inPackage.dirPathTrailingSlash)).iterator.asScala.filter(_.getFileName.toString.endsWith(".class"))).map(x =>
-        ClassFileEntryImpl(new PlainNioFile(x))).toVector
+        reading(x.resolve(inPackage.dirPathTrailingSlash), reopen)(Files.list(_).iterator.asScala.filter(_.getFileName.toString.endsWith(".class")).toList)).map(x =>
+        ClassFileEntryImpl(new PlainNioFile(x, reopen))).toVector
     }
   }
 
@@ -265,7 +269,7 @@ final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath wit
       val (inPackage, _) = separatePkgAndClassNames(className)
       packageToModuleBases.getOrElse(inPackage, Nil).iterator.flatMap { x =>
         val file = x.resolve(className.replace('.', '/') + ".class")
-        if (Files.exists(file)) new scala.reflect.io.PlainNioFile(file) :: Nil else Nil
+        if (reading(file, reopen)(Files.exists(_))) new scala.reflect.io.PlainNioFile(file, reopen) :: Nil else Nil
       }.take(1).toList.headOption
     }
   }
@@ -277,13 +281,12 @@ final class JrtClassPath(fs: FileSystem, closeFS: Boolean) extends ClassPath wit
 /**
   * Implementation `ClassPath` based on the \$JAVA_HOME/lib/ct.sym backing https://openjdk.java.net/jeps/247
   */
-final class CtSymClassPath private[classpath] (sharedFileSystem: FileSystem, ctSym: java.nio.file.Path, release: Int) extends ClassPath with NoSourcePaths with Closeable {
+final class CtSymClassPath(ctSym: java.nio.file.Path, release: Int) extends ClassPath with NoSourcePaths with Closeable {
   import java.nio.file.Path, java.nio.file._
+  import JrtClassPath.reading
 
-  /** A class path that has a file system of its own, closed with it. */
-  def this(ctSym: java.nio.file.Path, release: Int) = this(null, ctSym, release)
-
-  private val fileSystem: FileSystem = if (sharedFileSystem != null) sharedFileSystem else FileSystems.newFileSystem(ctSym, null: ClassLoader)
+  private val reopen = () => FileSystems.newFileSystem(ctSym, null: ClassLoader)
+  private val fileSystem: FileSystem = reopen()
   private val root: Path = fileSystem.getRootDirectories.iterator.next
   private val roots = Files.newDirectoryStream(root).iterator.asScala.toList
 
@@ -317,8 +320,8 @@ final class CtSymClassPath private[classpath] (sharedFileSystem: FileSystem, ctS
     if (inPackage.isRoot) Nil
     else {
       val sigFiles = packageIndex.getOrElse(inPackage.dottedString, Nil).iterator.flatMap(p =>
-        Files.list(p).iterator.asScala.filter(_.getFileName.toString.endsWith(".sig")))
-      sigFiles.map(f => ClassFileEntryImpl(new PlainNioFile(f))).toVector
+        reading(p, reopen)(Files.list(_).iterator.asScala.filter(_.getFileName.toString.endsWith(".sig")).toList))
+      sigFiles.map(f => ClassFileEntryImpl(new PlainNioFile(f, reopen))).toVector
     }
   }
 
@@ -328,14 +331,14 @@ final class CtSymClassPath private[classpath] (sharedFileSystem: FileSystem, ctS
 
   def asURLs: Seq[URL] = Nil
   def asClassPathStrings: Seq[String] = Nil
-  override def close(): Unit = if (sharedFileSystem == null) fileSystem.close()
+  override def close(): Unit = fileSystem.close()
   def findClassFile(className: String): Option[AbstractFile] = {
     if (!className.contains(".")) None
     else {
       val (inPackage, classSimpleName) = separatePkgAndClassNames(className)
       packageIndex.getOrElse(inPackage, Nil).iterator.flatMap { p =>
         val file = p.resolve(classSimpleName + ".sig")
-        if (Files.exists(file)) new scala.reflect.io.PlainNioFile(file) :: Nil else Nil
+        if (reading(file, reopen)(Files.exists(_))) new scala.reflect.io.PlainNioFile(file, reopen) :: Nil else Nil
       }.take(1).toList.headOption
     }
   }
