@@ -12,7 +12,7 @@
 
 package scala.tools.nsc.classpath
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, FileNotFoundException, InputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, FileNotFoundException, InputStream, OutputStream}
 import java.net.{URI, URL, URLConnection, URLStreamHandler}
 import java.util.jar.{Attributes, Manifest}
 import java.util.zip.ZipInputStream
@@ -102,14 +102,14 @@ final class InMemoryArchive(val inputFile: InputFile) extends AbstractFile {
   def path: String = inputFile.id
   def absolute: AbstractFile = this
   def container: AbstractFile = unsupported()
-  def file: java.io.File = null
+  def file: File = null
   def create(): Unit = unsupported()
   def delete(): Unit = unsupported()
   def isDirectory: Boolean = true
   override def isVirtual: Boolean = true
   def lastModified: Long = 0
   def input: InputStream = inputFile.open()
-  def output: java.io.OutputStream = unsupported()
+  def output: OutputStream = unsupported()
   def iterator: Iterator[AbstractFile] = unversioned.iterator
   def lookupName(name: String, directory: Boolean): AbstractFile = unversioned.lookupName(name, directory)
   def lookupNameUnchecked(name: String, directory: Boolean): AbstractFile = unsupported()

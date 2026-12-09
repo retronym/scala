@@ -18,7 +18,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.reflect.io.{AbstractFile, FileZipArchive, ManifestResources}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
-import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, FileProviderPathFactory, InputFile, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DefaultCacheManager, DiskFile, FileProviderPathFactory, InputFile, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
 
@@ -49,7 +49,7 @@ sealed trait ZipAndJarFileLookupFactory {
   // An archive that `AbstractFile.getDirectory` made was a JAR on disk when it looked. Its version is read next, so
   // one that has gone since is found then, without a further look at the file system here.
   protected def isJarOnDisk(zipFile: AbstractFile): Boolean = zipFile match {
-    case _: scala.reflect.io.FileZipArchive => true
+    case _: FileZipArchive => true
     case _                                  => Jar.isJarOrZip(zipFile.file)
   }
 
@@ -80,7 +80,7 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
       val packed = pack.isDefined
       // `DefaultCacheManager` reads the version of the JAR just before it creates the entry for that version.
       def attributes = input match {
-        case disk: DiskFile if caching && closeableRegistry.cacheManager.isInstanceOf[scala.tools.nsc.DefaultCacheManager] => disk.takeAttributesOfVersion()
+        case disk: DiskFile if caching && closeableRegistry.cacheManager.isInstanceOf[DefaultCacheManager] => disk.takeAttributesOfVersion()
         case _ => null
       }
       // A build tool that names the content of a JAR, by a hash of it or by a name that is never reused, has said what an index is of.

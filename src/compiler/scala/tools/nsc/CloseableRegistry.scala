@@ -13,6 +13,7 @@
 package scala.tools.nsc
 
 import java.io.Closeable
+import java.nio.file.Path
 
 import scala.util.control.NonFatal
 
@@ -37,10 +38,10 @@ final class CloseableRegistry(val cacheManager: CacheManager) extends Closeable 
   }
 
   // The pack of JAR indexes that this registry holds a lease on, with its directory.
-  private[this] var jarIndexPack: (java.nio.file.Path, classpath.JarIndexPack) = null
+  private[this] var jarIndexPack: (Path, classpath.JarIndexPack) = null
 
   /** The pack of the JAR indexes of a directory, leased once however many JARs are read through it. */
-  private[nsc] def jarIndexPack(directory: java.nio.file.Path): classpath.JarIndexPack = synchronized {
+  private[nsc] def jarIndexPack(directory: Path): classpath.JarIndexPack = synchronized {
     if (jarIndexPack == null || jarIndexPack._1 != directory)
       jarIndexPack = (directory, acquire(CacheManager.JarIndexPack, classpath.CacheKey(directory), Nil)(classpath.JarIndexPack.open(directory)))
     jarIndexPack._2

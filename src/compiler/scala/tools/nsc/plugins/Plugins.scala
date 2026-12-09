@@ -13,6 +13,7 @@
 package scala.tools.nsc
 package plugins
 
+import java.io.Closeable
 import java.net.URL
 import java.util
 
@@ -20,7 +21,7 @@ import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.Path
 import scala.tools.nsc.Reporting.WarningCategory
 import scala.reflect.io.AbstractFile
-import scala.tools.nsc.classpath.{CacheKey, InMemoryArchive}
+import scala.tools.nsc.classpath.{AggregateClassPath, CacheKey, IndexedClassLoader, InMemoryArchive, JarIndexClassPath}
 import scala.tools.nsc.util.ClassPath
 import scala.tools.util.PathResolver.Defaults
 
@@ -235,23 +236,23 @@ trait Plugins { global: Global =>
       if (settings.YmacroClasspath.isSetByUser) None
       else {
         def flatten(cp: ClassPath): Seq[ClassPath] = cp match {
-          case scala.tools.nsc.classpath.AggregateClassPath(entries) => entries.flatMap(flatten)
+          case AggregateClassPath(entries) => entries.flatMap(flatten)
           case entry                                                 => entry :: Nil
         }
         val entries = flatten(global.classPath)
-        if (!entries.exists(_.isInstanceOf[scala.tools.nsc.classpath.JarIndexClassPath])) None
+        if (!entries.exists(_.isInstanceOf[JarIndexClassPath])) None
         else Some(entries.iterator.flatMap {
-          case indexed: scala.tools.nsc.classpath.JarIndexClassPath => indexed.indexForClassLoader match {
+          case indexed: JarIndexClassPath => indexed.indexForClassLoader match {
             case Some(index) => index :: Nil
             case None        => indexed.asURLs
           }
           case entry                                                => entry.asURLs.filterNot(_.getProtocol == "jrt")
         }.toArray[AnyRef])
       }
-    def newLoader: () => ClassLoader with java.io.Closeable = () => {
+    def newLoader: () => ClassLoader with Closeable = () => {
       analyzer.macroLogVerbose("macro classloader: initializing from -cp: %s".format(classpath))
       indexedEntries match {
-        case Some(entries) => new scala.tools.nsc.classpath.IndexedClassLoader(entries, parent)
+        case Some(entries) => new IndexedClassLoader(entries, parent)
         case None          => ScalaClassLoader.fromURLs(classpath, parent)
       }
     }

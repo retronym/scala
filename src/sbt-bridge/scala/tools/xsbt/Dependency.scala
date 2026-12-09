@@ -15,13 +15,14 @@
 package scala.tools
 package xsbt
 
-import java.nio.file.Path
+import java.nio.file.{Path, Paths}
 import xsbti.{ AnalysisCallback4, ClassRef, VirtualFile }
 import xsbti.api.DependencyContext
 import DependencyContext._
 
 import scala.tools.nsc.io.{ PlainFile, ZipArchive }
 import scala.tools.nsc.Phase
+import scala.tools.nsc.classpath.InMemoryArchive
 
 import java.util.{ HashSet => JavaSet }
 import java.util.{ HashMap => JavaMap }
@@ -166,9 +167,9 @@ final class Dependency(val global: CallbackGlobal) extends LocateClassFile with 
               if (!ignore)
                 binaryDependency(zip.file.toPath, binaryClassName)
             }
-          case entry: scala.tools.nsc.classpath.InMemoryArchive.Entry =>
+          case entry: InMemoryArchive.Entry =>
             // The dependency comes from a JAR that Zinc holds in memory, known to it by this path
-            binaryDependency(java.nio.file.Paths.get(entry.archive.path), binaryClassName)
+            binaryDependency(Paths.get(entry.archive.path), binaryClassName)
           case pf: ZincCompat.PlainNioFile =>
             // The dependency comes from a class file
             binaryDependency(ZincCompat.unwrapPlainNioFile(pf), binaryClassName)

@@ -1,12 +1,17 @@
 package scala.tools.nsc.classpath
 
-import java.io.File
-import java.nio.file.Files
+import java.io.{File, FileOutputStream}
+import java.nio.file.{Files, Path, StandardOpenOption}
+import java.util.Arrays
+import java.util.jar.JarOutputStream
+import java.util.zip.ZipEntry
 
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.tools.nsc.{CloseableRegistry, Settings}
+import scala.reflect.io.AbstractFile
+import scala.tools.nsc.reporters.StoreReporter
+import scala.tools.nsc.{CloseableRegistry, DefaultCacheManager, Global, Settings}
 import scala.tools.nsc.util.ClassPath
 
 class JarIndexClassPathTest {
@@ -17,10 +22,10 @@ class JarIndexClassPathTest {
     else {
       // The build's tests run from class directories: pack one into a JAR.
       val jar = Files.createTempFile("library", ".jar").toFile
-      val out = new java.util.jar.JarOutputStream(new java.io.FileOutputStream(jar))
+      val out = new JarOutputStream(new FileOutputStream(jar))
       val root = file.toPath
       try Files.walk(root).filter(Files.isRegularFile(_)).forEach { p =>
-        out.putNextEntry(new java.util.zip.ZipEntry(root.relativize(p).toString.replace(File.separatorChar, '/')))
+        out.putNextEntry(new ZipEntry(root.relativize(p).toString.replace(File.separatorChar, '/')))
         Files.copy(p, out)
         out.closeEntry()
       } finally out.close()
@@ -41,7 +46,7 @@ class JarIndexClassPathTest {
       def classPath(index: Boolean): ClassPath = {
         val settings = new Settings
         if (index) settings.YjarIndex.value = dir.toString
-        ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar), settings, registry)
+        ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar), settings, registry)
       }
       val plain = classPath(index = false)
       val indexed = classPath(index = true)
@@ -66,12 +71,12 @@ class JarIndexClassPathTest {
   @Test def theCacheManagerSuppliesTheDirectory(): Unit = {
     val jar = libraryJar
     val dir = Files.createTempDirectory("jar-index")
-    val manager = new scala.tools.nsc.DefaultCacheManager(-1) {
-      override def jarIndexDirectory: Option[java.nio.file.Path] = Some(dir)
+    val manager = new DefaultCacheManager(-1) {
+      override def jarIndexDirectory: Option[Path] = Some(dir)
     }
     val registry = new CloseableRegistry(manager)
     try {
-      val classPath = ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar), new Settings, registry)
+      val classPath = ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar), new Settings, registry)
       assertTrue(classPath.toString, classPath.isInstanceOf[JarIndexClassPath])
       assertTrue(Files.list(dir).count() == 1)
     } finally { registry.close(); manager.close() }
@@ -79,9 +84,9 @@ class JarIndexClassPathTest {
 
   @Test def lookupByNameAgreesWithListing(): Unit = {
     val jar = Files.createTempFile("names", ".jar")
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    val out = new JarOutputStream(Files.newOutputStream(jar))
     try List("p/A.class", "p/\u00dcn\u00ef.class", "p/B.class", "p/B.tasty", "p/notes.txt", "q/C.class").foreach { name =>
-      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.putNextEntry(new ZipEntry(name))
       out.closeEntry()
     } finally out.close()
     val dir = Files.createTempDirectory("jar-index")
@@ -112,14 +117,14 @@ class JarIndexClassPathTest {
       assertTrue(cp.findClassFile("p.\u00dcn\u00ef").isDefined)
       assertTrue(cp.findClassFile("p.B").isDefined)
       assertTrue(cp.findClassFile("p.C").isEmpty)
-      assertEquals("q/C.class", cp.findClassFile("q.C").get.path.replace(java.io.File.separatorChar, '/').split("!?/").takeRight(2).mkString("/"))
+      assertEquals("q/C.class", cp.findClassFile("q.C").get.path.replace(File.separatorChar, '/').split("!?/").takeRight(2).mkString("/"))
     } finally cp.close()
   }
 
-  private def jarOf(names: String*): java.nio.file.Path = {
+  private def jarOf(names: String*): Path = {
     val jar = Files.createTempFile("packed", ".jar")
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
-    try names.foreach { name => out.putNextEntry(new java.util.zip.ZipEntry(name)); out.closeEntry() } finally out.close()
+    val out = new JarOutputStream(Files.newOutputStream(jar))
+    try names.foreach { name => out.putNextEntry(new ZipEntry(name)); out.closeEntry() } finally out.close()
     jar
   }
 
@@ -139,7 +144,7 @@ class JarIndexClassPathTest {
       def aggregate(index: Boolean): ClassPath = {
         val settings = new Settings
         if (index) settings.YjarIndex.value = indexes.toString
-        val entries = jars.map(jar => ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar.toFile), settings, registry))
+        val entries = jars.map(jar => ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar.toFile), settings, registry))
         assertEquals(index, entries.forall(_.isInstanceOf[JarIndexClassPath]))
         val (before, after) = entries.splitAt(10)
         AggregateClassPath(before ++ List(DirectoryClassPath(classes.toFile)) ++ after)
@@ -150,7 +155,7 @@ class JarIndexClassPathTest {
       assertTrue(packages.toString, List("p", "shared.deep", "only7.q", "dir").forall(packages.contains))
       assertEquals(packages, allPackages(indexed))
       // The entry a file is of, and its path there.
-      def origin(f: scala.reflect.io.AbstractFile) = f.underlyingSource.fold("")(_.path) + "!" + f.path.replace(File.separatorChar, '/')
+      def origin(f: AbstractFile) = f.underlyingSource.fold("")(_.path) + "!" + f.path.replace(File.separatorChar, '/')
       def where(cp: ClassPath, name: String) = cp.findClassFile(name).map(origin)
       for (pkg <- packages) {
         val name = PackageName(pkg)
@@ -172,7 +177,7 @@ class JarIndexClassPathTest {
     val dir = Files.createTempDirectory("jar-index-pack")
     val a = jarOf("p/A.class")
     val b = jarOf("q/B.class", "q/B2.class")
-    def classesOf(pack: JarIndexPack, jar: java.nio.file.Path, pkg: String) = {
+    def classesOf(pack: JarIndexPack, jar: Path, pkg: String) = {
       val cp = new JarIndexClassPath(pack.index(jar), jar.toFile)
       try cp.classes(PackageName(pkg)).map(_.name).toList.sorted finally cp.close()
     }
@@ -191,8 +196,8 @@ class JarIndexClassPathTest {
 
     // A JAR that changes is indexed again, and the first reader sees what the second added.
     Files.delete(a)
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(a))
-    try List("p/A.class", "p/Later.class").foreach { name => out.putNextEntry(new java.util.zip.ZipEntry(name)); out.closeEntry() } finally out.close()
+    val out = new JarOutputStream(Files.newOutputStream(a))
+    try List("p/A.class", "p/Later.class").foreach { name => out.putNextEntry(new ZipEntry(name)); out.closeEntry() } finally out.close()
     assertEquals(List("A", "Later"), classesOf(second, a, "p"))
     val sizeOfThree = Files.size(packFile)
     assertTrue(sizeOfThree > sizeOfTwo)
@@ -200,8 +205,8 @@ class JarIndexClassPathTest {
     assertEquals(sizeOfThree, Files.size(packFile))
 
     // What a writer left when it stopped before its record was whole is written over.
-    Files.write(packFile, Array.fill[Byte](100)(0x7f), java.nio.file.StandardOpenOption.APPEND)
-    java.nio.file.Files.write(packFile, { val bytes = Files.readAllBytes(packFile); java.util.Arrays.fill(bytes, sizeOfThree.toInt, sizeOfThree.toInt + 4, 0.toByte); bytes })
+    Files.write(packFile, Array.fill[Byte](100)(0x7f), StandardOpenOption.APPEND)
+    Files.write(packFile, { val bytes = Files.readAllBytes(packFile); Arrays.fill(bytes, sizeOfThree.toInt, sizeOfThree.toInt + 4, 0.toByte); bytes })
     val c = jarOf("r/C.class")
     val third = JarIndexPack.open(dir)
     assertEquals(List("C"), classesOf(third, c, "r"))
@@ -216,13 +221,13 @@ class JarIndexClassPathTest {
   /** A compiler given `-Yjar-index-pack` reads its class path through the pack. */
   @Test def aCompileThroughThePack(): Unit = {
     val dir = Files.createTempDirectory("jar-index-pack")
-    val settings = new scala.tools.nsc.Settings(msg => throw new IllegalArgumentException(msg))
+    val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     settings.usejavacp.value = true
     settings.YjarIndex.value = dir.toString
     settings.YjarIndexPack.value = true
     settings.outputDirs.setSingleOutput(new scala.reflect.io.VirtualDirectory("out", None))
-    val reporter = new scala.tools.nsc.reporters.StoreReporter(settings)
-    val global = new scala.tools.nsc.Global(settings, reporter)
+    val reporter = new StoreReporter(settings)
+    val global = new Global(settings, reporter)
     try {
       new global.Run().compileSources(List(new scala.reflect.internal.util.BatchSourceFile("A.scala", "class A { def m = scala.collection.immutable.TreeMap(1 -> org.junit.Assert.fail _) }")))
       assertTrue(reporter.infos.mkString("; "), !reporter.hasErrors)
@@ -232,17 +237,16 @@ class JarIndexClassPathTest {
 
   /** A macro is loaded through the indexes of the class path: its own class, a class of another JAR that it uses, and a resource. */
   @Test def macrosAreLoadedThroughTheIndexes(): Unit = for (pack <- List(false, true)) {
-    import scala.tools.nsc.{Global, Settings}
     val dir = Files.createTempDirectory("indexed-macros")
     var macroLoaders = List.empty[ClassLoader]
-    def compile(name: String, code: String, classPath: List[java.nio.file.Path], indexes: Boolean): java.nio.file.Path = {
+    def compile(name: String, code: String, classPath: List[Path], indexes: Boolean): Path = {
       val out = Files.createDirectory(dir.resolve(name))
       val settings = new Settings(msg => throw new IllegalArgumentException(msg))
       settings.usejavacp.value = true
-      settings.classpath.value = (classPath.map(_.toString) :+ settings.classpath.value).mkString(java.io.File.pathSeparator)
+      settings.classpath.value = (classPath.map(_.toString) :+ settings.classpath.value).mkString(File.pathSeparator)
       settings.outputDirs.setSingleOutput(out.toString)
       if (indexes) { settings.YjarIndex.value = dir.resolve("indexes").toString; settings.YjarIndexPack.value = pack }
-      val reporter = new scala.tools.nsc.reporters.StoreReporter(settings)
+      val reporter = new StoreReporter(settings)
       val global = new Global(settings, reporter) {
         override def findMacroClassLoader(): ClassLoader = { val loader = super.findMacroClassLoader(); macroLoaders ::= loader; loader }
       }
@@ -252,16 +256,16 @@ class JarIndexClassPathTest {
       } finally global.close()
       out
     }
-    def jar(name: String, classes: java.nio.file.Path, resources: Map[String, String] = Map.empty): java.nio.file.Path = {
+    def jar(name: String, classes: Path, resources: Map[String, String] = Map.empty): Path = {
       val file = dir.resolve(name + ".jar")
-      val out = new java.util.jar.JarOutputStream(Files.newOutputStream(file))
+      val out = new JarOutputStream(Files.newOutputStream(file))
       try {
         Files.walk(classes).filter(Files.isRegularFile(_)).forEach { f =>
-          out.putNextEntry(new java.util.zip.ZipEntry(classes.relativize(f).toString.replace(java.io.File.separatorChar, '/')))
+          out.putNextEntry(new ZipEntry(classes.relativize(f).toString.replace(File.separatorChar, '/')))
           out.write(Files.readAllBytes(f))
           out.closeEntry()
         }
-        for ((n, content) <- resources) { out.putNextEntry(new java.util.zip.ZipEntry(n)); out.write(content.getBytes); out.closeEntry() }
+        for ((n, content) <- resources) { out.putNextEntry(new ZipEntry(n)); out.write(content.getBytes); out.closeEntry() }
       } finally out.close()
       file
     }
@@ -289,9 +293,9 @@ class JarIndexClassPathTest {
 
   @Test def packagesAreFoundByComponent(): Unit = {
     val jar = Files.createTempFile("packages", ".jar")
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    val out = new JarOutputStream(Files.newOutputStream(jar))
     try List("a/b/c/d/e/f/Deep.class", "a/b/x/X.class", "a/bb/Y.class", "\u00fc/\u00e9/Z.class", "Top.class").foreach { name =>
-      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.putNextEntry(new ZipEntry(name))
       out.closeEntry()
     } finally out.close()
     val index = JarIndex.open(jar, Files.createTempDirectory("jar-index"), false)
@@ -320,11 +324,11 @@ class JarIndexClassPathTest {
 
   @Test def aClassWithTastyBesideItIsLeftOut(): Unit = {
     val jar = Files.createTempFile("tasty", ".jar")
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    val out = new JarOutputStream(Files.newOutputStream(jar))
     // `Obj$` is the class of a standalone object, whose TASTy is `Obj.tasty`. `Obj$Inner` has none.
     try List("p/Obj.class", "p/Obj.tasty", "p/Obj$.class", "p/Obj$Inner.class", "p/Obj#.class", "p/Plain.class", "p/Plain$.class",
              "p/Null$.class", "p/Null.tasty", "p/Nothing$.class", "p/Nothing.tasty", "p/$.class", "p/Src.java", "p/Src.class", "p/Obj").foreach { name =>
-      out.putNextEntry(new java.util.zip.ZipEntry(name))
+      out.putNextEntry(new ZipEntry(name))
       out.closeEntry()
     } finally out.close()
     val index = JarIndex.open(jar, Files.createTempDirectory("jar-index"), false)
@@ -332,7 +336,7 @@ class JarIndexClassPathTest {
     val registry = new CloseableRegistry
     try {
       // As in a JAR read without an index, the TASTy file stands for the class.
-      val plain = ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar.toFile), new Settings, registry)
+      val plain = ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar.toFile), new Settings, registry)
       val expected = List("$.class", "Nothing$.class", "Nothing.tasty", "Null$.class", "Null.tasty", "Obj#.class", "Obj$Inner.class", "Obj.tasty", "Plain$.class", "Plain.class", "Src.class")
       assertEquals(expected, plain.classes(PackageName("p")).map(_.fileName).toList.sorted)
       assertEquals(expected, cp.classes(PackageName("p")).map(_.fileName).toList.sorted)
@@ -359,7 +363,7 @@ class JarIndexClassPathTest {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg))
     settings.usejavacp.value = true
     settings.processArguments(args, processAll = true)
-    val global = new scala.tools.nsc.Global(settings)
+    val global = new Global(settings)
     try {
       new global.Run().compile(files)
       assertFalse(global.reporter.hasErrors)
@@ -395,10 +399,10 @@ class JarIndexClassPathTest {
   /** A Scala 3 JAR: a TASTy file for each top-level class, and class files beside them. */
   @Test def aJarOfTastyFiles(): Unit = {
     val jar = Files.createTempFile("tasty", ".jar")
-    val out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    val out = new JarOutputStream(Files.newOutputStream(jar))
     try for (pkg <- List("", "a/", "a/b/"); name <- List("C.class", "C.tasty", "C$.class", "O$.class", "O.tasty", "O$package.class", "O$package$.class", "O$package.tasty",
                                                            "C$Inner.class", "T.class", "T.tasty", "J.class", "$.class", "Null$.class", "Null.tasty", "C$$anon$1.class")) {
-      out.putNextEntry(new java.util.zip.ZipEntry(pkg + name))
+      out.putNextEntry(new ZipEntry(pkg + name))
       out.write(name.getBytes)
       out.closeEntry()
     } finally out.close()

@@ -13,6 +13,7 @@
 package scala.tools.nsc.classpath;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -20,8 +21,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
+import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 
 /** Written for Java 8. Zinc has a copy (retronym/zinc PR 108) that reads and writes the same files, so that one directory serves scalac and javac.
  *
@@ -89,10 +96,10 @@ public final class JarIndex implements AutoCloseable {
     byte[] bytes = new byte[classPathLength];
     for (int i = 0; i < bytes.length; i++) bytes[i] = buf.get(offClassPath + i);
     List<Path> result = new ArrayList<>();
-    java.net.URI base = jar.toAbsolutePath().toUri();
+    URI base = jar.toAbsolutePath().toUri();
     for (StringTokenizer tokens = new StringTokenizer(new String(bytes, StandardCharsets.UTF_8)); tokens.hasMoreTokens(); ) {
       try {
-        java.net.URI uri = base.resolve(tokens.nextToken());
+        URI uri = base.resolve(tokens.nextToken());
         if ("file".equalsIgnoreCase(uri.getScheme())) result.add(Paths.get(uri));
       } catch (RuntimeException e) {
         // not a URL of a file: left out, as javac does
@@ -356,7 +363,7 @@ public final class JarIndex implements AutoCloseable {
       }
       if (n != size) throw new IOException("short entry in " + jar);
       return out;
-    } catch (java.util.zip.DataFormatException e) {
+    } catch (DataFormatException e) {
       throw new IOException(e);
     } finally {
       inflater.end();
@@ -448,7 +455,7 @@ public final class JarIndex implements AutoCloseable {
   private static ByteBuffer map(Path file) throws IOException {
     try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
       return ch.map(FileChannel.MapMode.READ_ONLY, 0, ch.size()).order(ByteOrder.LITTLE_ENDIAN);
-    } catch (java.nio.file.NoSuchFileException e) {
+    } catch (NoSuchFileException e) {
       return null;
     }
   }
@@ -461,7 +468,7 @@ public final class JarIndex implements AutoCloseable {
       char[] hex = new char[24];
       for (int i = 0; i < 12; i++) { hex[2 * i] = HEX[(d[i] >> 4) & 0xf]; hex[2 * i + 1] = HEX[d[i] & 0xf]; }
       return new String(hex);
-    } catch (java.security.NoSuchAlgorithmException e) {
+    } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException(e);
     }
   }
@@ -510,8 +517,8 @@ public final class JarIndex implements AutoCloseable {
         if (!name.endsWith("/")) {
           if (name.startsWith("META-INF/versions/")) flags |= MULTI_RELEASE;
           if (name.equalsIgnoreCase("META-INF/MANIFEST.MF") && classPath == null)
-            classPath = new java.util.jar.Manifest(new java.io.ByteArrayInputStream(content(ch, loc, (int) csize, (int) size, method)))
-                .getMainAttributes().getValue(java.util.jar.Attributes.Name.CLASS_PATH);
+            classPath = new Manifest(new ByteArrayInputStream(content(ch, loc, (int) csize, (int) size, method)))
+                .getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
           int slash = name.lastIndexOf('/');
           String pkg = slash < 0 ? "" : name.substring(0, slash).replace('/', '.');
           String simple = name.substring(slash + 1);
@@ -556,7 +563,7 @@ public final class JarIndex implements AutoCloseable {
         nEntries += es.size();
       }
 
-      java.io.ByteArrayOutputStream strings = new java.io.ByteArrayOutputStream();
+      ByteArrayOutputStream strings = new ByteArrayOutputStream();
       Map<String, Integer> interned = new HashMap<>();
       int moduleRef = -1;
       // After the string pool, since it can be longer than a string of the pool.
@@ -596,7 +603,7 @@ public final class JarIndex implements AutoCloseable {
   }
 
   // A name is stored once: entries of one name are told to be so by their reference to it.
-  private static int intern(java.io.ByteArrayOutputStream strings, Map<String, Integer> interned, byte[] s) {
+  private static int intern(ByteArrayOutputStream strings, Map<String, Integer> interned, byte[] s) {
     Integer known = interned.putIfAbsent(new String(s, StandardCharsets.ISO_8859_1), strings.size());
     if (known != null) return known;
     int ref = strings.size();
@@ -621,7 +628,7 @@ public final class JarIndex implements AutoCloseable {
       int n = 0;
       while (n < size) { int r = inflater.inflate(out, n, size - n); if (r == 0) break; n += r; }
       return out;
-    } catch (java.util.zip.DataFormatException e) {
+    } catch (DataFormatException e) {
       throw new IOException(e);
     } finally {
       inflater.end();
@@ -643,7 +650,7 @@ public final class JarIndex implements AutoCloseable {
         b = new byte[size];
         int n = 0;
         while (n < size) { int r = inflater.inflate(b, n, size - n); if (r == 0) break; n += r; }
-      } catch (java.util.zip.DataFormatException e) {
+      } catch (DataFormatException e) {
         return JAVA_CLASS;
       } finally {
         inflater.end();
