@@ -140,7 +140,7 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
   }
 
   /** The directory of a file of the archive, created if need be. */
-  protected def getDir(dirs: java.util.Map[String, DirEntry], fileName: String): DirEntry = {
+  private[io] def getDir(dirs: java.util.Map[String, DirEntry], fileName: String): DirEntry = {
     def ensureDir(path: String): DirEntry =
       dirs.get(path) match {
         case null =>
