@@ -19,19 +19,25 @@ object JarIndexDifferential {
   }
 
   /** The differences, and how many classes were compared. `readEvery` reads the bytes of one class in that many. */
-  def differences(jar: File, indexDirectory: Path, readEvery: Int = 50, pack: Boolean = false): (List[String], Int) = {
+  def differences(jar: File, indexDirectory: Path, readEvery: Int = 50, pack: Boolean = false): (List[String], Int) =
+    differencesFromZip(jar, "index", readEvery) { settings =>
+      settings.YjarIndex.value = indexDirectory.toString
+      if (pack) settings.YjarIndexPack.value = true
+    }
+
+  /** As `differences`, between the JAR read as a zip file and read under the settings that `configure` makes. */
+  def differencesFromZip(jar: File, other: String, readEvery: Int)(configure: Settings => Unit): (List[String], Int) = {
     val registry = new CloseableRegistry
     try {
       def classPath(index: Boolean): ClassPath = {
         val settings = new Settings
-        if (index) settings.YjarIndex.value = indexDirectory.toString
-        if (index && pack) settings.YjarIndexPack.value = true
+        if (index) configure(settings)
         ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar), settings, registry)
       }
       val plain = classPath(index = false)
       val indexed = classPath(index = true)
       val out = List.newBuilder[String]
-      def same(what: String, expected: Any, actual: Any): Unit = if (expected != actual) out += s"$what: zip $expected, index $actual"
+      def same(what: String, expected: Any, actual: Any): Unit = if (expected != actual) out += s"$what: zip $expected, $other $actual"
       // A directory with a dot in its name is no package. Read as a zip, it is listed as one that nothing can be
       // found in; the index has it as nested packages. Neither has classes that a compiler can reach.
       val listed = allPackages(plain)
