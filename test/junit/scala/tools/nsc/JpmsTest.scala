@@ -1,8 +1,10 @@
 package scala.tools.nsc
 
 import java.io.{ByteArrayOutputStream, File, StringWriter}
-import java.lang.module.ModuleDescriptor
+import java.lang.module.{ModuleDescriptor, ModuleFinder}
+import java.net.URI
 import java.nio.file._
+import java.util.Collections
 import java.util.jar.Attributes.Name
 import java.util.jar.Manifest
 
@@ -261,7 +263,7 @@ class JpmsTest {
           |""".stripMargin))
     assertNoErrors(compile(aSources, aOut))
 
-    val descriptor = java.lang.module.ModuleFinder.of(aOut).find("a").get.descriptor
+    val descriptor = ModuleFinder.of(aOut).find("a").get.descriptor
     assertEquals(
       """module { name: a, [mandated java.base, static java.sql, transitive scala.library], uses: [a.spi.Greeter], exports: [a.api, a.spi], opens: [a.impl to [b]], provides: [a.spi.Greeter with [a.impl.DefaultGreeter]] }""",
       canonical(descriptor))
@@ -655,8 +657,8 @@ class JpmsTest {
     if (automaticModuleName != null) manifest.getMainAttributes.put(new Name("Automatic-Module-Name"), automaticModuleName)
     val os = new ByteArrayOutputStream()
     manifest.write(os)
-    val env = java.util.Collections.singletonMap("create", "true")
-    val zipfs = FileSystems.newFileSystem(java.net.URI.create("jar:" + jar.toUri), env)
+    val env = Collections.singletonMap("create", "true")
+    val zipfs = FileSystems.newFileSystem(URI.create("jar:" + jar.toUri), env)
     try {
       val target = zipfs.getPath("/META-INF/MANIFEST.MF")
       Files.createDirectories(target.getParent)

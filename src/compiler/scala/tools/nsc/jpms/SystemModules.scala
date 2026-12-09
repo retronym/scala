@@ -15,6 +15,7 @@ package scala.tools.nsc.jpms
 import java.lang.module.{InvalidModuleDescriptorException, ModuleDescriptor, ModuleFinder}
 import java.net.URI
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, FileSystem, FileSystems, Path, Paths}
 
 import scala.jdk.CollectionConverters._
@@ -105,7 +106,7 @@ private[nsc] object SystemModules {
 
   // Renames the `ModuleMainClass` attribute, so that it is skipped as an unknown one.
   private def withoutMainClass(moduleInfo: Array[Byte]): Array[Byte] = {
-    val name = "ModuleMainClass".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val name = "ModuleMainClass".getBytes(StandardCharsets.UTF_8)
     val result = moduleInfo.clone()
     val at = result.indexOfSlice(name)
     if (at >= 0) result(at + name.length - 1) = '_'
