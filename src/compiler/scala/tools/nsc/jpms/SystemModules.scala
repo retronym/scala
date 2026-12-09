@@ -12,9 +12,10 @@
 
 package scala.tools.nsc.jpms
 
-import java.lang.module.{ModuleDescriptor, ModuleFinder}
+import java.lang.module.{InvalidModuleDescriptorException, ModuleDescriptor, ModuleFinder}
 import java.net.URI
-import java.nio.file.{FileSystems, Files, Path, Paths}
+import java.nio.ByteBuffer
+import java.nio.file.{Files, FileSystem, FileSystems, Path, Paths}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.PlainNioFile
@@ -61,7 +62,7 @@ private[nsc] object SystemModules {
     try readRelease(fs, release) finally fs.close()
   }
 
-  private def readRelease(fs: java.nio.file.FileSystem, release: Int): ModuleFinder = {
+  private def readRelease(fs: FileSystem, release: Int): ModuleFinder = {
     val code = if (release < 10) release.toString else ('A' + (release - 10)).toChar.toString
     val roots = Files.list(fs.getRootDirectories.iterator.next).iterator.asScala.toList.filter { root =>
       val name = root.getFileName.toString.stripSuffix("/")
@@ -77,9 +78,9 @@ private[nsc] object SystemModules {
             .map(p => dir.relativize(p.getParent).toString.stripSuffix("/").replace('/', '.'))
         }.toSet
         val bytes = Files.readAllBytes(moduleInfo)
-        def read(bytes: Array[Byte]) = ModuleDescriptor.read(java.nio.ByteBuffer.wrap(bytes), () => (packages ++ packagesNamedIn(bytes)).asJava)
+        def read(bytes: Array[Byte]) = ModuleDescriptor.read(ByteBuffer.wrap(bytes), () => (packages ++ packagesNamedIn(bytes)).asJava)
         // JDK 21's `ct.sym` names the main class of jdk.httpserver, for Java SE 18 to 20, through a constant that is not a class.
-        try read(bytes) catch { case _: java.lang.module.InvalidModuleDescriptorException => read(withoutMainClass(bytes)) }
+        try read(bytes) catch { case _: InvalidModuleDescriptorException => read(withoutMainClass(bytes)) }
       }
     }
     val names = modules.map(_.name).toSet

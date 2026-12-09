@@ -20,6 +20,7 @@ import scala.reflect.io.{Directory, File, Path}
 import scala.tools.reflect.WrappedProperties.AccessControl
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.classpath._
+import scala.tools.nsc.jpms.ModulePathClassPath
 import scala.tools.nsc.util.ClassPath
 import PartialFunction.condOpt
 
@@ -294,7 +295,7 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
 
   def result: ClassPath = {
     if (settings.Yjpms.value) {
-      val cp = scala.tools.nsc.jpms.ModulePathClassPath(settings, containers, classPathFactory)
+      val cp = ModulePathClassPath(settings, containers, classPathFactory)
       if (settings.Ylogcp.value) Console.println(s"JPMS class path: $cp")
       cp
     } else {

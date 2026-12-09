@@ -12,6 +12,7 @@
 
 package scala.tools.nsc.jpms
 
+import java.lang.module.ModuleDescriptor
 import scala.collection.{immutable, mutable}
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.AbstractFile
@@ -57,7 +58,7 @@ object ModuleTable {
  */
 trait ModuleResolver {
   /** @param sourceModule the module declared by a `module-info.java` compiled in this run, if any */
-  def resolve(sourceModule: Option[java.lang.module.ModuleDescriptor]): ModuleTable
+  def resolve(sourceModule: Option[ModuleDescriptor]): ModuleTable
 }
 
 /** A module table backed by a resolved module graph. */

@@ -1,6 +1,7 @@
 package scala.tools.nsc
 
-import java.io.{ByteArrayOutputStream, File}
+import java.io.{ByteArrayOutputStream, File, StringWriter}
+import java.lang.module.ModuleDescriptor
 import java.nio.file._
 import java.util.jar.Attributes.Name
 import java.util.jar.Manifest
@@ -12,6 +13,7 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.internal.util.SourceFile
 import scala.tools.asm.{ClassWriter, Opcodes}
 import scala.tools.nsc.reporters.StoreReporter
+import javax.tools.ToolProvider
 
 class JpmsTest {
   private var fileFactory: FileFactory = _
@@ -318,7 +320,7 @@ class JpmsTest {
   }
 
   /** `ModuleDescriptor.toString`, with the set-valued components sorted. */
-  private def canonical(d: java.lang.module.ModuleDescriptor): String = {
+  private def canonical(d: ModuleDescriptor): String = {
     import java.lang.module.ModuleDescriptor._
     def mods(ms: java.util.Set[_ <: AnyRef]) = ms.asScala.map(_.toString.toLowerCase).toList.sorted.map(_ + " ").mkString
     def tos(ts: java.util.Set[String]) = if (ts.isEmpty) "" else ts.asScala.toList.sorted.mkString(" to [", ", ", "]")
@@ -332,8 +334,8 @@ class JpmsTest {
 
   /** Compiles Java sources with javac, returning the diagnostics. */
   private def javac(sources: List[SourceFile], outputDir: Path, options: List[String]): String = {
-    val compiler = javax.tools.ToolProvider.getSystemJavaCompiler
-    val out = new java.io.StringWriter
+    val compiler = ToolProvider.getSystemJavaCompiler
+    val out = new StringWriter
     val fileManager = compiler.getStandardFileManager(null, null, null)
     try {
       val units = fileManager.getJavaFileObjects(sources.map(_.file.file): _*)

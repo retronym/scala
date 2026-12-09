@@ -13,9 +13,10 @@
 package scala.tools.nsc.jpms
 
 import java.io.File.pathSeparator
-import java.lang.module.{FindException, ModuleFinder, ModuleReference}
+import java.lang.module.{FindException, ModuleDescriptor, ModuleFinder, ModuleReference}
 import java.net.URL
 import java.nio.file.{Files, Path, Paths}
+import java.util.{ArrayList, LinkedHashMap}
 
 import scala.jdk.CollectionConverters._
 import scala.tools.nsc.{CacheManager, DiskFile, FileProviderPathFactory, InputFile, Settings}
@@ -34,10 +35,10 @@ import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
  *  resolved by `java.lang.module.Configuration` for each run.
  */
 final class ModulePathClassPath private (underlying: AggregateClassPath, resolver: ModuleGraphResolver) extends ClassPath with ModuleResolver {
-  def resolve(sourceModule: Option[java.lang.module.ModuleDescriptor]): ModuleTable =
+  def resolve(sourceModule: Option[ModuleDescriptor]): ModuleTable =
     new GraphModuleTable(resolveGraph(sourceModule))
 
-  private[nsc] def resolveGraph(sourceModule: Option[java.lang.module.ModuleDescriptor]): ResolvedModuleGraph =
+  private[nsc] def resolveGraph(sourceModule: Option[ModuleDescriptor]): ResolvedModuleGraph =
     resolver.resolve(sourceModule.orNull)
 
   def entries: Seq[ClassPath] = underlying.aggregates
@@ -91,9 +92,9 @@ object ModulePathClassPath {
     val found = modulePath.map(p => p -> find(p))
     for ((p, entry) <- found; error <- entry.error) settings.errorFn(s"module path entry $p: $error")
     // As `ModuleFinder.of` has it for several entries: the first entry that has a module of a name is where it is found.
-    val references = new java.util.LinkedHashMap[String, ModuleReference]
+    val references = new LinkedHashMap[String, ModuleReference]
     for ((_, entry) <- found; ref <- entry.modules) references.putIfAbsent(ref.descriptor.name, ref)
-    val modulePathFinder: ModuleFinder = new FixedModuleFinder(new java.util.ArrayList(references.values))
+    val modulePathFinder: ModuleFinder = new FixedModuleFinder(new ArrayList(references.values))
     val moduleEntries = modulePathFinder.findAll().asScala.toSeq.sortBy(_.descriptor.name).flatMap { ref =>
       val location = Paths.get(ref.location.get)
       tagged(ref.descriptor.name)(classPathFactory.classesInPath(location.toString))

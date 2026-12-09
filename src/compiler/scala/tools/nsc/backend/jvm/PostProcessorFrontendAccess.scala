@@ -19,6 +19,7 @@ import scala.reflect.io.AbstractFile
 import scala.tools.nsc.Reporting.WarningCategory
 import scala.tools.nsc.backend.jvm.BTypes.InternalName
 import scala.util.chaining._
+import java.util.concurrent.ConcurrentHashMap
 import java.util.{Collection => JCollection, Map => JMap}
 
 /**
@@ -283,7 +284,7 @@ object PostProcessorFrontendAccess {
       def findClassFile(className: String): Option[AbstractFile] = cp.get.findClassFile(className)
     }
 
-    private[this] lazy val jpmsModules = perRunLazy(this)(new java.util.concurrent.ConcurrentHashMap[InternalName, String]())
+    private[this] lazy val jpmsModules = perRunLazy(this)(new ConcurrentHashMap[InternalName, String]())
 
     def jpmsPackageAccessible(target: InternalName, from: InternalName, compilingSource: InternalName => Option[String]): Boolean =
       !global.settings.Yjpms.value || {
