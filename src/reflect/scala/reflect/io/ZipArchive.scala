@@ -184,10 +184,10 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
     try new ZipFile(file)
     catch { case ioe: IOException => throw new IOException("Error accessing " + file.getPath, ioe) }
 
-  // The release whose view of a multi-release JAR is read: that of `-release`, or else the root entries.
+  // The release whose view of a multi-release JAR is read: that of `-release`, or else of the running JDK, as javac has it.
   private[this] def targetRelease: Int = release match {
     case Some(r) => try r.toInt catch { case _: NumberFormatException => JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersionParse(r)).intValue }
-    case None    => 8
+    case None    => if (scala.util.Properties.isJavaAtLeast("9")) JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersion()).intValue else 8
   }
 
   private[this] def isMultiRelease(zipFile: ZipFile): Boolean = {

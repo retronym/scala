@@ -41,6 +41,13 @@ class JavacClassPathOracleTest {
     finally Files.delete(jar)
   }
 
+  /** Without `-release`, javac reads a multi-release JAR as the running JDK would. */
+  @Test def multiReleaseJarWithoutRelease(): Unit = {
+    Assume.assumeTrue(Properties.isJavaAtLeast("17"))
+    val jar = multiReleaseJar()
+    try check(jar, None) finally Files.delete(jar)
+  }
+
   /** One JAR, read under several releases by compilers that share the cache of class path entries. */
   @Test def oneJarUnderSeveralReleasesInTurn(): Unit = {
     Assume.assumeTrue(Properties.isJavaAtLeast("17"))
