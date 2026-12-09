@@ -1,6 +1,7 @@
 package scala.tools.nsc.classpath
 
 import java.io.{File, FileOutputStream}
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, StandardOpenOption}
 import java.util.Arrays
 import java.util.jar.JarOutputStream
@@ -9,7 +10,8 @@ import java.util.zip.ZipEntry
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.reflect.io.AbstractFile
+import scala.reflect.internal.util.BatchSourceFile
+import scala.reflect.io.{AbstractFile, VirtualDirectory}
 import scala.tools.nsc.reporters.StoreReporter
 import scala.tools.nsc.{CloseableRegistry, DefaultCacheManager, Global, Settings}
 import scala.tools.nsc.util.ClassPath
@@ -105,7 +107,7 @@ class JarIndexClassPathTest {
       assertEquals("A", index.entryName(a))
       val bytes = new Array[Byte](index.entryNameLength(a))
       index.entryNameBytes(a, bytes, 0)
-      assertEquals("A", new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+      assertEquals("A", new String(bytes, StandardCharsets.UTF_8))
       assertEquals(-1, index.findEntry(p, "C.class"))
       assertEquals(-1, index.findEntry(p, "A.clas"))
       assertEquals(-1, index.findEntry(p, "A.classes"))
@@ -225,11 +227,11 @@ class JarIndexClassPathTest {
     settings.usejavacp.value = true
     settings.YjarIndex.value = dir.toString
     settings.YjarIndexPack.value = true
-    settings.outputDirs.setSingleOutput(new scala.reflect.io.VirtualDirectory("out", None))
+    settings.outputDirs.setSingleOutput(new VirtualDirectory("out", None))
     val reporter = new StoreReporter(settings)
     val global = new Global(settings, reporter)
     try {
-      new global.Run().compileSources(List(new scala.reflect.internal.util.BatchSourceFile("A.scala", "class A { def m = scala.collection.immutable.TreeMap(1 -> org.junit.Assert.fail _) }")))
+      new global.Run().compileSources(List(new BatchSourceFile("A.scala", "class A { def m = scala.collection.immutable.TreeMap(1 -> org.junit.Assert.fail _) }")))
       assertTrue(reporter.infos.mkString("; "), !reporter.hasErrors)
     } finally global.close()
     assertEquals("one file", 1L, Files.list(dir).count)
@@ -251,7 +253,7 @@ class JarIndexClassPathTest {
         override def findMacroClassLoader(): ClassLoader = { val loader = super.findMacroClassLoader(); macroLoaders ::= loader; loader }
       }
       try {
-        new global.Run().compileSources(List(new scala.reflect.internal.util.BatchSourceFile(name + ".scala", code)))
+        new global.Run().compileSources(List(new BatchSourceFile(name + ".scala", code)))
         assertTrue(reporter.infos.mkString("; "), !reporter.hasErrors)
       } finally global.close()
       out

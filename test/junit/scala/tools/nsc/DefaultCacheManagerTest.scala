@@ -4,7 +4,7 @@ import java.io.{Closeable, IOException}
 import java.net.URLClassLoader
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.FileTime
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.collection.mutable.ListBuffer
 
@@ -162,7 +162,7 @@ class DefaultCacheManagerTest {
       def slow(file: Path) = new Thread(() =>
         manager.acquire[Value](Kind, "", new DiskFile(file) :: Nil, () => {
           bothCreating.countDown()
-          assertTrue("the other value is created at the same time", bothCreating.await(10, java.util.concurrent.TimeUnit.SECONDS))
+          assertTrue("the other value is created at the same time", bothCreating.await(10, TimeUnit.SECONDS))
           new Value
         }))
       val threads = List(slow(f), slow(other))

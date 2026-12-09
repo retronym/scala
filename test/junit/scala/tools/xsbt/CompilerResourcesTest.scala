@@ -1,6 +1,6 @@
 package scala.tools.xsbt
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, InputStream}
 import java.nio.file.{Files, Path}
 import java.util.{Arrays, ServiceLoader}
 import java.util.function.Supplier
@@ -59,7 +59,7 @@ class CompilerResourcesTest extends BridgeTesting {
     val reporter = mkReporter
     val bridge = ServiceLoader.load(classOf[CompilerInterface3], getClass.getClassLoader).iterator.next()
     val sources = Array[VirtualFile](new StringVirtualFile(s"$name.scala", source))
-    val options = Array("-usejavacp", "-cp", (classpath :+ out.toString).mkString(java.io.File.pathSeparator))
+    val options = Array("-usejavacp", "-cp", (classpath :+ out.toString).mkString(File.pathSeparator))
     if (resources == null)
       bridge.run(sources, emptyChanges, options, new TestOutput(out), callback, reporter, ignoreProgress, TestLogger)
     else
