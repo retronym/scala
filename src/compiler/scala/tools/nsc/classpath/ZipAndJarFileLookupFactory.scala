@@ -33,23 +33,23 @@ import scala.util.control.NonFatal
  * when there are a lot of projects having a lot of common dependencies.
  */
 sealed trait ZipAndJarFileLookupFactory {
-  // Keyed by `-release`, which selects the entries seen in a multi-release JAR.
-  private val cache = new FileBasedCache[Option[String], ClassPath with Closeable]
+  case class ZipSettings(releaseValue: Option[String])
+  private val cache = new FileBasedCache[ZipSettings, ClassPath with Closeable]
 
   def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
-    val release = settings.releaseValue
+    val zipSettings = ZipSettings(settings.releaseValue)
     cache.checkCacheability(zipFile.toURL :: Nil, checkStamps = true, disableCache = disabled) match {
       case Left(_) =>
-        val result = createForZipFile(zipFile, release)
+        val result: ClassPath with Closeable = createForZipFile(zipFile, zipSettings)
         closeableRegistry.registerCloseable(result)
         result
       case Right(paths) =>
-        cache.getOrCreate(release, paths, () => createForZipFile(zipFile, release), closeableRegistry, checkStamps = true)
+        cache.getOrCreate(zipSettings, paths, () => createForZipFile(zipFile, zipSettings), closeableRegistry, checkStamps = true)
     }
   }
 
-  protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable
+  protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable
 }
 
 /**
@@ -157,9 +157,9 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable =
+  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
-    else ZipArchiveClassPath(zipFile.file, release)
+    else ZipArchiveClassPath(zipFile.file, zipSettings.releaseValue)
 
   private def createWithoutUnderlyingFile(zipFile: AbstractFile) = zipFile match {
     case manifestRes: ManifestResources =>
@@ -188,7 +188,7 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
     override protected def isRequiredFileType(file: AbstractFile, siblingExists: String => Boolean): Boolean = file.isScalaOrJavaSource
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
+  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
 /**
@@ -198,10 +198,14 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
  * A value that is no longer referenced is closed and evicted, after a delay that gives the next
  * compiler a chance to reuse it. A value whose files have since changed is replaced, and closed
  * as soon as its last reference is released.
+ *
+ * @param deferCloseMs how long an unreferenced value stays in the cache, in milliseconds
  */
-final class FileBasedCache[K, T] {
+final class FileBasedCache[K, T] private[nsc] (deferCloseMs: Int) {
+  def this() = this(FileBasedCache.deferCloseMs)
+
   import java.nio.file.Path
-  import FileBasedCache.{deferCloseMs, closer}
+  import FileBasedCache.closer
 
   private type Key = (K, Seq[Path])
   private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
@@ -293,6 +297,8 @@ final class FileBasedCache[K, T] {
   }
 
   private def deferClose(entry: Entry): Unit = {
+    // A compiler may take and release the entry before the task runs, which cancels the task and schedules
+    // another. A task that had already started then finds that the entry no longer waits for it.
     lazy val scheduled: ScheduledFuture[_] = closer.schedule(new Runnable {
       override def run(): Unit = cache.synchronized {
         if (entry.deferredClose eq scheduled) retire(entry)

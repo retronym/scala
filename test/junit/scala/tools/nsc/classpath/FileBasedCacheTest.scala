@@ -5,18 +5,23 @@ import java.io.Closeable
 import java.net.{URL, URLClassLoader}
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.junit.Assert._
 import org.junit.Test
 
+import scala.jdk.CollectionConverters._
+
 class FileBasedCacheTest {
   private final class Value extends Closeable {
-    @volatile var closed = 0
-    def close(): Unit = closed += 1
+    val closes = new AtomicInteger
+    def closed: Int = closes.get
+    def close(): Unit = closes.incrementAndGet()
   }
 
-  // Longer than the default of scalac.filebasedcache.defer.close.ms
-  private val pastDeferredClose = 2500L
+  private val deferCloseMs = 100
+  private val pastDeferredClose = 5L * deferCloseMs
 
   private def withFile[A](body: Path => A): A = {
     val f = Files.createTempFile("FileBasedCacheTest", ".jar")
@@ -26,7 +31,7 @@ class FileBasedCacheTest {
     Files.setLastModifiedTime(f, FileTime.fromMillis(Files.getLastModifiedTime(f).toMillis + 5000))
 
   @Test def sharedWhileReferencedThenClosedAndEvicted(): Unit = withFile { f =>
-    val cache = new FileBasedCache[Unit, Value]
+    val cache = new FileBasedCache[Unit, Value](deferCloseMs)
     val (compiler1, compiler2) = (new CloseableRegistry, new CloseableRegistry)
     def get(r: CloseableRegistry) = cache.getOrCreate((), f :: Nil, () => new Value, r, checkStamps = true)
 
@@ -50,8 +55,28 @@ class FileBasedCacheTest {
     assertNotSame("evicted", v, get(new CloseableRegistry))
   }
 
+  @Test def withoutDeferralAnUnreferencedValueIsClosedAndEvictedAtOnce(): Unit = withFile { f =>
+    val cache = new FileBasedCache[Unit, Value](0)
+    def get(r: CloseableRegistry) = cache.getOrCreate((), f :: Nil, () => new Value, r, checkStamps = true)
+    val (compiler1, compiler2) = (new CloseableRegistry, new CloseableRegistry)
+
+    val v = get(compiler1)
+    assertSame(v, get(compiler2))
+    compiler1.close()
+    assertEquals("still referenced by compiler2", 0, v.closed)
+    compiler2.close()
+    assertEquals(1, v.closed)
+
+    val compiler3 = new CloseableRegistry
+    val next = get(compiler3)
+    assertNotSame("a closed value is not handed out", v, next)
+    compiler3.close()
+    assertEquals(1, v.closed)
+    assertEquals(1, next.closed)
+  }
+
   @Test def staleValueIsClosedByItsLastUserAndDoesNotEvictItsReplacement(): Unit = withFile { f =>
-    val cache = new FileBasedCache[Unit, Value]
+    val cache = new FileBasedCache[Unit, Value](deferCloseMs)
     val (compiler1, compiler2) = (new CloseableRegistry, new CloseableRegistry)
     def get(r: CloseableRegistry) = cache.getOrCreate((), f :: Nil, () => new Value, r, checkStamps = true)
 
@@ -69,8 +94,23 @@ class FileBasedCacheTest {
     assertSame(fresh, get(new CloseableRegistry))
   }
 
+  @Test def anUnreferencedStaleValueIsClosedWhenItIsReplaced(): Unit = withFile { f =>
+    val cache = new FileBasedCache[Unit, Value](deferCloseMs)
+    def get(r: CloseableRegistry) = cache.getOrCreate((), f :: Nil, () => new Value, r, checkStamps = true)
+    val compiler1 = new CloseableRegistry
+    val stale = get(compiler1)
+    compiler1.close()
+    touch(f)
+    val fresh = get(new CloseableRegistry)
+    assertNotSame(stale, fresh)
+    assertEquals(1, stale.closed)
+    Thread.sleep(pastDeferredClose)
+    assertEquals("the deferred close finds it already closed", 1, stale.closed)
+    assertEquals(0, fresh.closed)
+  }
+
   @Test def clearClosesUnreferencedValues(): Unit = withFile { f =>
-    val cache = new FileBasedCache[String, Value]
+    val cache = new FileBasedCache[String, Value](deferCloseMs)
     val (compiler1, compiler2) = (new CloseableRegistry, new CloseableRegistry)
     val unreferenced = cache.getOrCreate("a", f :: Nil, () => new Value, compiler1, checkStamps = true)
     val referenced   = cache.getOrCreate("b", f :: Nil, () => new Value, compiler2, checkStamps = true)
@@ -80,6 +120,25 @@ class FileBasedCacheTest {
     assertEquals(0, referenced.closed)
     compiler2.close()
     assertEquals(1, referenced.closed)
+    Thread.sleep(pastDeferredClose)
+    assertEquals(1, unreferenced.closed)
+  }
+
+  @Test def sharedByCompilersOnSeveralThreads(): Unit = withFile { f =>
+    val cache = new FileBasedCache[Unit, Value](0)
+    val created = new ConcurrentLinkedQueue[Value]
+    val failures = new ConcurrentLinkedQueue[Throwable]
+    val threads = List.fill(8)(new Thread(() =>
+      try for (_ <- 1 to 500) {
+        val compiler = new CloseableRegistry
+        val v = cache.getOrCreate((), f :: Nil, () => { val v = new Value; created.add(v); v }, compiler, checkStamps = true)
+        if (v.closed != 0) throw new AssertionError("a closed value was handed out")
+        compiler.close()
+      } catch { case t: Throwable => failures.add(t) }))
+    threads.foreach(_.start())
+    threads.foreach(_.join())
+    assertEquals(Nil, failures.asScala.toList)
+    assertEquals("each value is closed once", Set(1), created.asScala.map(_.closed).toSet)
   }
 
   @Test def aCompilerThatDoesNotCheckStampsSharesTheValueOfOneThatDoes(): Unit = withFile { f =>
@@ -103,8 +162,8 @@ class FileBasedCacheTest {
   }
 
   @Test def theThreadThatClosesInheritsNoClassLoaderAndEndsWhenIdle(): Unit = withFile { f =>
-    def closer = { import scala.jdk.CollectionConverters._; Thread.getAllStackTraces.keySet.asScala.find(_.getName == "scalac-filebasedcache-close") }
-    val cache = new FileBasedCache[Unit, Value]
+    def closer = Thread.getAllStackTraces.keySet.asScala.find(_.getName == "scalac-filebasedcache-close")
+    val cache = new FileBasedCache[Unit, Value](deferCloseMs)
     val registry = new CloseableRegistry
     val value = cache.getOrCreate((), f :: Nil, () => new Value, registry, checkStamps = true)
     val thread = Thread.currentThread
@@ -114,7 +173,9 @@ class FileBasedCacheTest {
     assertEquals(Some(null), closer.map(_.getContextClassLoader))
     Thread.sleep(pastDeferredClose)
     assertEquals(1, value.closed)
-    Thread.sleep(pastDeferredClose)
+    // The thread is shared by every cache in the JVM, and stays for a time that the default deferral sets.
+    val deadline = System.nanoTime + 20L * 1000 * 1000 * 1000
+    while (closer.nonEmpty && System.nanoTime < deadline) Thread.sleep(100)
     assertEquals(None, closer)
   }
 }
