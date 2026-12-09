@@ -12,12 +12,14 @@
 
 package scala.tools.nsc.classpath
 
-import java.io.{ByteArrayInputStream, Closeable, File}
+import java.io.{ByteArrayInputStream, Closeable, File, InputStream, IOException}
 import java.net.URL
-import java.nio.file.{Path => JPath}
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{Path => JPath, Paths}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.reflect.io.{AbstractFile, ForeignZipArchive}
+import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.util.{ClassRepresentation, EfficientClassPath}
 
 /** The classes of a JAR, found through its [[JarIndex]].
@@ -29,7 +31,7 @@ final class JarIndexClassPath(index: JarIndex, jar: File) extends EfficientClass
   // Zinc finds the JAR of a class through the type of its file.
   private[this] val jarModified = index.jarLastModified
   private[this] val archive = new ForeignZipArchive(jar, new ForeignZipArchive.Reader {
-    def input(entry: Int): java.io.InputStream = new ByteArrayInputStream(index.read(entry))
+    def input(entry: Int): InputStream = new ByteArrayInputStream(index.read(entry))
     def size(entry: Int): Int = index.size(entry)
     def lastModified: Long = jarModified
   })
@@ -179,14 +181,14 @@ private[nsc] trait KnowsItsPackages {
 
 private[nsc] object JarIndexes {
   /** Where indexes are kept for this compiler, if it reads JARs through them: the setting, or else the cache manager's. */
-  def directory(settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JPath] =
-    if (settings.YjarIndex.value.nonEmpty) Some(java.nio.file.Paths.get(settings.YjarIndex.value))
+  def directory(settings: Settings, registry: CloseableRegistry): Option[JPath] =
+    if (settings.YjarIndex.value.nonEmpty) Some(Paths.get(settings.YjarIndex.value))
     else registry.cacheManager.jarIndexDirectory
 
   /** The pack of the indexes of a directory, shared by the compilers that read through it, if `-Yjar-index-pack` or
    *  the cache manager whose directory it is asks for one.
    */
-  def pack(directory: JPath, settings: scala.tools.nsc.Settings, registry: scala.tools.nsc.CloseableRegistry): Option[JarIndexPack] =
+  def pack(directory: JPath, settings: Settings, registry: CloseableRegistry): Option[JarIndexPack] =
     if (!settings.YjarIndexPack.value && !(settings.YjarIndex.value.isEmpty && registry.cacheManager.jarIndexPack)) None
     else Some(registry.jarIndexPack(directory))
 }
@@ -195,13 +197,13 @@ object JarIndexClassPath {
   /** A class path for the JAR if it can be indexed. A multi-release JAR is not: which of its entries are seen
    *  depends on `-release`, and the index records the base entries.
    */
-  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None, attributes: java.nio.file.attribute.BasicFileAttributes = null, version: Option[String] = None): Option[JarIndexClassPath] = {
+  def create(jar: File, indexDirectory: JPath, pack: Option[JarIndexPack] = None, attributes: BasicFileAttributes = null, version: Option[String] = None): Option[JarIndexClassPath] = {
     val index =
       try pack match {
         case Some(p) if version.isDefined => p.index(jar.toPath, version.get)
         case Some(p) => p.index(jar.toPath, attributes)
         case None    => JarIndex.open(jar.toPath, indexDirectory, false, attributes)
-      } catch { case _: java.io.IOException => null }
+      } catch { case _: IOException => null }
     if (index == null) None
     else if ((index.flags & JarIndex.MULTI_RELEASE) != 0) { index.close(); None }
     else Some(new JarIndexClassPath(index, jar))

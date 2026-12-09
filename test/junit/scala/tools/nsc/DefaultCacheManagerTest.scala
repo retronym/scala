@@ -1,8 +1,10 @@
 package scala.tools.nsc
 
-import java.io.Closeable
+import java.io.{Closeable, IOException}
+import java.net.URLClassLoader
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.CountDownLatch
 
 import scala.collection.mutable.ListBuffer
 
@@ -133,7 +135,7 @@ class DefaultCacheManagerTest {
     val value = lease.value
     val thread = Thread.currentThread
     val saved = thread.getContextClassLoader
-    thread.setContextClassLoader(new java.net.URLClassLoader(Array(), saved))
+    thread.setContextClassLoader(new URLClassLoader(Array(), saved))
     try lease.close() finally thread.setContextClassLoader(saved)
     assertTrue(closers.nonEmpty)
     assertEquals(Nil, closers.filter(_.getContextClassLoader != null))
@@ -147,8 +149,8 @@ class DefaultCacheManagerTest {
 
   @Test def failedCreationIsNotCached(): Unit = withFile { f =>
     val manager = new DefaultCacheManager(deferCloseMillis)
-    def failing() = manager.acquire[Value](Kind, "", new DiskFile(f) :: Nil, () => throw new java.io.IOException("unreadable"))
-    try { failing(); fail() } catch { case _: java.io.IOException => }
+    def failing() = manager.acquire[Value](Kind, "", new DiskFile(f) :: Nil, () => throw new IOException("unreadable"))
+    try { failing(); fail() } catch { case _: IOException => }
     assertEquals(0, manager.size)
     assertEquals(0, manager.get(f).value.closed)
   }
@@ -156,7 +158,7 @@ class DefaultCacheManagerTest {
   @Test def valuesForDifferentFilesAreCreatedConcurrently(): Unit = withFile { f =>
     withFile { other =>
       val manager = new DefaultCacheManager(deferCloseMillis)
-      val bothCreating = new java.util.concurrent.CountDownLatch(2)
+      val bothCreating = new CountDownLatch(2)
       def slow(file: Path) = new Thread(() =>
         manager.acquire[Value](Kind, "", new DiskFile(file) :: Nil, () => {
           bothCreating.countDown()

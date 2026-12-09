@@ -1,10 +1,13 @@
 package scala.tools.nsc
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, InputStream}
+import java.net.URLClassLoader
 import java.nio.file.{Files, Path}
-import java.util.jar.{JarEntry, JarOutputStream}
+import java.util.jar.{JarEntry, JarOutputStream, Manifest}
 
 import scala.jdk.CollectionConverters._
+import scala.reflect.io.{AbstractFile, FileZipArchive}
+import scala.tools.nsc.classpath.InMemoryArchive
 import scala.tools.nsc.reporters.StoreReporter
 import scala.tools.nsc.settings.{DefaultPathFactory, PathFactory}
 
@@ -31,7 +34,7 @@ class FileProviderTest {
     val settings = new Settings(msg => throw new IllegalArgumentException(msg), pathFactory)
     settings.usejavacp.value = true
     settings.outputDirs.setSingleOutput(out.toString)
-    if (classpath.nonEmpty) settings.classpath.value = classpath.mkString(java.io.File.pathSeparator)
+    if (classpath.nonEmpty) settings.classpath.value = classpath.mkString(File.pathSeparator)
     configure(settings)
     val reporter = new StoreReporter(settings)
     val global = new Global(settings, reporter) { override def cacheManager: CacheManager = manager }
@@ -102,7 +105,7 @@ class FileProviderTest {
 
   @Test def readersOfAJarInMemoryShareOneCopy(): Unit = {
     val lib = new MemoryFile("/memory/lib.jar", libraryJar("package lib\nobject Lib { def answer: Int = 42 }"))
-    val archive = new scala.tools.nsc.classpath.InMemoryArchive(lib)
+    val archive = new InMemoryArchive(lib)
     val classes = archive.load(Some("11"))
     assertSame("not being multi-release, it reads the same under every release", classes, archive.load(None))
     new java.net.URL(archive.classLoaderURL, "lib/Lib.class").openStream().close()
@@ -253,21 +256,21 @@ class FileProviderTest {
       jar.write(name.getBytes("UTF-8"))
     }
     jar.close()
-    val archive = new scala.tools.nsc.classpath.InMemoryArchive(new MemoryFile("/memory/odd name?.jar", bytes.toByteArray))
-    val loader = new java.net.URLClassLoader(Array(archive.classLoaderURL), null)
+    val archive = new InMemoryArchive(new MemoryFile("/memory/odd name?.jar", bytes.toByteArray))
+    val loader = new URLClassLoader(Array(archive.classLoaderURL), null)
     for (name <- List("plain.txt", "dir/with space.txt", "dir/caf\u00e9#1.txt")) {
       val in = loader.getResourceAsStream(name)
       assertNotNull(name, in)
-      try assertEquals(name, new String(scala.tools.nsc.classpath.InMemoryArchive.readAll(in), "UTF-8")) finally in.close()
+      try assertEquals(name, new String(InMemoryArchive.readAll(in), "UTF-8")) finally in.close()
     }
     assertNull(loader.getResource("missing.txt"))
     assertNull(loader.getResource("dir"))
-    assertSame(archive, scala.tools.nsc.classpath.InMemoryArchive.ofClassLoaderURL(archive.classLoaderURL).get)
+    assertSame(archive, InMemoryArchive.ofClassLoaderURL(archive.classLoaderURL).get)
   }
 
   @Test def multiReleaseJarInMemoryReadsLikeOneOnDisk(): Unit = withTempDir { dir =>
     val bytes = new ByteArrayOutputStream
-    val manifest = new java.util.jar.Manifest
+    val manifest = new Manifest
     manifest.getMainAttributes.put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0")
     manifest.getMainAttributes.put(new java.util.jar.Attributes.Name("Multi-Release"), "true")
     val jar = new JarOutputStream(bytes, manifest)
@@ -277,11 +280,11 @@ class FileProviderTest {
     }
     jar.close()
     val onDisk = Files.write(dir.resolve("mr.jar"), bytes.toByteArray)
-    val inMemory = new scala.tools.nsc.classpath.InMemoryArchive(new MemoryFile("/memory/mr.jar", bytes.toByteArray))
+    val inMemory = new InMemoryArchive(new MemoryFile("/memory/mr.jar", bytes.toByteArray))
 
-    def read(file: scala.reflect.io.AbstractFile): String = if (file == null) null else new String(file.toByteArray)
+    def read(file: AbstractFile): String = if (file == null) null else new String(file.toByteArray)
     for (release <- List(None, Some("17"))) {
-      val reference = new scala.reflect.io.FileZipArchive(onDisk.toFile, release)
+      val reference = new FileZipArchive(onDisk.toFile, release)
       try
         for (name <- List("a.txt", "b.txt"))
           assertEquals(s"$name with release $release", read(reference.iterator.find(_.name == name).orNull), read(inMemory.load(release).lookupName(name, directory = false)))

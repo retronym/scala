@@ -3,6 +3,7 @@ package scala.tools.nsc.classpath
 import java.io.File
 import java.nio.file.{Files, Path}
 
+import scala.reflect.io.AbstractFile
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.util.ClassPath
 
@@ -24,7 +25,7 @@ object JarIndexDifferential {
         val settings = new Settings
         if (index) settings.YjarIndex.value = indexDirectory.toString
         if (index && pack) settings.YjarIndexPack.value = true
-        ZipAndJarClassPathFactory.create(scala.reflect.io.AbstractFile.getFile(jar), settings, registry)
+        ZipAndJarClassPathFactory.create(AbstractFile.getFile(jar), settings, registry)
       }
       val plain = classPath(index = false)
       val indexed = classPath(index = true)

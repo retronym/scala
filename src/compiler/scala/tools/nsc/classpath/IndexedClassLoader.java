@@ -17,8 +17,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.security.CodeSource;
+import java.security.SecureClassLoader;
+import java.security.cert.Certificate;
 import java.util.*;
 
 /** Loads classes and resources from a class path through the indexes of its JARs.
@@ -29,7 +33,7 @@ import java.util.*;
  *
  *  An entry is a `JarIndex`, which this loader closes, or the `URL` of an entry that has no index.
  */
-public final class IndexedClassLoader extends java.security.SecureClassLoader implements Closeable {
+public final class IndexedClassLoader extends SecureClassLoader implements Closeable {
   private final Object[] classPath;
   // For the entries that have no index, each on its own so that the order of the class path holds.
   private final Map<Object, URLClassLoader> unindexed = new HashMap<>();
@@ -58,7 +62,7 @@ public final class IndexedClassLoader extends java.security.SecureClassLoader im
   private static URL url(JarIndex index, String name) {
     try {
       return new URL("jar:" + index.jar.toUri() + "!/" + name);
-    } catch (java.net.MalformedURLException e) {
+    } catch (MalformedURLException e) {
       throw new IllegalArgumentException(e);
     }
   }
@@ -97,7 +101,7 @@ public final class IndexedClassLoader extends java.security.SecureClassLoader im
     int dot = name.lastIndexOf('.');
     if (dot > 0 && getPackage(name.substring(0, dot)) == null)
       try { definePackage(name.substring(0, dot), null, null, null, null, null, null, null); } catch (IllegalArgumentException raced) { /* defined meanwhile */ }
-    return defineClass(name, bytes, 0, bytes.length, new java.security.CodeSource((URL) found[1], (java.security.cert.Certificate[]) null));
+    return defineClass(name, bytes, 0, bytes.length, new CodeSource((URL) found[1], (Certificate[]) null));
   }
 
   @Override protected URL findResource(String name) {

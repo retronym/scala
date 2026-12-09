@@ -13,6 +13,8 @@
 package scala.tools.nsc.classpath
 
 import java.net.URL
+import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.immutable.ArraySeq.unsafeWrapArray
 import scala.collection.mutable.ArrayBuffer
@@ -198,7 +200,7 @@ object AggregateClassPath {
     // Entries that do not know their packages are asked about every package.
     private[this] val always: Array[Int] = all.indices.filterNot(i => knowsItsPackages(all(i))).toArray
     private[this] val alwaysOnly: Seq[ClassPath] = always.iterator.map(all).toIndexedSeq
-    private[this] val merged = new java.util.concurrent.ConcurrentHashMap[String, Seq[ClassPath]]
+    private[this] val merged = new ConcurrentHashMap[String, Seq[ClassPath]]
 
     // Open addressing by hash. `last(slot)` is the latest entry with the hash, and `previous` chains to those before it.
     private[this] val total = all.iterator.collect { case k: KnowsItsPackages if k.packageHashCount > 0 => k.packageHashCount }.sum
@@ -209,7 +211,7 @@ object AggregateClassPath {
     private[this] val ordinals = new Array[Int](total)
 
     {
-      java.util.Arrays.fill(last, -1)
+      Arrays.fill(last, -1)
       var n = 0
       var ordinal = 0
       val add: Int => Unit = { h =>

@@ -12,6 +12,9 @@
 
 package scala.tools.nsc
 
+import java.nio.file.Path
+import scala.reflect.io.{Path => IOPath}
+
 
 /** Decides how long the compiler's expensive, reusable resources live, and which compilers share them.
  *
@@ -54,7 +57,7 @@ trait CacheManager {
    */
   def isStable(classPathEntry: InputFile): Boolean = classPathEntry.path match {
     case Some(file) => io.Jar.isJarOrZip(file.toFile)
-    case None       => scala.reflect.io.Path.isExtensionJarOrZip(classPathEntry.id)
+    case None       => IOPath.isExtensionJarOrZip(classPathEntry.id)
   }
 
   /** The directory of JAR indexes, if the compilers of this manager are to read JARs through them.
@@ -63,7 +66,7 @@ trait CacheManager {
    *  central directory is read once per machine and not once per JVM. A tool that sets this owns the directory:
    *  it can write the indexes ahead of the build and prune them. `-Yjar-index` takes precedence.
    */
-  def jarIndexDirectory: Option[java.nio.file.Path] = None
+  def jarIndexDirectory: Option[Path] = None
 
   /** Whether the indexes of `jarIndexDirectory` are kept in one file, as under `-Yjar-index-pack`. */
   def jarIndexPack: Boolean = false

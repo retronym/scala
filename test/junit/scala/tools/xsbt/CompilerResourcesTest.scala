@@ -2,7 +2,7 @@ package scala.tools.xsbt
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
 import java.nio.file.{Files, Path}
-import java.util.ServiceLoader
+import java.util.{Arrays, ServiceLoader}
 import java.util.function.Supplier
 import java.util.jar.{JarEntry, JarOutputStream}
 
@@ -43,13 +43,13 @@ class CompilerResourcesTest extends BridgeTesting {
   }
 
   private class OnDiskFile(path: Path) extends BasicVirtualFileRef(path.toString) with PathBasedFile {
-    def contentHash: Long = java.util.Arrays.hashCode(Files.readAllBytes(path)).toLong
+    def contentHash: Long = Arrays.hashCode(Files.readAllBytes(path)).toLong
     def input: InputStream = Files.newInputStream(path)
     def toPath: Path = path
   }
 
   private class InMemoryFile(id: String, content: Array[Byte]) extends BasicVirtualFileRef(id) with VirtualFile {
-    def contentHash: Long = java.util.Arrays.hashCode(content).toLong
+    def contentHash: Long = Arrays.hashCode(content).toLong
     def input: InputStream = new ByteArrayInputStream(content)
   }
 

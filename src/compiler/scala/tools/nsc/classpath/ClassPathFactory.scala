@@ -12,6 +12,7 @@
 
 package scala.tools.nsc.classpath
 
+import java.net.URL
 import scala.reflect.io.{AbstractFile, VirtualDirectory}
 import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
 import FileUtils.AbstractFileOps
@@ -92,7 +93,7 @@ object ClassPathFactory {
       val release = settings.releaseValue
       def load() = new InMemoryClassPath(new VirtualDirectoryClassPath(archive.load(release)) {
         // For the macro class loader, which reads the class path by its URLs.
-        override def asURLs: Seq[java.net.URL] = Seq(archive.classLoaderURL)
+        override def asURLs: Seq[URL] = Seq(archive.classLoaderURL)
       })
       if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
       // Keyed apart from a JAR on disk, whose value is of another class.

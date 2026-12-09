@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 
 /** The indexes of the JARs of a class path in one file, so that a compiler that starts cold opens and maps one file
@@ -141,7 +142,7 @@ public final class JarIndexPack implements AutoCloseable {
     try {
       ByteBuffer d = ByteBuffer.wrap(MessageDigest.getInstance("SHA-1").digest(of.getBytes(StandardCharsets.UTF_8)));
       return new Key(d.getLong(0), d.getLong(8));
-    } catch (java.security.NoSuchAlgorithmException e) {
+    } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException(e);
     }
   }

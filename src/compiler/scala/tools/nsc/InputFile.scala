@@ -15,8 +15,9 @@ package scala.tools.nsc
 import java.io.InputStream
 import java.nio.file.{Files, NoSuchFileException, Path}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
+import java.util.concurrent.ConcurrentHashMap
 
-import scala.reflect.io.{AbstractFile, VirtualFile}
+import scala.reflect.io.{AbstractFile, Path => IOPath, VirtualFile, ZipArchive}
 import scala.tools.nsc.classpath.InMemoryArchive
 import scala.tools.nsc.settings.{DefaultPathFactory, PathFactory}
 
@@ -92,7 +93,7 @@ object DiskFile {
 /** Resolves the paths given to the compiler through a `FileProvider`, and through `fallback` for those it does not claim. */
 final class FileProviderPathFactory(provider: FileProvider, fallback: PathFactory = DefaultPathFactory) extends PathFactory {
   // The file that the provider gave for each file on disk, by its path, for the versions it supplies.
-  private[this] val onDiskFiles = new java.util.concurrent.ConcurrentHashMap[Path, InputFile]
+  private[this] val onDiskFiles = new ConcurrentHashMap[Path, InputFile]
 
   /** The file to give the `CacheManager` as the input read from `path`. */
   def inputFile(path: Path): InputFile = onDiskFiles.get(path.toAbsolutePath.normalize) match {
@@ -106,7 +107,7 @@ final class FileProviderPathFactory(provider: FileProvider, fallback: PathFactor
       case Some(onDisk) =>
         onDiskFiles.put(onDisk.toAbsolutePath.normalize, file)
         // The provider vouches for a file that it supplies, so a JAR is not looked at to learn that it is one.
-        if (scala.reflect.io.Path.isExtensionJarOrZip(onDisk.toFile)) scala.reflect.io.ZipArchive.fromFile(onDisk.toFile)
+        if (IOPath.isExtensionJarOrZip(onDisk.toFile)) ZipArchive.fromFile(onDisk.toFile)
         else fallback.getDirectory(onDisk.toString)
       case None => new InMemoryArchive(file)
     }
