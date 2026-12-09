@@ -204,6 +204,13 @@ trait Plugins { global: Global =>
       "\nOptions for plugin '%s':\n%s\n".format(plug.name, help)
     }).mkString
 
+  /** The parent of the macro class loader, which is where a macro finds the compiler and any class of the tool
+    * that embeds it. Compilers share a cached macro class loader only if they name the same parent. A tool that
+    * defines its subclass of `Global` in a new class loader for each compile, and has no class that a macro needs,
+    * should name a loader that outlives those, or no macro class loader is shared.
+    */
+  protected def macroClassLoaderParent: ClassLoader = getClass.getClassLoader
+
   /** Obtains a `ClassLoader` instance used for macro expansion.
     *
     *  By default a new `ScalaClassLoader` is created using the classpath
@@ -221,8 +228,7 @@ trait Plugins { global: Global =>
         case _                        => af.file.toURI.toURL
       }
     } else global.classPath.asURLs
-    // The parent is part of what a loader is: compilers defined by different class loaders must not share one.
-    val parent = getClass.getClassLoader
+    val parent = macroClassLoaderParent
     // Where the class path is read through JAR indexes, so are the classes of macros: a `URLClassLoader` opens
     // every JAR that precedes the one with the class it is asked for.
     def indexedEntries: Option[Array[AnyRef]] =
