@@ -103,7 +103,7 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
   def absolute  = unsupported()
 
   /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
-  sealed abstract class Entry(name: String, path: String) extends VirtualFile(name, path) {
+  sealed abstract class Entry private[scala] (name: String, path: String) extends VirtualFile(name, path) {
     def this(path: String) = this(baseName(path), path)
     // have to keep this name for compat with sbt's compiler-interface
     def getArchive: ZipFile = null
@@ -169,7 +169,7 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 
   def close(): Unit
 }
-object ForeignZipArchive {
+private[scala] object ForeignZipArchive {
   /** Reads the entries of a [[ForeignZipArchive]]. */
   trait Reader {
     def input(entry: Int): InputStream
@@ -184,7 +184,7 @@ object ForeignZipArchive {
  *
  *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
  */
-final class ForeignZipArchive(file: JFile, reader: ForeignZipArchive.Reader) extends ZipArchive(file, None) {
+private[scala] final class ForeignZipArchive(file: JFile, reader: ForeignZipArchive.Reader) extends ZipArchive(file, None) {
   /** An entry that the reader knows by a number. A package listing creates one for each class, so it holds no more than that. */
   final class Member(name: String, path: String, entry: Int) extends Entry(name, path) {
     override def input: InputStream = reader.input(entry)
