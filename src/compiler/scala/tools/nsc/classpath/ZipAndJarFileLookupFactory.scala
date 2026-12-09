@@ -33,16 +33,15 @@ sealed trait ZipAndJarFileLookupFactory {
 
   def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
-    val release = settings.releaseValue
     if (disabled || !isJarOnDisk(zipFile)) {
       // Includes a JAR without a file, which `ClassPathFactory` handles unless it is a `ManifestResources`.
-      val result = createForZipFile(zipFile, release)
+      val result = createForZipFile(zipFile, settings)
       closeableRegistry.registerCloseable(result)
       result
     } else
     {
       val input = inputFile(zipFile, settings)
-      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), input :: Nil)(createForZipFile(zipFile, release))
+      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(discriminator(settings)), input :: Nil)(createForZipFile(zipFile, settings))
     }
   }
 
@@ -58,7 +57,10 @@ sealed trait ZipAndJarFileLookupFactory {
     case _                              => new DiskFile(zipFile.file.toPath)
   }
 
-  protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable
+  /** What distinguishes the entries that this factory creates for one JAR. */
+  protected def discriminator(settings: Settings): Any = settings.releaseValue
+
+  protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable
 }
 
 /**
@@ -89,8 +91,8 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
         case _           => input.version match { case s: String => Some(s); case _ => None }
       }
       def indexed: ClassPath with Closeable =
-        JarIndexClassPath.create(zipFile.file, indexDirectory, pack, attributes, version).getOrElse(createForZipFile(zipFile, settings.releaseValue))
-      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, packed, settings.releaseValue)), input :: Nil)(indexed)
+        JarIndexClassPath.create(zipFile.file, indexDirectory, pack, attributes, version).getOrElse(createForZipFile(zipFile, settings))
+      if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, packed, discriminator(settings))), input :: Nil)(indexed)
       else {
         val result = indexed
         closeableRegistry.registerCloseable(result)
@@ -199,9 +201,15 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable =
+  private def zipfs(settings: Settings): Boolean = settings.YclasspathZipfs.value && ZipFsClassPath.isSupported
+
+  override protected def discriminator(settings: Settings): Any =
+    if (zipfs(settings)) ("zipfs", settings.releaseValue) else settings.releaseValue
+
+  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
-    else ZipArchiveClassPath(zipFile.file, release)
+    else if (zipfs(settings)) new ZipFsClassPath(zipFile.file, settings.releaseValue)
+    else ZipArchiveClassPath(zipFile.file, settings.releaseValue)
 
   private def createWithoutUnderlyingFile(zipFile: AbstractFile) = zipFile match {
     case manifestRes: ManifestResources =>
@@ -232,7 +240,7 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
     override protected def isRequiredFileType(file: AbstractFile, siblingExists: String => Boolean): Boolean = file.isScalaOrJavaSource
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
+  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
 /** The compiler's part of a cache key. As a class of this compiler, it never equals a key made

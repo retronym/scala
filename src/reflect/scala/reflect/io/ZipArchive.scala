@@ -185,11 +185,20 @@ private[scala] object ForeignZipArchive {
  *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
  */
 private[scala] final class ForeignZipArchive(file: JFile, reader: ForeignZipArchive.Reader) extends ZipArchive(file, None) {
+  self =>
   /** An entry that the reader knows by a number. A package listing creates one for each class, so it holds no more than that. */
   final class Member(name: String, path: String, entry: Int) extends Entry(name, path) {
     override def input: InputStream = reader.input(entry)
     override def lastModified: Long = reader.lastModified
     override def sizeOption: Option[Int] = Some(reader.size(entry))
+  }
+
+  /** An entry that is read as a file of a file system on the JAR. */
+  final class FileMember(name: String, path: String, file: PlainNioFile) extends Entry(name, path) {
+    override def input: InputStream = file.input
+    override def lastModified: Long = self.lastModified
+    override def sizeOption: Option[Int] = file.sizeOption
+    override def toByteArray: Array[Byte] = file.toByteArray
   }
 
   def iterator: Iterator[Entry] = Iterator.empty
