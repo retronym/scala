@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 import scala.reflect.internal.settings.MutableSettings
 import scala.reflect.internal.{TreeGen => InternalTreeGen}
 import scala.reflect.io.AbstractFile
+import scala.util.control.NonFatal
 
 /** Flags that are constant per universe.
  *
@@ -508,7 +509,7 @@ abstract class SymbolTable extends macros.Universe
       closeables = Nil
       toClose.foreach { c =>
         debuglog("Closing " + c)
-        try c.close() catch { case scala.util.control.NonFatal(_) => }
+        try c.close() catch { case NonFatal(_) => }
       }
     }
 

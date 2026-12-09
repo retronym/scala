@@ -1,6 +1,10 @@
 package scala.tools.nsc.classpath
 
+import java.io.IOException
+import java.lang.module.{InvalidModuleDescriptorException, ModuleDescriptor}
+import java.lang.reflect.{InvocationTargetException, Method}
 import java.net.URI
+import java.util.Collections
 import javax.lang.model.element.{Element, ExecutableElement, ModuleElement, PackageElement, TypeElement, VariableElement}
 import javax.lang.model.`type`.{ArrayType, DeclaredType, TypeMirror}
 import javax.lang.model.util.Elements
@@ -23,7 +27,7 @@ object JavacJdkOracle {
   private final val MaxPerKind = 20
 
   /** Since Java 18. Before that, nothing public says which file a module of a javac task was read from. */
-  private val getFileObjectOf: Option[java.lang.reflect.Method] =
+  private val getFileObjectOf: Option[Method] =
     try Some(classOf[Elements].getMethod("getFileObjectOf", classOf[Element])) catch { case _: NoSuchMethodException => None }
 
   def isSupported: Boolean = getFileObjectOf.isDefined
@@ -54,7 +58,7 @@ object JavacJdkOracle {
         def report(d: Diagnostic[_ <: JavaFileObject]): Unit = if (d.getKind == Diagnostic.Kind.ERROR) errors += d.getMessage(null)
       }
       try {
-        val task = ToolProvider.getSystemJavaCompiler.getTask(null, null, listener, options.asJava, null, java.util.Collections.singletonList(nothing)).asInstanceOf[JavacTask]
+        val task = ToolProvider.getSystemJavaCompiler.getTask(null, null, listener, options.asJava, null, Collections.singletonList(nothing)).asInstanceOf[JavacTask]
         task.analyze()
         task.getElements
       } catch {
@@ -82,11 +86,11 @@ object JavacJdkOracle {
       try getFileObjectOf.map(_.invoke(elements, module)) match {
         case Some(obj: JavaFileObject) =>
           val in = obj.openInputStream()
-          try java.lang.module.ModuleDescriptor.read(in).packages.asScala finally in.close()
+          try ModuleDescriptor.read(in).packages.asScala finally in.close()
         case _ => Nil
       } catch {
         // javac throws a NullPointerException for a module of an older release.
-        case _: java.lang.reflect.InvocationTargetException | _: java.io.IOException | _: java.lang.module.InvalidModuleDescriptorException => Nil
+        case _: InvocationTargetException | _: IOException | _: InvalidModuleDescriptorException => Nil
       }
 
     // The description of an older release holds the classes outside its API that classes of the API extend or,
