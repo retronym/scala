@@ -24,17 +24,19 @@ class CompilerResourcesTest extends BridgeTesting {
     val created = mutable.ListBuffer.empty[(String, AnyRef, List[String])]
     private val values = mutable.Map.empty[(String, AnyRef, List[String]), AutoCloseable]
     private var leases = 0
+    // Those of compilers. A zip file system is leased by the class path entry that reads it, which is kept here.
     def openLeases: Int = synchronized(leases)
 
     def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: java.util.List[VirtualFile], create: Supplier[V]): CompilerResources.Lease[V] = synchronized {
       val ids = inputs.asScala.toList.map(_.id)
       acquired += ((kind, ids))
       val v = values.getOrElseUpdate((kind, key, ids), { created += ((kind, key, ids)); create.get() }).asInstanceOf[V]
-      leases += 1
+      val ofACompiler = kind != "zipfs"
+      if (ofACompiler) leases += 1
       new CompilerResources.Lease[V] {
         private var open = true
         def value(): V = v
-        def close(): Unit = Resources.this.synchronized { if (open) { open = false; leases -= 1 } }
+        def close(): Unit = Resources.this.synchronized { if (open) { open = false; if (ofACompiler) leases -= 1 } }
       }
     }
 
