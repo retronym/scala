@@ -88,6 +88,12 @@ object CacheManager {
   /** The pack of the JAR indexes of a directory, by the directory. */
   final val JarIndexPack = "jar-index-pack"
 
+  /** The open zip file system of a JAR: a `java.nio.file.FileSystem`, under a key that is the `releaseVersion` it was
+   *  opened with (`"runtime"` for that of the running JDK). The key and the value are JDK types so that every reader
+   *  of JARs in the JVM, javac and compilers in other class loaders included, can lease the one file system.
+   */
+  final val ZipFileSystem = "zipfs"
+
   /** One compiler's hold on a value. */
   trait Lease[+V] extends AutoCloseable {
     def value: V

@@ -96,7 +96,13 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
 
   /** Closes every value that is not leased. */
   def releaseUnused(): Unit = entries.synchronized {
-    entries.values.filter(_.leases == 0).toList.foreach(retire)
+    // Closing a value ends the leases that it holds, as a class path entry does that of its file system.
+    def unused = entries.values.filter(_.leases == 0).toList
+    var closing = unused
+    while (closing.nonEmpty) {
+      closing.foreach(retire)
+      closing = unused
+    }
   }
 
   /** Stops sharing every value. Those still leased are closed when their last lease ends. */

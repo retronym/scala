@@ -35,13 +35,13 @@ sealed trait ZipAndJarFileLookupFactory {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
     if (disabled || !isJarOnDisk(zipFile)) {
       // Includes a JAR without a file, which `ClassPathFactory` handles unless it is a `ManifestResources`.
-      val result = createForZipFile(zipFile, settings)
+      val result = createForZipFile(zipFile, settings, closeableRegistry)
       closeableRegistry.registerCloseable(result)
       result
     } else
     {
       val input = inputFile(zipFile, settings)
-      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(discriminator(settings)), input :: Nil)(createForZipFile(zipFile, settings))
+      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(discriminator(settings)), input :: Nil)(createForZipFile(zipFile, settings, closeableRegistry))
     }
   }
 
@@ -60,7 +60,7 @@ sealed trait ZipAndJarFileLookupFactory {
   /** What distinguishes the entries that this factory creates for one JAR. */
   protected def discriminator(settings: Settings): Any = settings.releaseValue
 
-  protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable
+  protected def createForZipFile(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath with Closeable
 }
 
 /**
@@ -91,7 +91,7 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
         case _           => input.version match { case s: String => Some(s); case _ => None }
       }
       def indexed: ClassPath with Closeable =
-        JarIndexClassPath.create(zipFile.file, indexDirectory, pack, attributes, version).getOrElse(createForZipFile(zipFile, settings))
+        JarIndexClassPath.create(zipFile.file, indexDirectory, pack, attributes, version).getOrElse(createForZipFile(zipFile, settings, closeableRegistry))
       if (caching) closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(("jar-index", indexDirectory, packed, discriminator(settings))), input :: Nil)(indexed)
       else {
         val result = indexed
@@ -206,8 +206,9 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
   override protected def discriminator(settings: Settings): Any =
     if (zipfs(settings)) ("zipfs", settings.releaseValue) else settings.releaseValue
 
-  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable =
+  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
+    else if (zipfs(settings) && isJarOnDisk(zipFile)) new ZipFsClassPath(zipFile.file, settings.releaseValue, inputFile(zipFile, settings), closeableRegistry.cacheManager)
     else if (zipfs(settings)) new ZipFsClassPath(zipFile.file, settings.releaseValue)
     else ZipArchiveClassPath(zipFile.file, settings.releaseValue)
 
@@ -240,7 +241,7 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
     override protected def isRequiredFileType(file: AbstractFile, siblingExists: String => Boolean): Boolean = file.isScalaOrJavaSource
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
+  override protected def createForZipFile(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
 /** The compiler's part of a cache key. As a class of this compiler, it never equals a key made

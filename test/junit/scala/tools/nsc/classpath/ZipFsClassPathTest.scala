@@ -12,7 +12,7 @@ import org.junit.{Before, Test}
 import scala.reflect.internal.util.BatchSourceFile
 import scala.reflect.io.{AbstractFile, VirtualDirectory}
 import scala.tools.nsc.reporters.StoreReporter
-import scala.tools.nsc.{CloseableRegistry, Global, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DefaultCacheManager, DiskFile, Global, Settings}
 
 class ZipFsClassPathTest {
   @Before def needsAZipFileSystemThatReadsWithoutALock(): Unit = assumeTrue(ZipFsClassPath.isSupported)
@@ -72,6 +72,30 @@ class ZipFsClassPathTest {
       assertEquals(List("A" -> "nine", "B" -> "added"), classes("9"))
       assertEquals("the running JDK's release, as javac has it", List("A" -> "nine", "B" -> "added"), classes(""))
     } finally registry.close()
+  }
+
+  @Test def theFileSystemIsLeasedForAnyReaderOfTheJar(): Unit = {
+    val file = jar(multiRelease = false, "p/A.class" -> "content")
+    val manager = new DefaultCacheManager(-1)
+    val registry = new CloseableRegistry(manager)
+    def lease(release: String) =
+      manager.acquire[java.nio.file.FileSystem](CacheManager.ZipFileSystem, release, new DiskFile(file) :: Nil, () => throw new AssertionError(s"no file system is leased for $release"))
+    try {
+      assertEquals(List("A" -> "content"), zipfs(file, registry, "").classes(PackageName("p")).map(c => c.name -> text(c.file)))
+      zipfs(file, registry, "11")
+      // What javac's file manager is given: the file system itself, under a key of JDK types.
+      for (release <- List("runtime", "11")) {
+        val shared = lease(release)
+        try assertEquals("content", new String(Files.readAllBytes(shared.value.getPath("/p/A.class"))))
+        finally shared.close()
+      }
+      val held = lease("runtime")
+      registry.close()
+      assertTrue("open while another reader holds it", held.value.isOpen)
+      held.close()
+      manager.close()
+      assertFalse(held.value.isOpen)
+    } finally { registry.close(); manager.close() }
   }
 
   @Test def aClassWithTastyBesideItIsLeftOut(): Unit = {
