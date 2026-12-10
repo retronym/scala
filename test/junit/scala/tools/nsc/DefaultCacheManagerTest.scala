@@ -147,6 +147,61 @@ class DefaultCacheManagerTest {
     assertEquals(Nil, closers)
   }
 
+  private def withFiles[A](n: Int)(body: List[Path] => A): A = {
+    val files = List.fill(n)(Files.createTempFile("DefaultCacheManagerTest", ".jar"))
+    try body(files) finally files.foreach(Files.deleteIfExists(_))
+  }
+
+  @Test def overTheLimitTheLeastRecentlyAcquiredUnusedValueIsClosed(): Unit = withFiles(4) { case List(a, b, c, d) =>
+    val manager = new DefaultCacheManager(-1, maxUnused = 2)
+    def use(f: Path) = { val lease = manager.get(f); val v = lease.value; lease.close(); v }
+    val (va, vb) = (use(a), use(b))
+    assertEquals(0, va.closed + vb.closed)
+    val vc = use(c)
+    assertEquals("the oldest is closed", (1, 0, 0), (va.closed, vb.closed, vc.closed))
+    assertSame("acquired again, so no longer the oldest", vb, use(b))
+    val vd = use(d)
+    assertEquals((1, 0, 1, 0), (va.closed, vb.closed, vc.closed, vd.closed))
+    assertEquals(2, manager.size)
+    assertEquals(2L, manager.evicted)
+    assertNotSame("closed, so made again", va, use(a))
+  }
+
+  @Test def aLeasedValueIsNotClosedByTheLimit(): Unit = withFiles(2) { case List(a, b) =>
+    val manager = new DefaultCacheManager(-1, maxUnused = 0)
+    val held = manager.get(a)
+    val other = manager.get(b)
+    val (va, vb) = (held.value, other.value)
+    other.close()
+    assertEquals((0, 1), (va.closed, vb.closed))
+    held.close()
+    assertEquals(1, va.closed)
+    assertEquals(0, manager.size)
+  }
+
+  @Test def theLimitCountsAValueThatAClosedValueLeased(): Unit = withFiles(2) { case List(a, b) =>
+    // As a class path entry leases the file system of its JAR.
+    val manager = new DefaultCacheManager(-1, maxUnused = 2)
+    final class Outer(val inner: CacheManager.Lease[Value]) extends Closeable {
+      var closed = 0
+      def close(): Unit = { closed += 1; inner.close() }
+    }
+    def use(f: Path) = {
+      val lease = manager.acquire[Outer]("outer", "", new DiskFile(f) :: Nil, () => new Outer(manager.get(f)))
+      val v = lease.value; lease.close(); v
+    }
+    val (oa, ob) = (use(a), use(b))
+    assertEquals("two unused values, each leasing one more", (0, 0, 4), (oa.closed, ob.closed, manager.size))
+    val third = Files.createTempFile("DefaultCacheManagerTest", ".jar")
+    try {
+      val oc = use(third)
+      // The oldest value goes, then what it leased, which is older than the values acquired since.
+      assertEquals((1, 1), (oa.closed, oa.inner.value.closed))
+      assertEquals((0, 0, 0, 0), (ob.closed, ob.inner.value.closed, oc.closed, oc.inner.value.closed))
+      assertEquals(4, manager.size)
+    } finally Files.deleteIfExists(third)
+  }
+
   @Test def failedCreationIsNotCached(): Unit = withFile { f =>
     val manager = new DefaultCacheManager(deferCloseMillis)
     def failing() = manager.acquire[Value](Kind, "", new DiskFile(f) :: Nil, () => throw new IOException("unreadable"))
