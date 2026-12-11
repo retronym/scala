@@ -25,7 +25,6 @@ import scala.reflect.macros.compiler.DefaultMacroCompiler
 import scala.reflect.macros.runtime.{AbortMacroException, MacroRuntimes}
 import scala.reflect.macros.util._
 import scala.reflect.runtime.ReflectionUtils
-import scala.tools.nsc.classpath.FileBasedCache
 import scala.tools.reflect.FastTrack
 import scala.util.control.ControlThrowable
 import scala.util.control.NonFatal
@@ -922,12 +921,6 @@ trait Macros extends MacroRuntimes with Traces with Helpers {
           tree
       })
     }.transform(expandee)
-}
-
-object Macros {
-  // Keyed by the parent of the loader, which is the loader of the compiler that asks.
-  final val macroClassLoadersCache =
-    new FileBasedCache[ClassLoader, ScalaClassLoader.URLClassLoader]()
 }
 
 trait MacrosStats {

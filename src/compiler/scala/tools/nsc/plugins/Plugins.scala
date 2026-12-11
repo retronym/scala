@@ -13,15 +13,15 @@
 package scala.tools.nsc
 package plugins
 
+import java.io.Closeable
 import java.net.URL
 import java.util
 
 import scala.reflect.internal.util.ScalaClassLoader
 import scala.reflect.io.Path
 import scala.tools.nsc.Reporting.WarningCategory
-import scala.tools.nsc.classpath.FileBasedCache
-import scala.tools.nsc.plugins.Plugin.pluginClassLoadersCache
-import scala.tools.nsc.typechecker.Macros
+import scala.reflect.io.AbstractFile
+import scala.tools.nsc.classpath.{AggregateClassPath, CacheKey, IndexedClassLoader, InMemoryArchive, JarIndexClassPath}
 import scala.tools.nsc.util.ClassPath
 import scala.tools.util.PathResolver.Defaults
 
@@ -69,7 +69,7 @@ trait Plugins { global: Global =>
   protected def findPluginClassLoader(classpath: Seq[Path]): ClassLoader = {
     def newLoader = () => {
       val compilerLoader = classOf[Plugin].getClassLoader
-      val urls = classpath map (_.toURL)
+      val urls = classpath map pluginURL
       new ScalaClassLoader.URLClassLoader(urls, compilerLoader) {
         // scala/bug#11666 no parent delegation for plugin.xml to avoid getting plugin.xml from parent classloader
 
@@ -85,28 +85,57 @@ trait Plugins { global: Global =>
       }
     }
 
-    cachedClassLoader(pluginClassLoadersCache, (), classpath.map(_.toURL), settings.YcachePluginClassLoader.value, closeableRegistry)(newLoader)
+    cachedClassLoader(CacheManager.PluginClassLoader, classOf[Plugin].getClassLoader, classpath.map(pluginURL), settings.YcachePluginClassLoader.value, closeableRegistry)(newLoader)
+  }
+
+  // Where a class loader reads an entry of `-Xplugin`, which may be a JAR that the build tool holds in memory.
+  private def pluginURL(entry: Path): URL = settings.pathFactory match {
+    case _: FileProviderPathFactory =>
+      settings.pathFactory.getDirectory(entry.path) match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => entry.toURL
+      }
+    case _ => entry.toURL
   }
 
   /**
-   * The classloader for `classpath`, shared with other compilers as far as `policy` allows.
+   * The classloader for `classpath`, obtained from the `CacheManager` as the given kind if `policy` allows,
+   * which by default shares it with other compilers.
    *
    * Sharing avoids repeating the classloading, static initialization and JIT warmup of
    * plugins and macros in each compiler, as measured in https://github.com/scala/scala-dev/issues/458.
    */
-  private def cachedClassLoader[K](cache: FileBasedCache[K, ScalaClassLoader.URLClassLoader], key: K, classpath: Seq[URL], policy: String,
-                                   registry: CloseableRegistry, onUncacheable: String => Unit = _ => ())
-                                  (newLoader: () => ScalaClassLoader.URLClassLoader): ScalaClassLoader.URLClassLoader = {
-    val disableCache = policy == settings.CachePolicy.None.name
-    val checkStamps = policy == settings.CachePolicy.LastModified.name
-    cache.checkCacheability(classpath, checkStamps, disableCache) match {
-      case Left(reason) =>
-        onUncacheable(reason)
-        val loader = newLoader()
-        registry.registerCloseable(loader)
-        loader
-      case Right(paths) =>
-        cache.getOrCreate(key, paths, newLoader, registry, checkStamps)
+  private def cachedClassLoader[L <: ClassLoader with AutoCloseable](kind: String, parent: ClassLoader, classpath: Seq[URL], policy: String, registry: CloseableRegistry,
+                                onUncacheable: String => Unit = _ => ())
+                               (newLoader: () => L): L = {
+    def uncached(reason: String) = {
+      onUncacheable(reason)
+      val loader = newLoader()
+      registry.registerCloseable(loader)
+      loader
+    }
+    // The file behind each entry: a JAR that the build tool holds in memory, or a file on disk.
+    lazy val files: Seq[(URL, Option[InputFile])] = classpath.filterNot(_.getProtocol == "jrt").map { url =>
+      url -> InMemoryArchive.ofClassLoaderURL(url).map(_.inputFile).orElse {
+        // Null or an exception for a URL that is not of a file, as is that of a virtual directory.
+        (try AbstractFile.getURL(url) catch { case _: IllegalArgumentException => null }) match {
+          case null                      => None
+          case file if file.file == null => None
+          case file                      => Some(new DiskFile(file.file.toPath))
+        }
+      }
+    }
+    lazy val paths = files.map(_._2.get)
+    if (policy == settings.CachePolicy.None.name) uncached("caching is disabled due to a policy setting")
+    else if (files.exists(_._2.isEmpty))
+      uncached(s"caching is disabled because of the following classpath elements: ${files.collect { case (url, None) => url }.mkString(", ")}.")
+    else if (policy == settings.CachePolicy.Always.name)
+      // The user asked for the loader to be reused whatever happens to its files, so none is an input to validate.
+      registry.acquire(kind, CacheKey((parent, paths.map(_.id))), Nil)(newLoader())
+    else {
+      val unstable = files.zip(paths).collect { case ((url, _), path) if !cacheManager.isStable(path) => url }
+      if (unstable.nonEmpty) uncached(s"caching is disabled because of the following classpath elements: ${unstable.mkString(", ")}.")
+      else registry.acquire(kind, CacheKey(parent), paths)(newLoader())
     }
   }
 
@@ -195,18 +224,43 @@ trait Plugins { global: Global =>
       for {
         file <- ClassPath.expandPath(settings.YmacroClasspath.value, expandStar = true)
         af <- Option(settings.pathFactory.getDirectory(file))
-      } yield af.file.toURI.toURL
+      } yield af match {
+        case archive: InMemoryArchive => archive.classLoaderURL
+        case _                        => af.file.toURI.toURL
+      }
     } else global.classPath.asURLs
     val parent = macroClassLoaderParent
-    def newLoader: () => ScalaClassLoader.URLClassLoader = () => {
+    // Where the class path is read through JAR indexes, so are the classes of macros: a `URLClassLoader` opens
+    // every JAR that precedes the one with the class it is asked for.
+    def indexedEntries: Option[Array[AnyRef]] =
+      if (settings.YmacroClasspath.isSetByUser) None
+      else {
+        def flatten(cp: ClassPath): Seq[ClassPath] = cp match {
+          case AggregateClassPath(entries) => entries.flatMap(flatten)
+          case entry                                                 => entry :: Nil
+        }
+        val entries = flatten(global.classPath)
+        if (!entries.exists(_.isInstanceOf[JarIndexClassPath])) None
+        else Some(entries.iterator.flatMap {
+          case indexed: JarIndexClassPath => indexed.indexForClassLoader match {
+            case Some(index) => index :: Nil
+            case None        => indexed.asURLs
+          }
+          case entry                                                => entry.asURLs.filterNot(_.getProtocol == "jrt")
+        }.toArray[AnyRef])
+      }
+    def newLoader: () => ClassLoader with Closeable = () => {
       analyzer.macroLogVerbose("macro classloader: initializing from -cp: %s".format(classpath))
-      ScalaClassLoader.fromURLs(classpath, parent)
+      indexedEntries match {
+        case Some(entries) => new IndexedClassLoader(entries, parent)
+        case None          => ScalaClassLoader.fromURLs(classpath, parent)
+      }
     }
 
     // A loader is asked for in each run, and held until the end of that run.
-    val heldForThisRun = new CloseableRegistry
+    val heldForThisRun = new CloseableRegistry(cacheManager)
     perRunCaches.recordCloseable(heldForThisRun)
-    cachedClassLoader(Macros.macroClassLoadersCache, parent, classpath, settings.YcacheMacroClassLoader.value, heldForThisRun,
+    cachedClassLoader(CacheManager.MacroClassLoader, parent, classpath, settings.YcacheMacroClassLoader.value, heldForThisRun,
       onUncacheable = msg => analyzer.macroLogVerbose(s"macro classloader: $msg."))(newLoader)
   }
 }

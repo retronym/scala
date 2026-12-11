@@ -350,6 +350,8 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   @deprecated("Unused setting will be removed", since="2.13")
   val Yreplsync       = new BooleanSetting    ("-Yrepl-sync", "Legacy setting for sbt compatibility, unused.", default = false).internalOnly()
   val Yscriptrunner   = StringSetting     ("-Yscriptrunner", "classname", "Specify a scala.tools.nsc.ScriptRunner (default, resident, shutdown, or a class name).", "default")
+  val YjarIndex = StringSetting("-Yjar-index", "directory", "Read class path JARs through an index of each JAR, kept in this directory.", "")
+  val YjarIndexPack = BooleanSetting("-Yjar-index-pack", "Keep the JAR indexes of -Yjar-index in one file.")
   val YclasspathZipfs = BooleanSetting("-Yclasspath-zipfs", "Read class path JARs through the JDK's zip file system, on JDK 17 or later. Off: through java.util.zip.ZipFile.", default = true)
   val YdisableFlatCpCaching  = BooleanSetting    ("-Yno-flat-classpath-cache", "Do not cache flat classpath representation of classpath elements from jars across compiler instances.").withAbbreviation("-YdisableFlatCpCaching")
   // Zinc adds YdisableFlatCpCaching automatically for straight-to-JAR compilation, this is a way to override that choice.

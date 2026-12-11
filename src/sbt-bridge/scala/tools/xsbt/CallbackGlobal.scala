@@ -82,9 +82,13 @@ sealed abstract class CallbackGlobal(
 }
 
 /** Defines the implementation of Zinc with all its corresponding phases. */
-sealed class ZincCompiler(settings: Settings, dreporter: DelegatingReporter, output: Output)
+sealed class ZincCompiler(settings: Settings, dreporter: DelegatingReporter, output: Output, zincCacheManager: CacheManager)
     extends CallbackGlobal(settings, dreporter, output)
     with ZincGlobalCompat {
+
+  def this(settings: Settings, dreporter: DelegatingReporter, output: Output) = this(settings, dreporter, output, null)
+
+  override def cacheManager: CacheManager = if (zincCacheManager == null) super.cacheManager else zincCacheManager
 
   // AnalysisCallback3 only exists in recent Zinc
   private lazy val callback3Opt =

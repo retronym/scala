@@ -169,14 +169,30 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 
   def close(): Unit
 }
-/** A JAR whose entries are read by other means than this class, such as through a file system on the JAR.
+private[scala] object ForeignZipArchive {
+  /** Reads the entries of a [[ForeignZipArchive]]. */
+  trait Reader {
+    def input(entry: Int): InputStream
+    def size(entry: Int): Int
+    def lastModified: Long
+  }
+}
+
+/** A JAR whose entries are read by other means than this class, such as through an index of the JAR.
  *
  *  It is an archive so that a tool that asks a class file for its JAR, as Zinc does through the type of the file, gets one.
  *
  *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
  */
-private[scala] final class ForeignZipArchive(file: JFile) extends ZipArchive(file, None) {
+private[scala] final class ForeignZipArchive(file: JFile, reader: ForeignZipArchive.Reader) extends ZipArchive(file, None) {
   self =>
+  /** An entry that the reader knows by a number. A package listing creates one for each class, so it holds no more than that. */
+  final class Member(name: String, path: String, entry: Int) extends Entry(name, path) {
+    override def input: InputStream = reader.input(entry)
+    override def lastModified: Long = reader.lastModified
+    override def sizeOption: Option[Int] = Some(reader.size(entry))
+  }
+
   /** An entry that is read as a file of a file system on the JAR. */
   final class FileMember(name: String, path: String, file: PlainNioFile) extends Entry(name, path) {
     override def input: InputStream = file.input
@@ -199,7 +215,6 @@ private[scala] final class ForeignZipArchive(file: JFile) extends ZipArchive(fil
     case _                    => false
   }
 }
-
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
 final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArchive(file, release) {
   def this(file: JFile) = this(file, None)
@@ -253,7 +268,7 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
 
   // Reads through the archive's shared ZipFile, which stays open until `close()`. An open ZipFile
   // forbids mutation of the file on Windows. `Global.close` closes it, after a short delay
-  // (FileBasedCache.deferCloseMs) if classpath caching is enabled. Slightly faster than LazyEntry.
+  // (scalac.filebasedcache.defer.close.ms) if classpath caching is enabled. Slightly faster than LazyEntry.
   private[this] class LeakyEntry(
     name: String,
     zipName: String,

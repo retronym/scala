@@ -20,7 +20,7 @@ import java.util.Collections
 import scala.jdk.CollectionConverters._
 import scala.reflect.internal.JDK9Reflectors
 import scala.reflect.io.{AbstractFile, PlainFile, PlainNioFile}
-import scala.tools.nsc.CloseableRegistry
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile}
 import scala.tools.nsc.classpath.PackageNameUtils.{packageContains, separatePkgAndClassNames}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation, EfficientClassPath}
 import scala.util.Properties.{isJavaAtLeast, javaHome}
@@ -138,9 +138,6 @@ trait JFileDirectoryLookup[FileEntryType <: ClassRepresentation] extends Directo
 }
 
 object JrtClassPath {
-  private val jrtClassPathCache = new FileBasedCache[Option[String], JrtClassPath]()
-  private val ctSymClassPathCache = new FileBasedCache[String, CtSymClassPath]()
-
   /** Applies `f` to `path`, or to the same path of a file system from `reopen` if the file system of `path` is closed.
    *  A symbol can be completed after its compiler is closed, as it can for a class of a JAR. */
   private[classpath] def reading[T](path: Path, reopen: () => FileSystem)(f: Path => T): T =
@@ -181,7 +178,7 @@ object JrtClassPath {
       val ctSym = Paths.get(javaHome).resolve("lib").resolve("ct.sym")
       if (Files.notExists(ctSym)) Nil
       else {
-        val classPath = ctSymClassPathCache.getOrCreate(v, ctSym :: Nil, () => new CtSymClassPath(ctSym, v.toInt), closeableRegistry, checkStamps = true)
+        val classPath = closeableRegistry.acquire(CacheManager.CtSymClasspath, CacheKey(v), new DiskFile(ctSym) :: Nil)(new CtSymClassPath(ctSym, v.toInt))
         List(classPath)
       }
     } catch {
@@ -189,7 +186,7 @@ object JrtClassPath {
     }
   private def createJrt(systemPath: Option[String], closeableRegistry: CloseableRegistry): List[JrtClassPath] =
     try {
-      val classPath = jrtClassPathCache.getOrCreate(systemPath, Nil, () => {
+      val classPath = closeableRegistry.acquire(CacheManager.JrtClasspath, CacheKey(systemPath), Nil) {
         systemPath match {
           case Some(javaHome) =>
             val open = () => FileSystems.newFileSystem(URI.create("jrt:/"), Collections.singletonMap("java.home", javaHome))
@@ -197,7 +194,7 @@ object JrtClassPath {
           case None =>
             new JrtClassPath(FileSystems.getFileSystem(URI.create("jrt:/")), closeFS = false)
         }
-      }, closeableRegistry, checkStamps = false)
+      }
       List(classPath)
     } catch {
       case _: ProviderNotFoundException | _: FileSystemNotFoundException => Nil

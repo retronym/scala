@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 import scala.reflect.io.{AbstractFile, ForeignZipArchive, PlainNioFile}
+import scala.tools.nsc.{CacheManager, InputFile}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation, EfficientClassPath}
 
 import FileUtils.{classNameToTasty, endsClass, mayBeValidPackage}
@@ -34,18 +35,25 @@ import FileUtils.{classNameToTasty, endsClass, mayBeValidPackage}
  *
  *  A package is listed when it is first asked for, and the listing kept for the compilers that follow.
  */
-final class ZipFsClassPath(val zipFile: File, release: Option[String]) extends EfficientClassPath with NoSourcePaths with Closeable {
+final class ZipFsClassPath private (val zipFile: File, release: Option[String], lease: CacheManager.Lease[FileSystem]) extends EfficientClassPath with NoSourcePaths with Closeable {
+  /** An entry with a file system of its own. */
+  def this(zipFile: File, release: Option[String]) = this(zipFile, release, null)
+
+  /** An entry that reads the JAR through the file system that `manager` shares with every other reader of it. */
+  def this(zipFile: File, release: Option[String], input: InputFile, manager: CacheManager) =
+    this(zipFile, release, manager.acquire[FileSystem](CacheManager.ZipFileSystem, ZipFsClassPath.releaseVersion(release), input :: Nil, () => ZipFsClassPath.open(zipFile.toPath, release)))
+
   import ZipFsClassPath._
 
   // A class is read, and a package listed, after `close` when a symbol is completed after its compiler is closed.
   // The file system is then opened again for that one read.
   private val reopen = () => open(zipFile.toPath, release)
   private def reading[T](path: Path)(f: Path => T): T = JrtClassPath.reading(path, reopen)(f)
-  private val fileSystem: FileSystem = reopen()
+  private val fileSystem: FileSystem = if (lease != null) lease.value else reopen()
 
   // A class file is an entry of an archive, so that a tool that asks it for its JAR gets one, as Zinc does through
   // the type of the file.
-  private val archive = new ForeignZipArchive(zipFile)
+  private val archive = new ForeignZipArchive(zipFile, null)
   private def member(file: Path): AbstractFile = {
     val path = file.toString
     new archive.FileMember(file.getFileName.toString, if (path.startsWith("/")) path.substring(1) else path, new PlainNioFile(file, reopen))
@@ -106,7 +114,7 @@ final class ZipFsClassPath(val zipFile: File, release: Option[String]) extends E
   // Used by sbt's dependency extraction for every class that a compile refers to.
   override def findClass(className: String): Option[ClassRepresentation] = classFile(className).map(ClassFileEntryImpl(_))
 
-  override def close(): Unit = fileSystem.close()
+  override def close(): Unit = if (lease != null) lease.close() else fileSystem.close()
 }
 
 object ZipFsClassPath {
@@ -120,10 +128,12 @@ object ZipFsClassPath {
   val isSupported: Boolean = scala.util.Properties.isJavaAtLeast("17")
 
   // A file system from the provider is not registered by its path, so several can be open on one JAR.
+  private def releaseVersion(release: Option[String]): String = release.getOrElse("runtime")
+
   private def open(jar: Path, release: Option[String]): FileSystem = {
     val env = new HashMap[String, Any]
     // The release whose view of a multi-release JAR is read: that of `-release`, or else of the running JDK, as javac has it.
-    env.put("releaseVersion", release.getOrElse("runtime"))
+    env.put("releaseVersion", releaseVersion(release))
     // As javac has it: the times of entries are not read from their extra fields.
     env.put("zipinfo-time", "false")
     provider.newFileSystem(jar, env)
