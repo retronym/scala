@@ -34,22 +34,25 @@ import scala.util.control.NonFatal
  */
 sealed trait ZipAndJarFileLookupFactory {
   case class ZipSettings(releaseValue: Option[String])
-  private val cache = new FileBasedCache[ZipSettings, ClassPath with Closeable]
+  private val cache = new FileBasedCache[Any, ClassPath with Closeable]
 
   def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
     val zipSettings = ZipSettings(settings.releaseValue)
     cache.checkCacheability(zipFile.toURL :: Nil, checkStamps = true, disableCache = disabled) match {
       case Left(_) =>
-        val result: ClassPath with Closeable = createForZipFile(zipFile, zipSettings)
+        val result: ClassPath with Closeable = createForZipFile(zipFile, zipSettings, settings)
         closeableRegistry.registerCloseable(result)
         result
       case Right(paths) =>
-        cache.getOrCreate(zipSettings, paths, () => createForZipFile(zipFile, zipSettings), closeableRegistry, checkStamps = true)
+        cache.getOrCreate(cacheKey(zipSettings, settings), paths, () => createForZipFile(zipFile, zipSettings, settings), closeableRegistry, checkStamps = true)
     }
   }
 
-  protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable
+  /** What distinguishes the entries that this factory creates for one JAR. */
+  protected def cacheKey(zipSettings: ZipSettings, settings: Settings): Any = zipSettings
+
+  protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings, settings: Settings): ClassPath with Closeable
 }
 
 /**
@@ -157,8 +160,14 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable =
+  private def zipfs(settings: Settings): Boolean = settings.YclasspathZipfs.value && ZipFsClassPath.isSupported
+
+  override protected def cacheKey(zipSettings: ZipSettings, settings: Settings): Any =
+    if (zipfs(settings)) ("zipfs", zipSettings) else zipSettings
+
+  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings, settings: Settings): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
+    else if (zipfs(settings)) new ZipFsClassPath(zipFile.file, zipSettings.releaseValue)
     else ZipArchiveClassPath(zipFile.file, zipSettings.releaseValue)
 
   private def createWithoutUnderlyingFile(zipFile: AbstractFile) = zipFile match {
@@ -188,7 +197,7 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
     override protected def isRequiredFileType(file: AbstractFile, siblingExists: String => Boolean): Boolean = file.isScalaOrJavaSource
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
+  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings, settings: Settings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
 /**

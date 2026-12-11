@@ -103,7 +103,8 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
   def absolute  = unsupported()
 
   /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
-  sealed abstract class Entry(path: String) extends VirtualFile(baseName(path), path) {
+  sealed abstract class Entry private[scala] (name: String, path: String) extends VirtualFile(name, path) {
+    def this(path: String) = this(baseName(path), path)
     // have to keep this name for compat with sbt's compiler-interface
     def getArchive: ZipFile = null
     override def underlyingSource = Some(self)
@@ -168,6 +169,37 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 
   def close(): Unit
 }
+/** A JAR whose entries are read by other means than this class, such as through a file system on the JAR.
+ *
+ *  It is an archive so that a tool that asks a class file for its JAR, as Zinc does through the type of the file, gets one.
+ *
+ *  ''Note:  This library is considered experimental and should not be used unless you know what you are doing.''
+ */
+private[scala] final class ForeignZipArchive(file: JFile) extends ZipArchive(file, None) {
+  self =>
+  /** An entry that is read as a file of a file system on the JAR. */
+  final class FileMember(name: String, path: String, file: PlainNioFile) extends Entry(name, path) {
+    override def input: InputStream = file.input
+    override def lastModified: Long = self.lastModified
+    override def sizeOption: Option[Int] = file.sizeOption
+    override def toByteArray: Array[Byte] = file.toByteArray
+  }
+
+  def iterator: Iterator[Entry] = Iterator.empty
+  def name         = file.getName
+  def path         = file.getPath
+  def input        = File(file).inputStream()
+  def lastModified = file.lastModified
+  def close(): Unit = ()
+
+  override def canEqual(other: Any) = other.isInstanceOf[ForeignZipArchive]
+  override def hashCode() = file.hashCode
+  override def equals(that: Any) = that match {
+    case x: ForeignZipArchive => file.getAbsoluteFile == x.file.getAbsoluteFile
+    case _                    => false
+  }
+}
+
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
 final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArchive(file, release) {
   def this(file: JFile) = this(file, None)
