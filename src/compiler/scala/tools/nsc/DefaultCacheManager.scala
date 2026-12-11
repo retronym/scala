@@ -29,13 +29,18 @@ import scala.util.control.NonFatal
  *                           a build ends or a file is about to be overwritten.
  *  @param checkStamps       Whether a value is replaced when the version of one of its input files has changed.
  *                           A tool whose inputs are immutable can turn this off.
+ *  @param maxUnused         How many values that are not leased stay available for reuse, at most. Beyond that the
+ *                           least recently acquired are closed. A negative value sets no limit. It bounds the open
+ *                           files and the heap of a manager that otherwise keeps every value, for a tool whose
+ *                           compilers have many class paths.
  */
-class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) extends CacheManager with Closeable {
+class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true, maxUnused: Int = -1) extends CacheManager with Closeable {
   import DefaultCacheManager.closer
 
   private case class Key(kind: String, key: AnyRef, inputs: Seq[String])
   private final class Entry(val key: Key, val stamps: Seq[AnyRef], create: () => AutoCloseable) {
     var leases = 0
+    var lastAcquired = 0L
     var deferredClose: ScheduledFuture[_] = null
 
     // Created on first use under the monitor of the entry, so that compilers creating different
@@ -55,6 +60,9 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
 
   // All other state, including that of the entries, is guarded by the monitor of `entries`.
   private val entries = mutable.Map.empty[Key, Entry]
+  private var acquisitions = 0L
+  private var evictedCount = 0L
+  private var evicting = false
 
   def acquire[V <: AutoCloseable](kind: String, key: AnyRef, inputs: Seq[InputFile], create: () => V): CacheManager.Lease[V] = {
     val entry = entries.synchronized {
@@ -69,6 +77,8 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
           e
       }
       entry.leases += 1
+      acquisitions += 1
+      entry.lastAcquired = acquisitions
       cancelDeferredClose(entry)
       entry
     }
@@ -113,6 +123,9 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
   /** The number of values available for sharing. */
   def size: Int = entries.synchronized(entries.size)
 
+  /** The number of values closed so far because more than `maxUnused` were not leased. */
+  def evicted: Long = entries.synchronized(evictedCount)
+
   private final class EntryLease[V](entry: Entry) extends CacheManager.Lease[V] {
     private[this] val ended = new AtomicBoolean(false)
     def value: V = entry.value.asInstanceOf[V]
@@ -120,7 +133,10 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
       entry.leases -= 1
       if (entry.leases == 0) {
         if (!isCurrent(entry) || deferCloseMillis == 0) retire(entry)
-        else if (deferCloseMillis > 0) deferClose(entry)
+        else {
+          if (deferCloseMillis > 0) deferClose(entry)
+          evictOverLimit()
+        }
       }
     }
   }
@@ -133,6 +149,24 @@ class DefaultCacheManager(deferCloseMillis: Long, checkStamps: Boolean = true) e
     if (isCurrent(entry)) entries.remove(entry.key)
     if (entry.leases == 0) entry.closeValue()
   }
+
+  /** Closes the least recently acquired of the values that are not leased, until no more than `maxUnused` remain. */
+  private def evictOverLimit(): Unit =
+    if (maxUnused >= 0 && !evicting && entries.size > maxUnused) {
+      evicting = true
+      try {
+        def unused = entries.values.filter(_.leases == 0).toList
+        var candidates = unused
+        // Closing a value ends the leases that it holds, as a class path entry does that of its file system, which
+        // then counts as not leased and is older than any value acquired since.
+        while (candidates.length > maxUnused) {
+          val oldest = candidates.sortBy(_.lastAcquired).take(candidates.length - maxUnused)
+          oldest.foreach(retire)
+          evictedCount += oldest.length
+          candidates = unused
+        }
+      } finally evicting = false
+    }
 
   private def deferClose(entry: Entry): Unit = {
     lazy val scheduled: ScheduledFuture[_] = closer.schedule(new Runnable {
@@ -177,5 +211,5 @@ object DefaultCacheManager {
 
 
   /** The manager used by a compiler that is not given one, shared by all such compilers in the JVM. */
-  val global: DefaultCacheManager = new DefaultCacheManager(defaultDeferCloseMillis)
+  val global: DefaultCacheManager = new DefaultCacheManager(defaultDeferCloseMillis, maxUnused = Integer.getInteger("scalac.cache.max.unused", -1))
 }
