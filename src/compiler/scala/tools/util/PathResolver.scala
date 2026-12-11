@@ -20,6 +20,7 @@ import scala.reflect.io.{Directory, File, Path}
 import scala.tools.reflect.WrappedProperties.AccessControl
 import scala.tools.nsc.{CloseableRegistry, Settings}
 import scala.tools.nsc.classpath._
+import scala.tools.nsc.jpms.ModulePathClassPath
 import scala.tools.nsc.util.ClassPath
 import PartialFunction.condOpt
 
@@ -293,16 +294,22 @@ final class PathResolver(settings: Settings, closeableRegistry: CloseableRegistr
   import PathResolver.MkLines
 
   def result: ClassPath = {
-    val cp = computeResult()
-    if (settings.Ylogcp.value) {
-      Console.print(f"Classpath built from ${settings.toConciseString} %n")
-      Console.print(s"Defaults: ${PathResolver.Defaults}")
-      Console.print(s"Calculated: $Calculated")
+    if (settings.Yjpms.value) {
+      val cp = ModulePathClassPath(settings, containers, classPathFactory)
+      if (settings.Ylogcp.value) Console.println(s"JPMS class path: $cp")
+      cp
+    } else {
+      val cp = computeResult()
+      if (settings.Ylogcp.value) {
+        Console.print(f"Classpath built from ${settings.toConciseString} %n")
+        Console.print(s"Defaults: ${PathResolver.Defaults}")
+        Console.print(s"Calculated: $Calculated")
 
-      val xs = Calculated.basis.drop(2).flatten.distinct
-      Console.print(xs.mkLines(s"After java boot/extdirs classpath has ${xs.size} entries:", indented = true))
+        val xs = Calculated.basis.drop(2).flatten.distinct
+        Console.print(xs.mkLines(s"After java boot/extdirs classpath has ${xs.size} entries:", indented = true))
+      }
+      cp
     }
-    cp
   }
 
   def resultAsURLs: Seq[URL] = result.asURLs
