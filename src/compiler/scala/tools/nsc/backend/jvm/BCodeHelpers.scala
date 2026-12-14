@@ -940,7 +940,7 @@ abstract class BCodeHelpers extends BCodeIdiomatic {
       mirrorClass.visitAttribute(if (ssa.isDefined) pickleMarkerLocal else pickleMarkerForeign)
       emitAnnotations(mirrorClass, moduleClass.annotations ++ ssa)
 
-      addForwarders(mirrorClass, bType.internalName, moduleClass)
+      if (!settings.noForwarders.value) addForwarders(mirrorClass, bType.internalName, moduleClass)
 
       mirrorClass.visitEnd()
 

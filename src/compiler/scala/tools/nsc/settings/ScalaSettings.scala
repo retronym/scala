@@ -287,6 +287,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val noCompletion    = BooleanSetting    ("-Yno-completion", "Disable tab-completion in the REPL.")
   val termConflict    = ChoiceSetting     ("-Yresolve-term-conflict", "strategy", "Resolve term conflicts.", List("package", "object", "error"), "error")
   val Ynogenericsig   = BooleanSetting    ("-Yno-generic-signatures", "Suppress generation of generic signatures for Java.")
+  val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val noimports       = BooleanSetting    ("-Yno-imports", "Compile without importing scala.*, java.lang.*, or Predef.")
                        .withPostSetHook(bs => if (bs.value) imports.value = Nil)
   val nopredef        = BooleanSetting    ("-Yno-predef", "Compile without importing Predef.")
