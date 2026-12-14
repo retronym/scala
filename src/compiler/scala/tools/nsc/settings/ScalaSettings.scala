@@ -288,6 +288,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val termConflict    = ChoiceSetting     ("-Yresolve-term-conflict", "strategy", "Resolve term conflicts.", List("package", "object", "error"), "error")
   val Ynogenericsig   = BooleanSetting    ("-Yno-generic-signatures", "Suppress generation of generic signatures for Java.")
   val YnoCaseExtras   = BooleanSetting    ("-Yno-case-extras", "Do not synthesize productElementName in case classes, nor make case companions extend AbstractFunctionN.")
+  val YnoopTransforms = IntSetting        ("-Ynoop-transforms", "Measurement only: add this many phases after posterasure that transform every tree to itself.", 0, Some((0, 64)), _ => None)
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")
                          .withPostSetHook { s => if (s.value) {

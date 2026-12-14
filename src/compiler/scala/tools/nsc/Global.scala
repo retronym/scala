@@ -627,6 +627,19 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     val runsRightAfter = None
   } with AsyncPhase
 
+  /** A phase that walks every tree with a `TypingTransformer` and changes nothing (`-Ynoop-transforms`):
+   *  the cost of one more tree transform phase, without its work.
+   */
+  final class NoopTransform(i: Int) extends {
+    val global: Global.this.type = Global.this
+    val runsAfter = List(if (i == 1) "posterasure" else s"noop${i - 1}")
+    val runsRightAfter = None
+  } with Transform with TypingTransformers {
+    val phaseName = s"noop$i"
+    override val runsBefore = List("async")
+    protected def newTransformer(unit: CompilationUnit): AstTransformer = new TypingTransformer(unit) {}
+  }
+
   // phaseName = "lambdalift"
   object lambdaLift extends {
     val global: Global.this.type = Global.this
@@ -742,6 +755,7 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
       terminal                -> "the last phase during a compilation run"
     )
     .foreach((addToPhasesSet _).tupled)
+    (1 to settings.YnoopTransforms.value).foreach(i => addToPhasesSet(new NoopTransform(i), "transform every tree to itself"))
 
   // This is slightly inelegant but it avoids adding a new member to SubComponent,
   // and attractive -Vphases output is unlikely if the descs span 20 files anyway.
