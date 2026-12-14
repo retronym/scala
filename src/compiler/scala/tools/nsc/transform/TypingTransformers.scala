@@ -51,6 +51,9 @@ trait TypingTransformers extends TypeAssigners {
     private[this] var parentContexts = new Array[AnyRef](16)
     private[this] var materialized   = 0
     private[this] val eager          = settings.YeagerTypingTransformerContexts.value
+    // Measurement only: `-Ystrict-copy-in:<phase>` copies every tree that phase walks, so its output is laid out in walk order.
+    override val treeCopy: TreeCopier =
+      if (settings.YstrictCopyIn.isSetByUser && settings.YstrictCopyIn.value == global.phase.name) newStrictTreeCopier else newLazyTreeCopier
 
     /** The typer, its context made for the innermost owner entered. */
     def localTyper: analyzer.Typer = {
