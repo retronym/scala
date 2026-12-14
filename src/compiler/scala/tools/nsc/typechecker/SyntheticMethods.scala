@@ -287,6 +287,7 @@ trait SyntheticMethods extends ast.TreeDSL {
       // Support running the compiler with an older library on the classpath
       def elementName: List[(Symbol, () => Tree)] = Product_productElementName match {
         case NoSymbol => Nil
+        case _ if settings.YnoCaseExtras.value => Nil
         case sym => (sym, () => productElementNameMethod) :: Nil
       }
 
