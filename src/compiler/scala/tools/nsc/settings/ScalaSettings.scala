@@ -289,6 +289,11 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val Ynogenericsig   = BooleanSetting    ("-Yno-generic-signatures", "Suppress generation of generic signatures for Java.")
   val YnoCaseExtras   = BooleanSetting    ("-Yno-case-extras", "Do not synthesize productElementName in case classes, nor make case companions extend AbstractFunctionN.")
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
+  val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")
+                         .withPostSetHook { s => if (s.value) {
+                           nospecialization.value = true; noForwarders.value = true; Ynogenericsig.value = true
+                           YnoInlineInfo.value = true; YnoCaseExtras.value = true; XmixinForceForwarders.value = "false"
+                         } }
   val noimports       = BooleanSetting    ("-Yno-imports", "Compile without importing scala.*, java.lang.*, or Predef.")
                        .withPostSetHook(bs => if (bs.value) imports.value = Nil)
   val nopredef        = BooleanSetting    ("-Yno-predef", "Compile without importing Predef.")
