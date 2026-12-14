@@ -640,6 +640,19 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     protected def newTransformer(unit: CompilationUnit): AstTransformer = new TypingTransformer(unit) {}
   }
 
+  /** One walk of every tree right after `after`: with `strict`, a copy of every node, allocated in walk order
+   *  (`-Yrelayout-trees`), otherwise a walk that changes nothing (`-Ynoop-walk-after`), its control.
+   */
+  final class WalkPhase(val phaseName: String, after: String, strict: Boolean) extends {
+    val global: Global.this.type = Global.this
+    val runsAfter = List(after)
+    val runsRightAfter = Some(after)
+  } with Transform with TypingTransformers {
+    protected def newTransformer(unit: CompilationUnit): AstTransformer =
+      if (strict) new TypingTransformer(unit) { override val treeCopy: TreeCopier = newStrictTreeCopier }
+      else new TypingTransformer(unit) {}
+  }
+
   // phaseName = "lambdalift"
   object lambdaLift extends {
     val global: Global.this.type = Global.this
@@ -756,6 +769,8 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     )
     .foreach((addToPhasesSet _).tupled)
     (1 to settings.YnoopTransforms.value).foreach(i => addToPhasesSet(new NoopTransform(i), "transform every tree to itself"))
+    if (settings.YrelayoutTrees.value.nonEmpty) addToPhasesSet(new WalkPhase("relayout", settings.YrelayoutTrees.value, strict = true), "copy every tree in walk order")
+    if (settings.YnoopWalkAfter.value.nonEmpty) addToPhasesSet(new WalkPhase("noopwalk", settings.YnoopWalkAfter.value, strict = false), "walk every tree, change nothing")
 
   // This is slightly inelegant but it avoids adding a new member to SubComponent,
   // and attractive -Vphases output is unlikely if the descs span 20 files anyway.
