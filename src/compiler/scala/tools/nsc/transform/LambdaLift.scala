@@ -281,6 +281,9 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
               symSet(called, sym) += sym.owner
             }
             rhs match { case Block(Nil, _) if !sym.isConstructor => touch(FlatLambdaLift.TOUCHED) case _ => }
+          case ValDef(_, _, _, _) =>
+            // Boxed even if only closures, which are not lifted, capture it.
+            if (sym.isCapturedVariable) touch(FlatLambdaLift.TOUCHED)
           case Ident(name) =>
             if (sym == NoSymbol) {
               assert(name == nme.WILDCARD, name)
@@ -474,6 +477,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
           owner = savedOwner; ownerLem = savedLem
           if (local) depth -= 1
         case VALDEF | FUNCTION =>
+          if (tags(i) == VALDEF && sym(i).isCapturedVariable) touch(FlatLambdaLift.TOUCHED)
           val savedOwner = owner; val savedLem = ownerLem
           owner = sym(i); ownerLem = null
           children(i + 1, i + sizes(i))
@@ -766,19 +770,8 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
 
         case ValDef(mods, name, tpt, rhs) if sym.isCapturedVariable =>
           val tpt1 = TypeTree(sym.tpe) setPos tpt.pos
-          val refTypeSym = sym.tpe.typeSymbol
-          val factoryCall = typer.typedPos(rhs.pos) {
-            rhs match {
-              case EmptyTree =>
-                val zeroMSym   = refZeroMethod(refTypeSym)
-                gen.mkMethodCall(zeroMSym, Nil)
-              case arg =>
-                val createMSym = refCreateMethod(refTypeSym)
-                gen.mkMethodCall(createMSym, arg :: Nil)
-            }
-          }
-          if (settings.warnCaptured)
-            runReporting.warning(tree.pos, s"Modification of variable $name within a closure causes it to be boxed.", LintPerformance, sym)
+          val factoryCall = capturedInit(sym, rhs)
+          warnCaptured(tree)
           treeCopy.ValDef(tree, mods, name, tpt1, factoryCall)
         case ValDef(_, _, _, _) => tree
         case Return(expr) =>
@@ -800,12 +793,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
                 atPos(tree.pos)(proxyRef(sym))
               else tree
             else tree
-          if (sym.isCapturedVariable && !isBoxedRef)
-            atPos(tree.pos) {
-              val tp = tree.tpe
-              val elemTree = typer typed Select(tree1 setType sym.tpe, nme.elem)
-              if (elemTree.tpe.typeSymbol != tp.typeSymbol) gen.mkAttributedCast(elemTree, tp) else elemTree
-            }
+          if (sym.isCapturedVariable && !isBoxedRef) capturedElem(tree1, sym, tree.tpe, tree.pos)
           else tree1
         case Block(stats, expr0) =>
           val (lzyVals, rest) = partitionConserve(stats) {
@@ -818,6 +806,62 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
           tree
       }
     }
+
+    /** The initialiser of the captured variable `sym` with initialiser `rhs`: a new `*Ref` holding it. */
+    private[transform] def capturedInit(sym: Symbol, rhs: Tree): Tree = {
+      val refTypeSym = sym.tpe.typeSymbol
+      typer.typedPos(rhs.pos) {
+        rhs match {
+          case EmptyTree =>
+            val zeroMSym   = refZeroMethod(refTypeSym)
+            gen.mkMethodCall(zeroMSym, Nil)
+          case arg =>
+            val createMSym = refCreateMethod(refTypeSym)
+            gen.mkMethodCall(createMSym, arg :: Nil)
+        }
+      }
+    }
+
+    private[transform] def warnCaptured(vd: Tree): Unit =
+      if (settings.warnCaptured)
+        runReporting.warning(vd.pos, s"Modification of variable ${vd.asInstanceOf[ValDef].name} within a closure causes it to be boxed.", LintPerformance, vd.symbol)
+
+    /**
+     * A reference to the captured variable `sym`, of type `tp` at `pos`, as `ref.elem`, where `ref`, the reference to
+     * the variable or its proxy, is given the variable's `*Ref` type.
+     */
+    private[transform] def capturedElem(ref: Tree, sym: Symbol, tp: Type, pos: Position): Tree =
+      atPos(pos) {
+        val elemTree = typer typed Select(ref setType sym.tpe, nme.elem)
+        if (elemTree.tpe.typeSymbol != tp.typeSymbol) gen.mkAttributedCast(elemTree, tp) else elemTree
+      }
+
+    /**
+     * For the flat rewrite: `memberRef`'s qualifier for a member of `clazz`, which is neither the current class `current`
+     * nor a static owner, from `current`: the outer path. `outerParamSym` is the outer parameter of the constructor
+     * being rewritten, if any, and `constructing` the classes whose self or super constructor call or early definition
+     * is being rewritten, innermost first. EmptyTree for a premature reference, which the tree rewrite reports.
+     */
+    private[transform] def outerQualifier(clazz: Symbol, current: Symbol, outerParamSym: Symbol, constructing: List[Symbol]): Tree =
+      if (constructing.contains(clazz)) EmptyTree
+      else {
+        val savedParam = outerParam
+        constructing.reverseIterator.foreach(selfOrSuperCalls.push)
+        outerParam = outerParamSym
+        try atOwner(EmptyTree, current) {
+          outerValue match {
+            case EmptyTree => EmptyTree
+            case o =>
+              outerPath(o, currentClass.outerClass, clazz) match {
+                case EmptyTree => EmptyTree
+                case path => if (path.tpe <:< clazz.tpeHK) path else gen.mkAttributedCast(path, clazz.tpeHK)
+              }
+          }
+        } finally {
+          outerParam = savedParam
+          constructing.foreach(_ => selfOrSuperCalls.pop())
+        }
+      }
 
     private def preTransform(tree: Tree) = super.transform(tree) setType lifted(tree.tpe)
 
