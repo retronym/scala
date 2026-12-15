@@ -22,7 +22,7 @@ import scala.util.control.ControlThrowable
  */
 @BenchmarkMode(Array(Mode.AverageTime))
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
-@Fork(value = 1, jvmArgs = Array("-Xms4G", "-Xmx4G", "-Xss4M"))
+@Fork(value = 1, jvmArgsAppend = Array("-Xms4G", "-Xmx4G", "-Xss4M"))
 @Warmup(iterations = 10)
 @Measurement(iterations = 5)
 @State(Scope.Benchmark)
