@@ -340,6 +340,16 @@ trait FlatConstructors { self: Constructors =>
     private[this] val isTrait = clazz.isTrait
     private[this] lazy val thisType = clazz.thisType
 
+    /**
+     * `clazz.thisType.memberType(s)` for a member `s` of the class, or `NoPrefix.memberType(s)` for a parameter: after
+     * erasure `asSeenFrom` leaves a type as it is unless the prefix is the `Array` class's.
+     */
+    private def memberTpe(s: Symbol): Type = s.tpeHK match {
+      case tp if !phase.erasedTypes || (clazz eq ArrayClass) || tp.isInstanceOf[OverloadedType] =>
+        if (s.owner eq clazz) thisType.memberType(s) else NoPrefix.memberType(s)
+      case tp => tp
+    }
+
     private[this] var reasons: mutable.LinkedHashSet[String] = null
     private def reason(r: String): Unit = { if (reasons eq null) reasons = mutable.LinkedHashSet.empty[String]; reasons += r }
     private def reasonString: String = if (reasons eq null) null else reasons.mkString("+")
@@ -396,7 +406,7 @@ trait FlatConstructors { self: Constructors =>
                 empties(nEmpties) = k; nEmpties += 1
                 val rhs = lastChild(b, s)
                 val rhsTpe = rewrittenParam(b, rhs) match { case NoSymbol => b.tpe(rhs).asInstanceOf[Type] case p => p.tpeHK }
-                val fieldTpe = thisType.memberType(vs)
+                val fieldTpe = memberTpe(vs)
                 if (!conforms(rhsTpe, fieldTpe)) reason("initialiser needs adaptation")
                 checkMoved(b, rhs, vs, k)
                 if (fieldTpes eq null) fieldTpes = new Array[Type](m.count)
@@ -424,7 +434,7 @@ trait FlatConstructors { self: Constructors =>
             if (!isOmitted(acc)) {
               if (conflictsWithField(acc)) reason("parameter conflicts with a field")
               val param = paramFor(acc)
-              val paramTpe = NoPrefix.memberType(param); val accTpe = thisType.memberType(acc)
+              val paramTpe = memberTpe(param); val accTpe = memberTpe(acc)
               if (!conforms(paramTpe, accTpe)) reason("parameter copy needs adaptation")
               copyAcc(nCopies) = acc; copyParam(nCopies) = param; copyAccTpe(nCopies) = accTpe; copyParamTpe(nCopies) = paramTpe
               nCopies += 1
@@ -450,15 +460,17 @@ trait FlatConstructors { self: Constructors =>
         val d = e.sym
         val dn = d.name
         if (dn eq nme.SPECIALIZED_INSTANCE) reason("specialization guard")
-        if (dn.isTermName && dn.endsWith(nme.LOCAL_SUFFIX_STRING)) {
-          if (nLocalDecls == localDecls.length) localDecls = java.util.Arrays.copyOf(localDecls, nLocalDecls * 2)
+        if (dn.endsWith(' ') && dn.isTermName && dn.endsWith(nme.LOCAL_SUFFIX_STRING)) {
+          if (localDecls eq null) localDecls = new Array[Symbol](4)
+          else if (nLocalDecls == localDecls.length) localDecls = java.util.Arrays.copyOf(localDecls, nLocalDecls * 2)
           localDecls(nLocalDecls) = d; nLocalDecls += 1
         }
         val isParamAcc = d.isParamAccessor
         // An outer accessor is a candidate only if it overrides nothing; `omitted` asks that of those left unused.
         if ((isParamAcc && isOmittableParamAcc(d)) || (isEffectivelyFinal && isOuterAccessor(d))) addCandidate(d)
         if (isParamAcc && (if (isTrait) d.hasAllFlags(symtab.Flags.STABLE | symtab.Flags.PARAMACCESSOR) else !d.isMethod)) {
-          if (nParamAccs == paramAccs.length) paramAccs = java.util.Arrays.copyOf(paramAccs, nParamAccs * 2)
+          if (paramAccs eq null) paramAccs = new Array[Symbol](4)
+          else if (nParamAccs == paramAccs.length) paramAccs = java.util.Arrays.copyOf(paramAccs, nParamAccs * 2)
           paramAccs(nParamAccs) = d; nParamAccs += 1
         }
         e = e.next
@@ -481,16 +493,17 @@ trait FlatConstructors { self: Constructors =>
     private def isOuterAccessor(s: Symbol): Boolean = s.name.endsWith('r') && s.name.endsWith(nme.OUTER) && s.isOuterAccessor
 
     /** The decls with a term name with a local suffix. */
-    private[this] var localDecls = new Array[Symbol](4)
+    private[this] var localDecls: Array[Symbol] = null
     private[this] var nLocalDecls = 0
-    private[this] var paramAccs = new Array[Symbol](4)
+    private[this] var paramAccs: Array[Symbol] = null
     private[this] var nParamAccs = 0
 
     /** The omission candidates that are still unused, in `cands(0 until nCands)`. */
-    private[this] var cands = new Array[Symbol](4)
+    private[this] var cands: Array[Symbol] = null
     private[this] var nCands = 0
     private def addCandidate(s: Symbol): Unit = {
-      if (nCands == cands.length) cands = java.util.Arrays.copyOf(cands, nCands * 2)
+      if (cands eq null) cands = new Array[Symbol](4)
+      else if (nCands == cands.length) cands = java.util.Arrays.copyOf(cands, nCands * 2)
       cands(nCands) = s; nCands += 1
     }
     private def candidateIndex(s: Symbol): Int = { var j = 0; while (j < nCands) { if (cands(j) eq s) return j; j += 1 }; -1 }
@@ -532,15 +545,18 @@ trait FlatConstructors { self: Constructors =>
         }
         c += 1
       }
-      if (rewrites) needsRewrite(k) = true
-      if (defines) hasDefinitions(k) = true
+      moveFlags(k) = ((if (rewrites) REWRITES else 0) | (if (defines) DEFINES else 0)).toByte
     }
 
     /**
      * By member: whether `intoConstructor` rewrites a reference in the rows that move, and whether those rows define
      * symbols, whose owner the move may change.
      */
-    private[this] val needsRewrite, hasDefinitions = new Array[Boolean](m.count)
+    private[this] val moveFlags = new Array[Byte](m.count)
+    private final val REWRITES = 1
+    private final val DEFINES = 2
+    private def needsRewrite(k: Int) = (moveFlags(k) & REWRITES) != 0
+    private def hasDefinitions(k: Int) = (moveFlags(k) & DEFINES) != 0
 
     /** `s.outerSource == clazz`; `outerSource` is NoSymbol unless the unexpanded name, a suffix of the name, ends in `$outer`. */
     private def isOuterSourceOf(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.outerSource == clazz
@@ -596,12 +612,13 @@ trait FlatConstructors { self: Constructors =>
       var j = 0
       while (j < nSlowParams) { if (slowAccs(j) eq acc) return slowParams(j); j += 1 }
       val p = constrParamFor(params, acc)
-      if (nSlowParams == slowAccs.length) { slowAccs = java.util.Arrays.copyOf(slowAccs, nSlowParams * 2); slowParams = java.util.Arrays.copyOf(slowParams, nSlowParams * 2) }
+      if (slowAccs eq null) { slowAccs = new Array[Symbol](2); slowParams = new Array[Symbol](2) }
+      else if (nSlowParams == slowAccs.length) { slowAccs = java.util.Arrays.copyOf(slowAccs, nSlowParams * 2); slowParams = java.util.Arrays.copyOf(slowParams, nSlowParams * 2) }
       slowAccs(nSlowParams) = acc; slowParams(nSlowParams) = p; nSlowParams += 1
       p
     }
     // The accessors with a `$` in their name, which `constrParamFor` matched, and their parameters.
-    private[this] var slowAccs, slowParams = new Array[Symbol](2)
+    private[this] var slowAccs, slowParams: Array[Symbol] = null
     private[this] var nSlowParams = 0
     private[this] lazy val paramArray: Array[Symbol] = params.toArray
     /** The names `constrParamNamed` compares, decoded, of the primary constructor's parameters. */
@@ -853,7 +870,8 @@ trait FlatConstructors { self: Constructors =>
         while (c < e) {
           val p = rewrittenParam(b, c)
           if (p ne NoSymbol) {
-            if (nSites == sites.length) { sites = java.util.Arrays.copyOf(sites, nSites * 2); siteParams = java.util.Arrays.copyOf(siteParams, nSites * 2) }
+            if (sites eq null) { sites = new Array[Int](8); siteParams = new Array[Symbol](8) }
+            else if (nSites == sites.length) { sites = java.util.Arrays.copyOf(sites, nSites * 2); siteParams = java.util.Arrays.copyOf(siteParams, nSites * 2) }
             sites(nSites) = c; siteParams(nSites) = p; nSites += 1
             c += b.size(c)
           } else c += 1
@@ -863,8 +881,8 @@ trait FlatConstructors { self: Constructors =>
         ctorStats.rewrites += nSites
       }
 
-    private[this] var sites = new Array[Int](8)
-    private[this] var siteParams = new Array[Symbol](8)
+    private[this] var sites: Array[Int] = null
+    private[this] var siteParams: Array[Symbol] = null
     private[this] var nSites, nextSite = 0
 
     /**
