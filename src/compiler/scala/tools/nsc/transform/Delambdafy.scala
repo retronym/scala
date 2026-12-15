@@ -32,7 +32,7 @@ import scala.collection.mutable
   * This will be translated by the backed into an invokedynamic using a bootstrap method in JDK8's `LambdaMetaFactory`.
   * The captured arguments include `this` if `liftedBody` is unable to be made STATIC.
   */
-abstract class Delambdafy extends Transform with TypingTransformers with ast.TreeDSL with TypeAdaptingTransformer {
+abstract class Delambdafy extends Transform with TypingTransformers with ast.TreeDSL with TypeAdaptingTransformer with FlatDelambdafy {
   import global._
   import definitions._
 
@@ -54,7 +54,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
   }
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = {
-    if (settings.Ydelambdafy.value == "method") new Phase(prev)
+    if (settings.Ydelambdafy.value == "method") { if (settings.YflatDelambdafy.value) new FlatPhase(prev) else new Phase(prev) }
     else new SkipPhase(prev)
   }
 
@@ -73,7 +73,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
     private[this] lazy val methodReferencesThis: collection.Set[Symbol] =
       (new ThisReferringMethodsTraverser).methodReferencesThisIn(unit.body)
 
-    private def mkLambdaMetaFactoryCall(fun: Function, target: Symbol, functionalInterface: Symbol, samUserDefined: Symbol, userSamCls: Symbol, isSpecialized: Boolean): Tree = {
+    private def mkLambdaMetaFactoryCall(fun: Function, target: Symbol, functionalInterface: Symbol, samUserDefined: Symbol, userSamCls: Symbol, isSpecialized: Boolean, freeVars: collection.Set[Symbol]): Tree = {
       /* user-defined SAM types should have gotten a class symbol made for them in `typer` */
       assert(isFunctionType(fun.tpe) || (samUserDefined.exists && userSamCls.isClass), s"$fun / ${fun.symbol} / ${fun.tpe}")
 
@@ -84,7 +84,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
       val allCapturedArgRefs = {
         // find which variables are free in the lambda because those are captures that need to be
         // passed into the constructor of the anonymous function class
-        val captureArgs = FreeVarTraverser.freeVarsOf(fun).iterator.map(capture =>
+        val captureArgs = freeVars.iterator.map(capture =>
           gen.mkAttributedRef(capture) setPos pos
         ).toList
 
@@ -136,7 +136,9 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
     }
 
 
-    private val boxingBridgeMethods = mutable.ArrayBuffer[Tree]()
+    private[transform] val boxingBridgeMethods = mutable.ArrayBuffer[Tree]()
+    /** Whether a new boxing bridge is entered in its class's scope; the flat phase's check leaves that to the tree phase. */
+    private[transform] var enterBridges = true
 
     private def reboxValueClass(tp: Type) = tp match {
       case ErasedValueType(valueClazz, _) => TypeRef(NoPrefix, valueClazz, Nil)
@@ -199,7 +201,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
         val bridgeParams = bridgeCapturedParams ::: bridgeFunctionParams
 
         methSym setInfo MethodType(bridgeParams, bridgeResultType)
-        oldClass.info.decls enter methSym
+        if (enterBridges) oldClass.info.decls enter methSym
 
         val forwarderCall = typedPos(pos) {
           val capturedArgRefs = bridgeCapturedParams map gen.mkAttributedRef
@@ -239,6 +241,11 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
 
     private def transformFunction(originalFunction: Function): Tree = {
       val target = targetMethod(originalFunction)
+      transformFunction(originalFunction, target, FreeVarTraverser.freeVarsOf(originalFunction))
+    }
+
+    /** The lambda factory call for `originalFunction`, whose body calls `target` and whose free variables are `freeVars`. */
+    private[transform] def transformFunction(originalFunction: Function, target: Symbol, freeVars: collection.Set[Symbol]): Tree = {
       assert(target.hasFlag(Flags.STATIC), "static")
       target.setFlag(notPRIVATE)
 
@@ -267,7 +274,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
         case Some(SAMFunction(_, sam, synthCls)) => (sam,      synthCls)
         case None                                => (NoSymbol, NoSymbol)
       }
-      mkLambdaMetaFactoryCall(originalFunction, target, functionalInterface, sam, synthCls, isSpecialized)
+      mkLambdaMetaFactoryCall(originalFunction, target, functionalInterface, sam, synthCls, isSpecialized, freeVars)
     }
 
     // here's the main entry point of the transform
@@ -307,7 +314,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
     }
   } // DelambdafyTransformer
 
-  private def shouldElideOuterArg(fun: Symbol, outerArg: Tree): Boolean =
+  private[transform] def shouldElideOuterArg(fun: Symbol, outerArg: Tree): Boolean =
     fun.isConstructor && treeInfo.isQualifierSafeToElide(outerArg) && fun.hasAttachment[OuterArgCanBeElided.type]
 
   // A traverser that finds symbols used but not defined in the given Tree

@@ -281,8 +281,9 @@ Each step ends byte-identical on Pekko and committed.
 - DONE Constructors as member-table edits and new rows (`-Yflat-constructors`, `ports/constructors-port.md`): every Pekko class flat and byte-identical; a class that needs specialization or DelayedInit takes the tree phase, per class. Its symbol-table writes are made on import.
 - DONE Lambdalift's rewrite over flat rows after scalac's own analysis (`-Yflat-lambdalift`, `ports/lambdalift-port.md`): 1,747 of 1,778 Pekko classes flat and byte-identical, alone and with the other four flat phases; outer paths and captured variables take the tree rewrite, per class.
 - DONE One export across constructors, flatten, mixin and cleanup (`-Yflat-window`, `WINDOW.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 6 to 17% faster than the tree phases with `-Yflatten-skip-types`.
-- TODO Window widens to take in flat lambdalift at the front, then delambdafy, with the overlay growing as each phase's writes move into it.
+- TODO Window widens to take in flat lambdalift at the front and flat delambdafy at the back, with the overlay growing as each phase's writes move into it.
 - TODO Export buffers sized exactly; mixin's new definitions written as rows rather than built, typed and exported.
+- DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases; scalac still builds each lambda's factory call and bridge.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
 
