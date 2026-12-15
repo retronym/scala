@@ -68,6 +68,9 @@ trait FlatLambdaLift { self: LambdaLift =>
     }
   }
 
+  private[this] lazy val window: global.flatWindow.type = global.flatWindow
+  private def checkOn = window.checkOn
+
   private val verifyRetype = java.lang.Boolean.getBoolean("scalac.flat.ll.verify")
 
   class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
@@ -81,13 +84,14 @@ trait FlatLambdaLift { self: LambdaLift =>
       super.run()
       import llStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"lambdalift phase ${ms(phaseNs)}")
-      reporter.echo(s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps; " +
+      val lines = mutable.ListBuffer(s"lambdalift phase ${ms(phaseNs)}")
+      lines += (s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps; " +
         s"analysis ${ms(analysisNs)}, export ${ms(exportNs)}, flat pass ${ms(passNs)} (of which classifying scan ${ms(classifyNs)}), import ${ms(importNs)}, tree rewrite of fallback classes ${ms(fallbackNs)}" +
         (if (verifyRetype) s"; $retypeBugs untouched classes with a type lambdalift changes" else "") +
-        (if (settings.YflatCheck.value) s"; tree rewrite of whole units for the check ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
-      classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
-      unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  unit fallback: $n x $r") }
+        (if (checkOn) s"; tree rewrite of whole units for the check ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
+      classReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  class fallback: $n x $r" }
+      unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  unit fallback: $n x $r" }
+      window.log(lines.toList)
     }
   }
 
@@ -121,7 +125,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     val t3 = System.nanoTime
     passNs += t3 - t2
 
-    val check = settings.YflatCheck.value
+    val check = checkOn
     val expected = if (check) lifter.rewrite(unit.body) else null
     val t4 = System.nanoTime
     treeNs += t4 - t3

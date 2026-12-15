@@ -39,11 +39,23 @@ abstract class FlatWindow {
 
   object trees extends FlatTrees { val global: FlatWindow.this.global.type = FlatWindow.this.global }
 
-  /** The phases of the window, in order. */
-  val phaseNames: List[String] = List("constructors", "flatten", "mixin", "cleanup")
+  /**
+   * The phases of the window, in order: constructors to cleanup, or under [[six]] also delambdafy, which runs only when
+   * lambdas are compiled to methods (`-Ydelambdafy:method`).
+   */
+  def phaseNames: List[String] = if (six && settings.Ydelambdafy.value == "method") FlatWindow.sixPhases else FlatWindow.fourPhases
 
-  /** `-Yflat-window`, or the system property `scalac.flat.window` for test runners that do not pass options through. */
-  def on: Boolean = settings.YflatWindow.value || FlatWindow.sysprop
+  /** `-Yflat-window6`, or the system property `scalac.flat.window6`: the window reaches from lambdalift to delambdafy. */
+  def six: Boolean = settings.YflatWindow6.value || FlatWindow.sysprop6
+
+  /** `-Yflat-window` or [[six]], or the system property `scalac.flat.window` for test runners that do not pass options through. */
+  def on: Boolean = settings.YflatWindow.value || FlatWindow.sysprop || six
+
+  /** Whether phase `name` is the window's last, which reports the window's statistics. */
+  def isLast(name: String): Boolean = phaseNames.last == name
+
+  /** At the start of phase `name`: resets the statistics if it is the window's first. */
+  def startPhase(name: String): Unit = if (phaseNames.head == name) stats.reset()
 
   /** `-Yflat-check`, or the system property `scalac.flat.check` with the window on, for test runners. */
   def checkOn: Boolean = settings.YflatCheck.value || on && java.lang.Boolean.getBoolean("scalac.flat.check")
@@ -115,11 +127,11 @@ abstract class FlatWindow {
    * the tree for `unit.body`, which the caller assigns; null when `unit.body` stays the tree from before the window.
    * Under `-Yflat-check` the form is imported at every boundary for the comparison, and kept.
    */
-  def finish(unit: CompilationUnit, f: UnitForm, ph: scala.tools.nsc.Phase): Tree =
-    if (endsAfter(ph)) { forms.remove(unit); importForm(f) }
+  def finish(unit: CompilationUnit, f: UnitForm, ph: scala.tools.nsc.Phase, importer: Importer = trees): Tree =
+    if (endsAfter(ph)) { forms.remove(unit); importForm(f, importer) }
     else {
       forms(unit) = f
-      if (checkOn) importForm(f) else null
+      if (checkOn) importForm(f, importer) else null
     }
 
   /** Before a tree phase runs on `unit`: imports the kept form, if any, into `unit.body` and drops it. */
@@ -131,9 +143,13 @@ abstract class FlatWindow {
   /** Drops the kept form of `unit`, which the caller has imported itself. */
   def drop(unit: CompilationUnit): Unit = { forms.remove(unit); stats.dropped += 1 }
 
-  private def importForm(f: UnitForm): Tree = {
+  /** A converter of this window's global; a phase whose tree phase imports differently passes its own to [[finish]]. */
+  type Importer = FlatTrees { val global: FlatWindow.this.global.type }
+
+  private def importForm(f: UnitForm, importer: Importer = trees): Tree = {
     val t0 = System.nanoTime
-    val t = trees.importTree(f.buf, 0)
+    val t = importer.importTree(f.buf, 0)
+    importer.dropTransientPositions()
     stats.imports += 1; stats.storeRows += f.store.n
     stats.importNs += System.nanoTime - t0
     t
@@ -194,7 +210,10 @@ abstract class FlatWindow {
 }
 
 object FlatWindow {
+  private val fourPhases = List("constructors", "flatten", "mixin", "cleanup")
+  private val sixPhases = fourPhases :+ "delambdafy"
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.window")
+  private val sysprop6 = java.lang.Boolean.getBoolean("scalac.flat.window6")
   private val statsFile = System.getProperty("scalac.flat.log")
   def log(echo: String => Unit, lines: Seq[String], src: => String): Unit =
     if (statsFile == null) lines.foreach(echo)

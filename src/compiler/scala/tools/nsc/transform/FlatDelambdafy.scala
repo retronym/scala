@@ -15,7 +15,7 @@ package transform
 
 import scala.annotation.switch
 import scala.collection.mutable
-import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, Unsupported}
+import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, UnitForm, Unsupported}
 import scala.tools.nsc.flat.Tags._
 import symtab.Flags._
 
@@ -36,7 +36,11 @@ trait FlatDelambdafy { self: Delambdafy =>
       else super.importTree(b, i)
   }
 
-  private[this] val in = new FlatBuf(1 << 14)
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  /** The unit's rows; under `-Yflat-window6` the kept form's export. */
+  private[this] var in = ownIn
+  private[this] lazy val window: global.flatWindow.type = global.flatWindow
+  private def checkOn = window.checkOn
   /** Chunks of the members a hook rewrote, for the current unit. */
   private[this] val store = new FlatBuf(1 << 12)
   /** Chunks of the boxing bridges, for the current unit. */
@@ -58,7 +62,7 @@ trait FlatDelambdafy { self: Delambdafy =>
   class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      flatApply(unit)
+      flatApply(unit, this)
       dlStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
@@ -66,32 +70,42 @@ trait FlatDelambdafy { self: Delambdafy =>
       super.run()
       import dlStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"delambdafy phase ${ms(phaseNs)}")
-      reporter.echo(s"flat delambdafy: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+      val lines = mutable.ListBuffer(s"delambdafy phase ${ms(phaseNs)}")
+      lines += (s"flat delambdafy: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"$lambdas lambdas, $bridges bridges appended, $targetsStatic lambda bodies made static ($targetsSelf with a $$this parameter, $retyped rows retyped, $renamed references renamed), $liftedStatic lifted methods made static, $elided outer arguments elided; " +
         s"$copiedMembers members copied ($copiedRows rows); export ${ms(exportNs)}, this-reference analysis ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which scan in place ${ms(passNs - copyNs)}, copying scan ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
-        (if (settings.YflatCheck.value) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
-      reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
+        (if (checkOn) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
+      reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      if (window.on && window.isLast(phaseName)) lines += window.report()
+      window.log(lines.toList)
     }
   }
 
   private def sym(b: FlatBuf, i: Int): Symbol = b.sym(i).asInstanceOf[Symbol]
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import dlStats._
-    in.n = 0; store.n = 0; chunks.n = 0
+    store.n = 0; chunks.n = 0
     val t0 = System.nanoTime
     val classRows = mutable.ArrayBuffer.empty[(Members, Int)]
+    var form: UnitForm = null
     try {
-      flatTrees.exportTree(unit.body, in)
-      if (in.tag(0) != PACKAGEDEF || Members.of(in, 0) == null) throw new Unsupported("unit is not a package")
-      if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member")
+      if (window.six) {
+        form = window.formOf(unit); in = form.buf
+        if (form.classesInMembers > 0) throw new Unsupported("class inside a member")
+      } else {
+        in = ownIn; in.n = 0
+        flatTrees.exportTree(unit.body, in)
+        if (in.tag(0) != PACKAGEDEF || Members.of(in, 0) == null) throw new Unsupported("unit is not a package")
+        if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member")
+      }
       collectClasses(in, 0, classRows)
     } catch {
       case u: Unsupported =>
         exportNs += System.nanoTime - t0
         fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
         val t = System.nanoTime
+        if (window.six) window.release(unit)
         newTransformer(unit).transformUnit(unit)
         fallbackNs += System.nanoTime - t
         return
@@ -101,7 +115,7 @@ trait FlatDelambdafy { self: Delambdafy =>
     exportNs += t1 - t0
 
     // Under the check the tree phase runs first and makes the symbol writes; the flat pass then compares its own with them.
-    val check = settings.YflatCheck.value
+    val check = checkOn
     val firstId = global.getCurrentSymbolIdCount + 1
     val pass = new UnitPass(unit, check)
     pass.snapshot(classRows)
@@ -112,7 +126,7 @@ trait FlatDelambdafy { self: Delambdafy =>
     classRows.foreach { case (pkg, k) => pass.cls(pkg.buf(k), pkg.start(k)) }
     val t3 = System.nanoTime
     passNs += t3 - t2
-    val result = flatTrees.importTree(in, 0)
+    val result = if (form ne null) window.finish(unit, form, ph, flatTrees) else flatTrees.importTree(in, 0)
     importNs += System.nanoTime - t3
     flatUnits += 1; flatRows += exported
     if (check) {
@@ -120,7 +134,13 @@ trait FlatDelambdafy { self: Delambdafy =>
       if (d != null) { mismatches += 1; reporter.error(NoPosition, s"flat delambdafy mismatch in ${unit.source}: $d") }
       pass.checkWrites()
     }
-    unit.body = result
+    if (result ne null) unit.body = result
+  }
+
+  /** The current tree of the subtree at row `i` of `b`: under the window its rows may have changed since it was exported. */
+  private def current(b: FlatBuf, i: Int): Tree = b.orig(i) match {
+    case t: Tree if (b.flags(i) & FlatBuf.DIRTY) == 0 => t
+    case _ => flatTrees.importTree(b, i)
   }
 
   /** The classes of the package at row `i` of `b` and of the packages in it, in tree order, as (table, index). */
@@ -246,7 +266,7 @@ trait FlatDelambdafy { self: Delambdafy =>
           case APPLY =>
             val f = i + 1; val args = f + b.size(f); val fs = sym(b, f)
             if (b.tag(f) == SELECT && b.tag(f + 1) == THIS && fs.isLiftedMethod) { note(fs); kids(b, args, end) }
-            else if (args < end && (fs ne null) && b.orig(args).isInstanceOf[Tree] && shouldElideOuterArg(fs, b.orig(args).asInstanceOf[Tree])) {
+            else if (args < end && (fs ne null) && fs.isConstructor && shouldElideOuterArg(fs, current(b, args))) {
               trav(b, f); kids(b, args + b.size(args), end)
             }
             else kids(b, f, end)
@@ -305,7 +325,8 @@ trait FlatDelambdafy { self: Delambdafy =>
     /** `(args) => target(...)`  ~>  the lambda factory call scalac builds, with free variables read from the rows. */
     def lambda(o: FlatBuf, i: Int, owner: Symbol): Unit = {
       val t0 = System.nanoTime
-      val fun = o.orig(i).asInstanceOf[Function]
+      // Only the function's attributes and parameters are read, and no earlier phase changes them.
+      val fun = o.orig(i) match { case f: Function => f case _ => current(o, i).asInstanceOf[Function] }
       val end = i + o.size(i)
       val body = funBody(o, i)
       if (o.tag(body) != APPLY) abort(s"could not understand function with tree $fun")
@@ -349,6 +370,11 @@ trait FlatDelambdafy { self: Delambdafy =>
             t.modifyType(_.substThis(clazz, selfTpe))
             if (t.tpe ne before) { b.tpe(r) = t.tpe; retyped += 1 }
           case _ =>
+            // A row an earlier phase of the window built: its type is the column.
+            b.tpe(r) match {
+              case tp: Type => val nt = tp.substThis(clazz, selfTpe); if (nt ne tp) { b.tpe(r) = nt; retyped += 1 }
+              case _ =>
+            }
         }
         r += 1
       }
@@ -360,7 +386,7 @@ trait FlatDelambdafy { self: Delambdafy =>
      */
     def rename(o: FlatBuf, i: Int): Unit = o.sym(i) match {
       case s: Symbol if s != NoSymbol && (o.aux(i) ne s.name) =>
-        val t = o.orig(i)
+        val t = o.orig(i) match { case t: Tree => t case _ => current(o, i) }
         if (o.tag(i) == IDENT) {
           val tp = o.tpe(i)
           o.detach(i)

@@ -84,7 +84,7 @@ trait FlatCleanUp { self: CleanUp =>
       if (flatCleanupOn) lines += s"flat cleanup: $fallbackMembers members of flat units took the tree cleanup, ${ms(memberFallbackNs)}"
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       memberReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  member fallback: $n x $r" }
-      if (window.on) lines += window.report()
+      if (window.on && window.isLast(phaseName)) lines += window.report()
       window.log(lines.toList)
     }
   }

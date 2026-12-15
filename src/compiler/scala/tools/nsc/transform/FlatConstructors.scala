@@ -61,7 +61,7 @@ trait FlatConstructors { self: Constructors =>
     }
     override def run(): Unit = {
       ctorStats.reset()
-      window.stats.reset()
+      window.startPhase(phaseName)
       releaseFence = new TypeAssigner {}.typed(gen.mkMethodCall(RuntimeStaticsModule, nme.releaseFence, Nil), WildcardType)
       super.run()
       releaseFence = null

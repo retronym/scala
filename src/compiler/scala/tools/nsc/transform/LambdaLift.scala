@@ -58,7 +58,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     new LambdaLifter(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatLambdalift.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (settings.YflatLambdalift.value || global.flatWindow.six) new FlatPhase(prev) else super.newPhase(prev)
 
   class LambdaLifter(unit: CompilationUnit) extends explicitOuter.OuterPathTransformer(unit) {
 
