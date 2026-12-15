@@ -240,7 +240,8 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Integer columns.
 - TODO The rest of cleanup's cases, which need the symbol overlay and typed fragments.
 - TODO Replayable dump and the JMH harness in perflab.
-- TODO Window widens to delambdafy, then mixin, flatten, constructors, lambdalift, with the overlay growing as each phase's writes move into it.
+- DONE Constructors as member-table edits and new rows (`-Yflat-constructors`, `ports/constructors-port.md`): every Pekko class flat and byte-identical; a class that needs specialization or DelayedInit takes the tree phase, per class. Its symbol-table writes are made on import.
+- TODO Window widens to delambdafy, then mixin, flatten, lambdalift, with the overlay growing as each phase's writes move into it.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
 
