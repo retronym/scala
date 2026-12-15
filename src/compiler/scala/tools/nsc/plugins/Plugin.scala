@@ -146,7 +146,11 @@ object Plugin {
       loader.getResource(PluginXML) match {
         case null => Failure(new MissingPluginException(classpath))
         case url =>
-          val inputStream = url.openStream
+          // Not through the JVM's cache of JAR files, which would keep the JAR open after its class loader is
+          // closed, and would read the descriptor of a JAR that has since been replaced from the old file.
+          val connection = url.openConnection()
+          connection.setUseCaches(false)
+          val inputStream = connection.getInputStream
           try Try((PluginDescription.fromXML(inputStream), loader)) finally inputStream.close()
       }
     def targeted(targets: List[List[Path]]) = targets.filter(_.nonEmpty).map(classpath => pluginResource(classpath, findPluginClassloader(classpath)))
