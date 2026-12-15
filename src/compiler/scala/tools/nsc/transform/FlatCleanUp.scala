@@ -145,6 +145,7 @@ trait FlatCleanUp { self: CleanUp =>
   private[nsc] final class FlatBench {
     private[this] val mini = new CleanUpMini
     val driver: Driver = new Driver(mini)
+    def miniPhase: MiniPhase = mini
     def exportTree(tree: Tree, b: FlatBuf): Unit = flatTrees.exportTree(tree, b)
     def importTree(b: FlatBuf, i: Int): Tree = flatTrees.importTree(b, i)
     def diff(a: Tree, b: Tree): String = flatTrees.diff(a, b)
@@ -246,6 +247,8 @@ trait FlatCleanUp { self: CleanUp =>
     var unit: CompilationUnit = null
     onEnter(APPLY, MATCH, CLASSDEF, TEMPLATE)
     onLeave(APPLY, CLASSDEF, APPLYDYNAMIC, LITERAL, MATCH)
+    // A scan in place checks an Apply on entry (`scanApply`), so that it takes no entry on the stack of open nodes.
+    onScan(Array(APPLY, MATCH, CLASSDEF, TEMPLATE), Array(CLASSDEF, APPLYDYNAMIC, LITERAL, MATCH))
 
     private[this] val rd = currentRun.runDefinitions
     private[this] val mainClass = settings.mainClass.valueSetByUser.map(_.toString)
@@ -256,8 +259,40 @@ trait FlatCleanUp { self: CleanUp =>
     // What `enter` decided for each open Apply: the length of the List literal to rewrite, or -1.
     private[this] var marks = new Array[Int](64)
     private[this] var depth = 0
-    private[this] var listLimit = 8
+    /** The tree cleanup's `transformListApplyLimit` outside any List literal. */
+    private[this] final val initialListLimit = 8
+    private[this] var listLimit = initialListLimit
     private[this] var inner = -1
+
+    private[this] val applyName = nme.apply
+    /** The names of the selected functions whose applications `leaveApply` may rewrite. */
+    private[this] val rewrittenNames: Array[Name] =
+      (nme.apply :: nme.Nil :: (objectMethods.keySet ++ allPrimitiveMethodsToRewrite).toList).toArray
+    /** Bit `h & 63` set for the hash `h` (a name's offset in the name table) of each of `rewrittenNames`. */
+    private[this] val rewrittenBloom: Long = rewrittenNames.foldLeft(0L)((m, n) => m | 1L << n.hashCode)
+
+    /** Whether `listLiteral(stripCast(_))` may match the application at row `i`: it is an `apply`, or under a cast, a TypeApply. */
+    private def mayBeListLiteral(b: FlatBuf, i: Int): Boolean = {
+      val t = b.tag(i + 1)
+      t == TYPEAPPLY || t == SELECT && (b.aux(i + 1) eq applyName)
+    }
+
+    /**
+     * Whether a case of `leaveApply` may match the application at row `i`: each has a function that is a TypeApply or
+     * a Select with one of `rewrittenNames`. Nine applications in ten fail this without running an extractor.
+     */
+    private def mayRewrite(b: FlatBuf, i: Int): Boolean = {
+      val f = i + 1
+      val t = b.tag(f)
+      t == TYPEAPPLY || t == SELECT && {
+        val nm = b.aux(f).asInstanceOf[Name]
+        (rewrittenBloom >>> nm.hashCode & 1L) != 0 && {
+          val ns = rewrittenNames; var k = 0
+          while (k < ns.length && (ns(k) ne nm)) k += 1
+          k < ns.length
+        }
+      }
+    }
 
     private def sym(n: Node)(implicit b: FlatBuf): Symbol = b.sym(n.i).asInstanceOf[Symbol]
     /** The tree a node was exported from, before this phase changed anything in it. */
@@ -287,12 +322,12 @@ trait FlatCleanUp { self: CleanUp =>
     }
 
     override def startMember(): Unit = {
-      depth = 0; listLimit = 8; inner = -1; plans.clear(); switchDepth = 0; memberCounters = null
+      depth = 0; listLimit = initialListLimit; inner = -1; plans.clear(); switchDepth = 0; memberCounters = null
       while (classDepth > 0 && !structural(classDepth - 1)) classDepth -= 1
     }
 
     override def enter(in: FlatBuf, i: Int): Unit = (in.tag(i): @annotation.switch) match {
-      case APPLY    => enterApply(in, i)
+      case APPLY    => if (in.frozen) scanApply(in, i) else enterApply(in, i)
       case MATCH    => enterMatch(in, i)
       case CLASSDEF =>
         if (classDepth == classes.length) { classes = java.util.Arrays.copyOf(classes, classDepth * 2); structural = java.util.Arrays.copyOf(structural, classDepth * 2) }
@@ -484,11 +519,25 @@ trait FlatCleanUp { self: CleanUp =>
       o.close() // BLOCK
     }
 
+    /**
+     * The scan in place's check of the Apply at row `i`, made on entry: it decides only whether the member needs a copy,
+     * and nothing below the Apply changes before its `leave`. A List literal under the limit needs one, as the outermost
+     * such literal is rewritten whatever is nested in it. The first exception may differ from `leave`'s order, which
+     * matters not: any exception sends the member to the copying walk or to the fallback, which decide alike.
+     */
+    private def scanApply(in: FlatBuf, i: Int): Unit = {
+      implicit val b: FlatBuf = in
+      val n = new Node(i)
+      if (mayBeListLiteral(in, i) && { val av = listLiteral(stripCast(n)); av >= 0 && new Rest(av).length < initialListLimit })
+        throw FlatBuf.NEEDS_COPY
+      if (mayRewrite(in, i)) leaveApply(in, n)
+    }
+
     private def enterApply(in: FlatBuf, i: Int): Unit = {
       implicit val b: FlatBuf = in
       var mark = -1
       if (i == inner) inner = -1
-      else {
+      else if (mayBeListLiteral(b, i)) {
         val core = stripCast(new Node(i))
         val av = listLiteral(core)
         if (av >= 0) {
@@ -507,7 +556,7 @@ trait FlatCleanUp { self: CleanUp =>
         case APPLY =>
           depth -= 1
           val mark = marks(depth)
-          if (mark >= 0) { listLimit += mark; consList(o, n) } else leaveApply(o, n)
+          if (mark >= 0) { listLimit += mark; consList(o, n) } else if (mayRewrite(o, i)) leaveApply(o, n)
         case CLASSDEF =>
           classDepth -= 1
           if (genBCode.codeGen.CodeGenImpl.isJavaEntryPoint(sym(n), unit, mainClass)) entryPoints += sym(n)
