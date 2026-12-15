@@ -117,6 +117,13 @@ abstract class UnCurry extends InfoTransform
         transformTrees(newMembers)
       }
 
+    /** For the flat uncurry: `tree` transformed where an enclosing tree of the uncurry phase has `needTryLift` set to `needLift`. */
+    private[transform] def flatTransform(tree: Tree, needLift: Boolean): Tree = {
+      val saved = needTryLift
+      needTryLift = needLift
+      try transform(tree) finally needTryLift = saved
+    }
+
     /** Process synthetic members for `owner`. They are removed form the `newMembers` as a side-effect. */
     @inline private def useNewMembers[T](owner: Symbol)(f: List[Tree] => T): T =
       f(newMembers.remove(owner).getOrElse(Nil).toList)

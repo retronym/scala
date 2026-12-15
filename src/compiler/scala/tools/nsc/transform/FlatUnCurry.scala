@@ -41,8 +41,8 @@ trait FlatUnCurry { self: UnCurry =>
   private[transform] def flatUncurryCensus: Boolean = FlatUnCurry.census
 
   private object uStats {
-    var flatUnits, fallbackUnits, mismatches, members, redone, opaque, units = 0
-    var rows, redoneRows, wraps, paramLists, flattenedApplies, defaultsDropped, typeTrees, shells = 0L
+    var flatUnits, fallbackUnits, mismatches, members, redone, opaque, units, subtrees = 0
+    var rows, redoneRows, subtreeRows, wraps, paramLists, flattenedApplies, defaultsDropped, typeTrees, shells = 0L
     var typed, fast, hits, distinct, changedTypes, retyped = 0L
     var exportNs, redoNs, adoptNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     // census: reference rows instead
@@ -50,16 +50,17 @@ trait FlatUnCurry { self: UnCurry =>
     var refNs, compactNs, scanPlainNs, scanRefNs, inlineExportNs, plainExportNs, plainRows = 0L
     var scanPlainVisited, scanRefVisited = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+    val subtreeReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val fallbacks = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
-      flatUnits = 0; fallbackUnits = 0; mismatches = 0; members = 0; redone = 0; opaque = 0; units = 0
-      rows = 0; redoneRows = 0; wraps = 0; paramLists = 0; flattenedApplies = 0; defaultsDropped = 0; typeTrees = 0; shells = 0
+      flatUnits = 0; fallbackUnits = 0; mismatches = 0; members = 0; redone = 0; opaque = 0; units = 0; subtrees = 0
+      rows = 0; redoneRows = 0; subtreeRows = 0; wraps = 0; paramLists = 0; flattenedApplies = 0; defaultsDropped = 0; typeTrees = 0; shells = 0
       typed = 0; fast = 0; hits = 0; distinct = 0; changedTypes = 0; retyped = 0
       exportNs = 0; redoNs = 0; adoptNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
       refEdits = 0; refRows = 0; refAppended = 0; refMembers = 0; refMemberRows = 0; compactRows = 0
       refNs = 0; compactNs = 0; scanPlainNs = 0; scanRefNs = 0; inlineExportNs = 0; plainExportNs = 0; plainRows = 0
       scanPlainVisited = 0; scanRefVisited = 0
-      reasons.clear(); fallbacks.clear()
+      reasons.clear(); subtreeReasons.clear(); fallbacks.clear()
     }
   }
 
@@ -111,7 +112,7 @@ trait FlatUnCurry { self: UnCurry =>
       val types = s"types: $typed looked up, $fast plain, $hits cache hits, $distinct distinct of which $changedTypes changed, $retyped trees retyped"
       val edits = s"$wraps () added, $paramLists parameter lists made one, $defaultsDropped defaults dropped, $flattenedApplies applications flattened, $typeTrees type trees replaced, $shells definitions with new modifiers or type parameters"
       if (flatUncurryOn) {
-        lines += s"flat uncurry: $flatUnits units ($rows rows, $members members, $redone redone by the tree transformer ($redoneRows rows), $opaque carried as trees) flat, $fallbackUnits units fell back; $edits; $types; " +
+        lines += s"flat uncurry: $flatUnits units ($rows rows, $members members, $redone redone by the tree transformer ($redoneRows rows), $subtrees subtrees redone by it ($subtreeRows rows), $opaque carried as trees) flat, $fallbackUnits units fell back; $edits; $types; " +
           s"export ${ms(exportNs - redoNs)}, redo ${ms(redoNs)}, adopt ${ms(adoptNs)}, import ${ms(importNs)}, tree uncurry of fallback units ${ms(fallbackNs)}" +
           (if (window.checkOn) s"; tree uncurry for the check ${ms(treeNs)}; $mismatches mismatches" else "")
       } else {
@@ -120,6 +121,7 @@ trait FlatUnCurry { self: UnCurry =>
           s"compaction ${ms(compactNs)} ($compactRows rows copied), masked scan inline ${ms(scanPlainNs)} ($scanPlainVisited visited), with reference rows ${ms(scanRefNs)} ($scanRefVisited visited); tree uncurry ${ms(treeNs)}"
       }
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  redo: $n x $r" }
+      subtreeReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  subtree: $n x $r" }
       fallbacks.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       if (flatUncurryOn && window.isLast(phaseName)) lines += window.report()
       window.log(lines.toList)
@@ -449,6 +451,86 @@ trait FlatUnCurry { self: UnCurry =>
     private[this] var changed = false
     private[this] var owner: Symbol = NoSymbol
     private[this] var reason: String = null
+    /** Inside a class constructor, where the tree transformer's `inConstructorFlag` may be set: no subtree is redone alone. */
+    private[this] var inCtor = false
+
+    // Subtrees of the member being written that the tree transformer rewrites: each is written as a placeholder row and
+    // replaced when the member is complete, so that a member redone after all has not been changed by the transformer.
+    private[this] var nSub = 0
+    private[this] var subRow = new Array[Int](16)
+    private[this] var subTree = new Array[Tree](16)
+    private[this] var subOwner = new Array[Symbol](16)
+    private[this] var subLift = new Array[Boolean](16)
+    private[this] var subWhy = new Array[String](16)
+    private[this] var subStart = new Array[Int](16)
+    private[this] val subBuf = new FlatBuf(256)
+
+    /**
+     * Whether `t`, which needs the tree transformer for `why`, is left to it alone: else the member is redone. A subtree
+     * that holds a `return` is not, as a non-local return changes the method it returns from.
+     */
+    private def subtree(t: Tree, why: String, isFun: Boolean): Boolean =
+      if (census || !inMember || inCtor || isFun || hasReturn(t)) { redo(why); false }
+      else {
+        if (nSub == subRow.length) {
+          val c = nSub * 2
+          subRow = java.util.Arrays.copyOf(subRow, c); subTree = java.util.Arrays.copyOf(subTree, c)
+          subOwner = java.util.Arrays.copyOf(subOwner, c); subLift = java.util.Arrays.copyOf(subLift, c)
+          subWhy = java.util.Arrays.copyOf(subWhy, c); subStart = java.util.Arrays.copyOf(subStart, c + 1)
+        }
+        subRow(nSub) = b.leaf(OPAQUE, null, null, null, t); subTree(nSub) = t; subOwner(nSub) = owner; subLift(nSub) = lift; subWhy(nSub) = why
+        nSub += 1
+        changed = true
+        true
+      }
+
+    private def hasReturn(t: Tree): Boolean = t match {
+      case _: Ident | _: Select => false
+      case _ => t.exists(_.isInstanceOf[Return])
+    }
+
+    private def clearSubtrees(): Unit = { java.util.Arrays.fill(subTree.asInstanceOf[Array[AnyRef]], 0, nSub, null); java.util.Arrays.fill(subOwner.asInstanceOf[Array[AnyRef]], 0, nSub, null); nSub = 0 }
+
+    /** The placeholders of the member at row `n0` replaced by the subtrees the tree transformer makes, in the order the tree phase makes them. */
+    private def redoSubtrees(n0: Int): Unit = {
+      val t0 = System.nanoTime
+      val sb = subBuf
+      sb.reset()
+      if (subStart.length <= nSub) subStart = java.util.Arrays.copyOf(subStart, nSub + 1)
+      var k = 0
+      while (k < nSub) {
+        val t = subTree(k); val o = subOwner(k)
+        val r = if (o ne tr.currentOwner) tr.atOwner(o)(tr.flatTransform(t, subLift(k))) else tr.flatTransform(t, subLift(k))
+        val s0 = sb.n
+        subStart(k) = s0
+        try window.trees.exportTree(r, sb)
+        catch { case _: Unsupported => sb.abandon(s0); sb.leaf(OPAQUE, null, null, null, r); uStats.opaque += 1 }
+        classesInMembers += window.trees.classesInMembers
+        uStats.subtrees += 1; uStats.subtreeReasons(subWhy(k)) += 1
+        k += 1
+      }
+      subStart(nSub) = sb.n
+      uStats.subtreeRows += sb.n
+      val src = b.detach(n0)
+      splice(src, 0, 0, n0)
+      clearSubtrees()
+      sb.clear()
+      redoNs += System.nanoTime - t0
+    }
+
+    /** Appends row `i` of `src`, the rows from `n0` on as they were written, with placeholders from the `k`th on replaced; returns the next placeholder's index. */
+    private def splice(src: FlatBuf, i: Int, k: Int, n0: Int): Int = {
+      val e = i + src.size(i)
+      if (k >= nSub || subRow(k) - n0 >= e) { b.copy(src, i, e); k }
+      else if (subRow(k) - n0 == i) { b.copy(subBuf, subStart(k), subStart(k + 1)); k + 1 }
+      else {
+        val j = b.row(src, i)
+        var c = i + 1; var kk = k
+        while (c < e) { kk = splice(src, c, kk, n0); c += src.size(c) }
+        b.size(j) = b.n - j
+        kk
+      }
+    }
 
     // Census only: the member is exported again after a redo would have been made, with the trees the tree transformer
     // rewrites written as they are, so the rows are a complete form.
@@ -523,7 +605,7 @@ trait FlatUnCurry { self: UnCurry =>
           if (s.name.isTypeName) typeTree(s)
           else {
             val sym = s.symbol
-            if (isByNameRef(sym)) redo("by-name parameter")
+            if (isByNameRef(sym) && subtree(s, "by-name parameter", isFun)) { changed = saved | changed; return }
             retype(s)
             val w = wrap(unary(s, sym, isFun), sym, s)
             val i = b.leaf(SELECT, sym, s.tpe, s.name, s)
@@ -535,12 +617,12 @@ trait FlatUnCurry { self: UnCurry =>
             fin(i); endWrap(w)
           }
         case tt: TypeTree => retype(tt); b.leaf(TYPETREE, tt.symbol, tt.tpe, null, tt)
-        case a: Apply => expApply(a)
+        case a: Apply => expApply(a, isFun)
         case r: Ident =>
           if (r.name.isTypeName) typeTree(r)
           else {
             val sym = r.symbol
-            if (isByNameRef(sym)) redo("by-name parameter")
+            if (isByNameRef(sym) && subtree(r, "by-name parameter", isFun)) { changed = saved | changed; return }
             retype(r)
             val w = wrap(unary(r, sym, isFun), sym, r)
             b.leaf(IDENT, sym, r.tpe, r.name, r)
@@ -560,28 +642,29 @@ trait FlatUnCurry { self: UnCurry =>
           val i = b.leaf(TYPEAPPLY, null, a.tpe, null, a); exp(a.fun); b.sym(i) = symOfChild(i, a); exps(a.args); fin(i)
           endWrap(w)
         case a: Assign =>
-          if (!a.lhs.isInstanceOf[RefTree]) redo("assignment to " + a.lhs.shortClass)
-          retype(a)
-          val i = b.leaf(ASSIGN, null, a.tpe, null, a)
-          val l0 = lift; lift = true; exp(a.lhs); exp(a.rhs); lift = l0
-          fin(i)
+          if (a.lhs.isInstanceOf[RefTree] || !subtree(a, "assignment to " + a.lhs.shortClass, isFun)) {
+            retype(a)
+            val i = b.leaf(ASSIGN, null, a.tpe, null, a)
+            val l0 = lift; lift = true; exp(a.lhs); exp(a.rhs); lift = l0
+            fin(i)
+          }
         case n: New => retype(n); val i = b.leaf(NEW, null, n.tpe, null, n); exp(n.tpt); fin(i)
         case l: LabelDef => retype(l); val i = b.leaf(LABELDEF, l.symbol, l.tpe, l.name, l); exps(l.params); exp(l.rhs); fin(i)
         case y: Typed =>
-          y.tpt match { case Ident(tpnme.WILDCARD_STAR) => redo("sequence argument") case _ => }
-          retype(y); val i = b.leaf(TYPED, null, y.tpe, null, y); exp(y.expr); exp(y.tpt); fin(i)
+          val seq = y.tpt match { case Ident(tpnme.WILDCARD_STAR) => true case _ => false }
+          if (!seq || !subtree(y, "sequence argument", isFun)) { retype(y); val i = b.leaf(TYPED, null, y.tpe, null, y); exp(y.expr); exp(y.tpt); fin(i) }
         case c: ClassDef => expClass(c, c.symbol, c.mods, c.tparams, c.impl)
         case m: ModuleDef => expClass(m, m.symbol, m.mods, Nil, m.impl)
         case c: CaseDef => retype(c); val i = b.leaf(CASEDEF, null, c.tpe, null, c); exp(c.pat); exp(c.guard); exp(c.body); fin(i)
         case f: Function =>
-          redo("function")
-          retype(f); val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); fin(i)
+          if (!subtree(f, "function", isFun)) { retype(f); val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); fin(i) }
         case r: Throw => retype(r); val i = b.leaf(THROW, null, r.tpe, null, r); exp(r.expr); fin(i)
         case m: Match => retype(m); val i = b.leaf(MATCH, null, m.tpe, null, m); exp(m.selector); exps(m.cases); fin(i)
         case p: PackageDef => expPackage(p)
         case r: Try =>
-          if (lift && !r.catches.isEmpty) redo("try in expression position")
-          retype(r); val i = b.leaf(TRY, null, r.tpe, null, r); exp(r.block); exps(r.catches); exp(r.finalizer); fin(i)
+          if (!(lift && !r.catches.isEmpty) || !subtree(r, "try in expression position", isFun)) {
+            retype(r); val i = b.leaf(TRY, null, r.tpe, null, r); exp(r.block); exps(r.catches); exp(r.finalizer); fin(i)
+          }
         case a: ArrayValue => retype(a); val i = b.leaf(ARRAYVALUE, null, a.tpe, null, a); exp(a.elemtpt); exps(a.elems); fin(i)
         case d: Bind =>
           if (d.name.isTypeName) typeTree(d)
@@ -610,31 +693,33 @@ trait FlatUnCurry { self: UnCurry =>
     private def symOfChild(i: Int, t: Tree): AnyRef = if (b.tag(i + 1) == OPAQUE) t.symbol else b.sym(i + 1)
 
     /** Whether a call of a method of type `ft` has an argument the tree transformer rewrites: varargs or by-name. */
-    private def checkArgs(ft: Type): Unit = {
+    private def checkArgs(ft: Type): String = {
       // As `transformArgs`, from the types before uncurry's.
       val ps = if (ft eq null) Nil else ft.params
       if (!ps.isEmpty) {
-        if (isVarArgsList(ps)) redo("varargs")
+        if (isVarArgsList(ps)) return "varargs"
         var l = ps
-        while (!l.isEmpty) { if (l.head.info.typeSymbol eq ByNameParamClass) redo("by-name argument"); l = l.tail }
+        while (!l.isEmpty) { if (l.head.info.typeSymbol eq ByNameParamClass) return "by-name argument"; l = l.tail }
       }
+      null
     }
 
     /** An application, with the applications in its function flattened into it, as uncurry flattens curried calls. */
-    private def expApply(a: Apply): Unit = {
+    private def expApply(a: Apply, isFun: Boolean): Unit = {
       // The argument lists, innermost first, when there is more than one.
       var argss: List[List[Tree]] = Nil
       var depth = 1
       var f: Tree = a.fun
-      checkArgs(f.tpe)
+      var why = checkArgs(f.tpe)
       while (f.isInstanceOf[Apply]) {
         val x = f.asInstanceOf[Apply]
         if (argss.isEmpty) argss = a.args :: Nil
         argss = x.args :: argss
         depth += 1
-        checkArgs(x.fun.tpe)
+        if (why eq null) why = checkArgs(x.fun.tpe)
         f = x.fun
       }
+      if ((why ne null) && subtree(a, why, isFun)) return
       retype(a)
       // The flattened application keeps the outer one's attributes and class (an `ApplyToImplicitArgs`), as the tree copier does.
       val i = b.leaf(APPLY, null, a.tpe, null, a)
@@ -719,8 +804,8 @@ trait FlatUnCurry { self: UnCurry =>
       retype(d)
       val i = b.leaf(DEFDEF, sym, d.tpe, d.name, orig)
       if (!one) { changed = true; paramLists += 1 }
-      val o0 = owner; val l0 = lift
-      owner = sym; lift = false
+      val o0 = owner; val l0 = lift; val c0 = inCtor
+      owner = sym; lift = false; inCtor = ctor
       exp(d.tpt)
       var l = vss
       while (!l.isEmpty) {
@@ -729,7 +814,7 @@ trait FlatUnCurry { self: UnCurry =>
         l = l.tail
       }
       exp(d.rhs)
-      owner = o0; lift = l0
+      owner = o0; lift = l0; inCtor = c0
       fin(i)
     }
 
@@ -765,11 +850,20 @@ trait FlatUnCurry { self: UnCurry =>
       try {
         retype(t)
         val i = b.leaf(TEMPLATE, t.symbol, t.tpe, null, t)
+        val c0 = inCtor; inCtor = false
         var np = 0; var l = t.parents
         while (!l.isEmpty) { exp(l.head); np += 1; l = l.tail }
         b.n1(i) = np
         exp(t.self)
-        if (inMember) exps(t.body)
+        if (inMember) {
+          // As `transformStats`: an expression in the body is owned by the template's local dummy.
+          var l = t.body
+          while (!l.isEmpty) {
+            val st = l.head
+            if (st.isTerm) { val o0 = owner; owner = t.symbol; exp(st); owner = o0 } else exp(st)
+            l = l.tail
+          }
+        }
         else {
           val m = new Members(8); b.aux(i) = m
           stats(m, t.body, t.symbol)
@@ -786,6 +880,7 @@ trait FlatUnCurry { self: UnCurry =>
             changed = true
           }
         }
+        inCtor = c0
         fin(i)
       } finally tr.exitFrame(fi)
     }
@@ -820,17 +915,17 @@ trait FlatUnCurry { self: UnCurry =>
       val saved = changed
       inMember = true; lift = false; changed = false; reason = null; owner = owner1; memberRoot = n0
       val nSites0 = nSites
-      try exp(stat)
+      try { exp(stat); if (nSub > 0) redoSubtrees(n0) }
       catch {
         case RedoMember =>
-          b.abandon(n0); restoreFrom(l0)
+          b.abandon(n0); restoreFrom(l0); clearSubtrees()
           if (census) {
             nSites = nSites0
             lenient = true; lift = false; changed = false; owner = owner1
             try exp(stat) finally lenient = false
           }
           else redoMember(stat, exprOwner, owner1)
-      } finally { inMember = false; changed = saved; owner = NoSymbol }
+      } finally { inMember = false; changed = saved; owner = NoSymbol; inCtor = false }
       if (census && (reason ne null)) {
         redoMembers += 1; redoRows += b.n - n0; reasonsSeen(reason) += 1
         nSites = nSites0 // the tree transformer redoes this member, so its sites are not edits
