@@ -120,6 +120,12 @@ public final class FlatBuf {
     edits++;
   }
 
+  /** Drops rows from `n0` on and any open nodes: the state after an abandoned rewrite that began with none open. */
+  public void abandon(int n0) {
+    if (n0 < n) { Arrays.fill(sym, n0, n, null); Arrays.fill(tpe, n0, n, null); Arrays.fill(aux, n0, n, null); Arrays.fill(orig, n0, n, null); }
+    n = n0; depth = 0;
+  }
+
   /** Moves rows `[from, n)` to the end of `dst` and drops them here. */
   public void moveTail(int from, FlatBuf dst) {
     dst.copy(this, from, n);
