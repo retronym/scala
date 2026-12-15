@@ -22,7 +22,7 @@ import symtab.Flags._
 /** This phase converts classes with parameters into Java-like classes with
  *  fields, which are assigned to from constructors.
  */
-abstract class Constructors extends Statics with Transform with TypingTransformers with ast.TreeDSL with TypeAdaptingTransformer {
+abstract class Constructors extends Statics with Transform with TypingTransformers with ast.TreeDSL with TypeAdaptingTransformer with FlatConstructors {
   import global._
   import definitions._
 
@@ -30,6 +30,9 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
   val phaseName: String = "constructors"
 
   protected def newTransformer(unit: CompilationUnit): AstTransformer = new ConstructorTransformer(unit)
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (settings.YflatConstructors.value || settings.YflatCheck.value) new FlatConstructorsPhase(prev) else super.newPhase(prev)
 
   private val guardedCtorStats: mutable.Map[Symbol, List[Tree]] = perRunCaches.newMap[Symbol, List[Tree]]()
   private val ctorParams: mutable.Map[Symbol, List[Symbol]] = perRunCaches.newMap[Symbol, List[Symbol]]()
@@ -39,7 +42,7 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
      * Inspect for obvious out-of-order initialization; concrete, eager vals or vars, declared in this class,
      * for which a reference to the member precedes its definition.
      */
-    private def checkUninitializedReads(cd: ClassDef): Unit = {
+    private[transform] def checkUninitializedReads(cd: ClassDef): Unit = {
       val stats = cd.impl.body
       val clazz = cd.symbol
 
@@ -160,6 +163,36 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
    * (the primary constructor) into a dedicated synthetic method that an anon-closure may invoke,
    * as required by DelayedInit.
    */
+  /** The fields and outer accessors of `clazz` that the constructor may omit if nothing refers to them. */
+  private[transform] def omittableCandidates(clazz: Symbol): mutable.Set[Symbol] = {
+    val isEffectivelyFinal = clazz.isEffectivelyFinal
+    def omittableParamAcc(sym: Symbol) = sym.isParamAccessor && sym.isPrivateLocal && !sym.isVariable
+    def omittableOuterAcc(sym: Symbol) = isEffectivelyFinal && sym.isOuterAccessor && !sym.isOverridingSymbol
+    val omittables = mutable.Set.empty[Symbol]
+    clazz.info.decls.foreach(sym => if (omittableParamAcc(sym) || omittableOuterAcc(sym)) omittables += sym)
+    omittables
+  }
+
+  /** The parameter in `params` whose name decodes to the same name as `name` does. */
+  private[transform] def constrParamNamed(params: List[Symbol], name: Name): Either[String, Symbol] = {
+    // `decodedName` makes a String and looks it up in the name table; a name without `$` decodes to itself.
+    def decodedName(n: Name): Name = if (n.isTermName && !n.containsChar('$')) n else n.decodedName
+    val decoded = decodedName(name)
+    params.filter(p => decodedName(p.name) == decoded) match {
+      case List(p) => Right(p)
+      case Nil     => Left(s"No constructor parameter named $name (decoded to ${name.decodedName}) found in list of constructor parameters $params (decoded to ${params.map(_.decodedName)})")
+      case ps      => Left(s"$name matches multiple constructor parameters $ps")
+    }
+  }
+
+  /** The constructor parameter in `params` for the accessor `acc`. */
+  private[transform] def constrParamFor(params: List[Symbol], acc: Symbol): Symbol = {
+    //works around the edge case where unexpandedName over-unexpands shenanigans like literal $$ or `$#`
+    val unexpanded = constrParamNamed(params, acc.unexpandedName.getterName)
+    def expanded = constrParamNamed(params, acc.getterName)
+    unexpanded.orElse(expanded).swap.map(abort).merge
+  }
+
   private trait OmittablesHelper {
     def computeOmittableAccessors(clazz: Symbol, defs: List[Tree], auxConstructors: List[Tree], @unused constructor: List[Tree]): collection.Set[Symbol] = {
       val isEffectivelyFinal = clazz.isEffectivelyFinal
@@ -174,10 +207,8 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
       //   class Outer { def test = {class LocalParent; class LocalChild extends LocalParent } }
       //
       // See run/t9408.scala for related test cases.
-      def omittableParamAcc(sym: Symbol) = sym.isParamAccessor && sym.isPrivateLocal && !sym.isVariable
       def omittableOuterAcc(sym: Symbol) = isEffectivelyFinal && sym.isOuterAccessor && !sym.isOverridingSymbol
-      val omittables = mutable.Set.empty[Symbol]
-      clazz.info.decls.foreach(sym => if (omittableParamAcc(sym) || omittableOuterAcc(sym)) omittables += sym)
+      val omittables = omittableCandidates(clazz)
       if (omittables.isEmpty) return Set.empty
 
       // no point traversing further once omittables is empty, all candidates ruled out already.
@@ -491,25 +522,11 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
     def usesSpecializedField = intoConstructor.usesSpecializedField
 
     // The constructor parameter corresponding to an accessor
-    def parameter(acc: Symbol): Symbol = {
-      //works around the edge case where unexpandedName over-unexpands shenanigans like literal $$ or `$#`
-      val unexpanded = parameterNamed(acc.unexpandedName.getterName)
-      def expanded = parameterNamed(acc.getterName)
-      unexpanded.orElse(expanded).swap.map(abort).merge
-    }
+    def parameter(acc: Symbol): Symbol = constrParamFor(primaryConstrParams, acc)
 
     // The constructor parameter with given getter name. This means the parameter name
     // decodes to the same name that the getter decodes to
-    def parameterNamed(name: Name): Either[String, Symbol] = {
-      // `decodedName` makes a String and looks it up in the name table; a name without `$` decodes to itself.
-      def decodedName(n: Name): Name = if (n.isTermName && !n.containsChar('$')) n else n.decodedName
-      val decoded = decodedName(name)
-      primaryConstrParams.filter(p => decodedName(p.name) == decoded) match {
-        case List(p) => Right(p)
-        case Nil     => Left(s"No constructor parameter named $name (decoded to ${name.decodedName}) found in list of constructor parameters $primaryConstrParams (decoded to ${primaryConstrParams.map(_.decodedName)})")
-        case ps      => Left(s"$name matches multiple constructor parameters $ps")
-      }
-    }
+    def parameterNamed(name: Name): Either[String, Symbol] = constrParamNamed(primaryConstrParams, name)
 
     // A transformer for expressions that go into the constructor
     object intoConstructor extends AstTransformer {

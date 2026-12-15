@@ -117,7 +117,7 @@ abstract class FlatTrees {
   def importTree(b: FlatBuf, i: Int): Tree = {
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
-    if (!o.isInstanceOf[Tree]) return importNew(b, i)
+    if (!o.isInstanceOf[Tree]) { val t = importNew(b, i); if (t ne null) return t }
     val end = i + b.size(i)
     def kids(from: Int, to: Int): List[Tree] = {
       val lb = new ListBuffer[Tree]; var c = from
@@ -205,12 +205,12 @@ abstract class FlatTrees {
   }
 
   /**
-   * The tree for a row a mini-phase built rather than copied. Its `orig` is null, the position to give the new tree as
+   * The tree for a row a mini-phase built rather than copied; null for a kind it does not build. Its `orig` is null, the position to give the new tree as
    * `atPos` would, or an [[AttrsOf]] naming the tree whose attributes it takes as a tree copier's would. The symbol and
    * type columns, when set, override either. Children are imported first, so an unpositioned descendant takes its
    * position from the nearest positioned ancestor, as in a tree built bottom-up and positioned with `atPos`.
    */
-  private def importNew(b: FlatBuf, i: Int): Tree = {
+  def importNew(b: FlatBuf, i: Int): Tree = {
     val end = i + b.size(i)
     def kids(from: Int, to: Int): List[Tree] = {
       val lb = new ListBuffer[Tree]; var c = from
@@ -221,12 +221,14 @@ abstract class FlatTrees {
     def next(c: Int) = c + b.size(c)
     def child(c: Int) = importTree(b, c)
     val c1 = i + 1
-    def name = b.aux(i).asInstanceOf[Name]
+    def name = b.aux(i) match { case n: Name => n case _ => b.sym(i).asInstanceOf[Symbol].name }
     val t: Tree = (b.tag(i): @annotation.switch) match {
       case EMPTY        => return EmptyTree
       case APPLY        => Apply(child(c1), kids(next(c1), end))
       case SELECT       => Select(child(c1), name)
       case IDENT        => Ident(name)
+      case THIS         => This(b.sym(i).asInstanceOf[Symbol].name.toTypeName)
+      case ASSIGN       => Assign(child(c1), child(next(c1)))
       case LITERAL      => Literal(b.aux(i).asInstanceOf[Constant])
       case NEW          => New(child(c1))
       case TYPETREE     => TypeTree()
@@ -240,7 +242,7 @@ abstract class FlatTrees {
       case TYPED        => Typed(child(c1), child(next(c1)))
       case ARRAYVALUE   => ArrayValue(child(c1), kids(next(c1), end))
       case APPLYDYNAMIC => ApplyDynamic(child(c1), kids(next(c1), end))
-      case _            => throw new IllegalStateException("flat import: no new tree for tag " + b.tag(i))
+      case _            => return null
     }
     val o = b.orig(i)
     o match {

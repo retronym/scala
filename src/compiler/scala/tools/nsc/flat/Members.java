@@ -88,6 +88,23 @@ public final class Members {
     changed = true;
   }
 
+  /**
+   * Keeps the members `order[0]`, ..., `order[len - 1]`, in that order, and drops the others: a reorder and removals in
+   * one step. The indices must be distinct.
+   */
+  public void select(int[] order, int len) {
+    if (len > n) throw new IllegalArgumentException("selection of " + len + " from " + n + " members");
+    FlatBuf[] b = new FlatBuf[buf.length]; int[] s = new int[start.length];
+    boolean[] seen = new boolean[n];
+    for (int k = 0; k < len; k++) {
+      int o = order[k];
+      if (o < 0 || o >= n || seen[o]) throw new IllegalArgumentException("not a selection: " + Arrays.toString(Arrays.copyOf(order, len)));
+      seen[o] = true; b[k] = buf[o]; s[k] = start[o];
+    }
+    buf = b; start = s; n = len;
+    changed = true;
+  }
+
   private void insert0(int k, FlatBuf b, int s) {
     if (n == buf.length) { buf = Arrays.copyOf(buf, n * 2); start = Arrays.copyOf(start, n * 2); }
     System.arraycopy(buf, k, buf, k + 1, n - k); System.arraycopy(start, k, start, k + 1, n - k);
