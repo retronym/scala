@@ -20,14 +20,14 @@ import scala.collection.mutable
 import scala.collection.mutable.{LinkedHashMap, LinkedHashSet}
 import scala.tools.nsc.Reporting.WarningCategory.LintPerformance
 
-abstract class LambdaLift extends InfoTransform {
+abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
   import global._
   import definitions._
 
   /** the following two members override abstract members in Transform */
   val phaseName: String = "lambdalift"
 
-  private val lifted = new TypeMap {
+  private[transform] val lifted = new TypeMap {
     def apply(tp: Type): Type = tp match {
       case TypeRef(NoPrefix, sym, Nil) if sym.isClass && !sym.isPackageClass =>
         typeRef(apply(sym.owner.enclClass.thisType), sym, Nil)
@@ -57,15 +57,18 @@ abstract class LambdaLift extends InfoTransform {
   protected def newTransformer(unit: CompilationUnit): AstTransformer =
     new LambdaLifter(unit)
 
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (settings.YflatLambdalift.value) new FlatPhase(prev) else super.newPhase(prev)
+
   class LambdaLifter(unit: CompilationUnit) extends explicitOuter.OuterPathTransformer(unit) {
 
     private type SymSet = LinkedHashSet[Symbol]
 
     /** A map storing free variables of functions and classes */
-    private val free = new LinkedHashMap[Symbol, SymSet]
+    private[transform] val free = new LinkedHashMap[Symbol, SymSet]
 
     /** A map storing the free variable proxies of functions and classes */
-    private val proxies = new LinkedHashMap[Symbol, List[Symbol]]
+    private[transform] val proxies = new LinkedHashMap[Symbol, List[Symbol]]
 
     /** A hashtable storing calls between functions */
     private val called = new LinkedHashMap[Symbol, SymSet]
@@ -104,13 +107,13 @@ abstract class LambdaLift extends InfoTransform {
      *   class anonFun$1(outer$: Outer, x$1: Int) { def apply() => x$1 }
      * }}}
      */
-    private val proxyNames       = mutable.HashMap[Symbol, Name]()
+    private[transform] val proxyNames       = mutable.HashMap[Symbol, Name]()
 
     /** A flag to indicate whether new free variables have been found */
     private var changedFreeVars: Boolean = _
 
     /** Buffers for lifted out classes and methods */
-    private val liftedDefs = new LinkedHashMap[Symbol, List[Tree]]
+    private[transform] val liftedDefs = new LinkedHashMap[Symbol, List[Tree]]
 
     val delayedInitDummies = new mutable.HashMap[Symbol, Symbol]
 
@@ -125,7 +128,7 @@ abstract class LambdaLift extends InfoTransform {
      * method.
      */
     @tailrec
-    private def logicallyEnclosingMember(sym: Symbol): Symbol = {
+    private[transform] final def logicallyEnclosingMember(sym: Symbol): Symbol = {
       if (sym.isLocalDummy) {
         val enclClass = sym.enclClass
         if (enclClass.isSubClass(DelayedInitClass))
@@ -241,7 +244,7 @@ abstract class LambdaLift extends InfoTransform {
      *  value/variable/let that are free in some function or class, and to
      *  all class/function symbols that are owned by some function.
      */
-    private def computeFreeVars(): Unit = {
+    private[transform] def computeFreeVars(): Unit = {
       freeVarTraverser.traverse(unit.body)
 
       do {
@@ -577,6 +580,23 @@ abstract class LambdaLift extends InfoTransform {
       super.transformStats(stats, exprOwner) map addLifted
     }
 
+    /** The rewrite of the whole unit, after `computeFreeVars`; for the flat phase's check and fallback. */
+    private[transform] def rewrite(tree: Tree): Tree = afterOwnPhase(transform(tree))
+
+    /** The rewrite of top-level class `cd` in the packages `pkgs`, outermost first, entered as `transform` enters them. */
+    private[transform] def rewriteTopLevel(pkgs: List[Tree], cd: Tree): Tree = afterOwnPhase {
+      def go(ps: List[Tree]): List[Tree] = ps match {
+        case p :: rest => atOwner(p, p.symbol)(atOwner(p, p.symbol.moduleClass)(go(rest)))
+        case Nil       => transformStats(cd :: Nil, currentOwner)
+      }
+      go(pkgs) match {
+        case t :: Nil => t
+        case ts => throw new IllegalStateException(s"top-level class became ${ts.length} trees")
+      }
+    }
+
+    private[transform] def checkLiftedDefsEmpty(): Unit = assert(liftedDefs.isEmpty, liftedDefs.keys mkString ", ")
+
     override def transformUnit(unit: CompilationUnit): Unit = {
       computeFreeVars()
       afterOwnPhase {
@@ -586,7 +606,7 @@ abstract class LambdaLift extends InfoTransform {
     }
   } // class LambdaLifter
 
-  private def addFree[A](sym: Symbol, free: List[A], original: List[A]): List[A] = {
+  private[transform] def addFree[A](sym: Symbol, free: List[A], original: List[A]): List[A] = {
     val prependFree = (
          !sym.isConstructor // this condition is redundant for now. It will be needed if we remove the second condition in 2.12.x
       && (settings.Ydelambdafy.value == "method" && sym.isDelambdafyTarget) // scala/bug#8359 Makes the lambda body a viable as the target MethodHandle for a call to LambdaMetafactory

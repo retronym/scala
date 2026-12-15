@@ -107,6 +107,33 @@ public final class FlatBuf {
 
   public void copySubtree(FlatBuf src, int i) { copy(src, i, i + src.size[i]); }
 
+  /** Removes row `i`, which must be the root of the last subtree and have exactly one child: the child takes its place. */
+  public void unwrap(int i) {
+    int c = i + 1;
+    if (c >= n || c + size[c] != n || size[i] != n - i) throw new IllegalStateException("unwrap: row " + i + " is not the last subtree with one child");
+    int len = n - c;
+    System.arraycopy(tag, c, tag, i, len); System.arraycopy(size, c, size, i, len); System.arraycopy(flags, c, flags, i, len);
+    System.arraycopy(n1, c, n1, i, len); System.arraycopy(sym, c, sym, i, len); System.arraycopy(tpe, c, tpe, i, len);
+    System.arraycopy(aux, c, aux, i, len); System.arraycopy(orig, c, orig, i, len);
+    n--;
+    sym[n] = null; tpe[n] = null; aux[n] = null; orig[n] = null;
+    edits++;
+  }
+
+  /** Drops rows from `n0` on and any open nodes: the state after an abandoned rewrite that began with none open. */
+  public void abandon(int n0) {
+    if (n0 < n) { Arrays.fill(sym, n0, n, null); Arrays.fill(tpe, n0, n, null); Arrays.fill(aux, n0, n, null); Arrays.fill(orig, n0, n, null); }
+    n = n0; depth = 0;
+  }
+
+  /** Moves rows `[from, n)` to the end of `dst` and drops them here. */
+  public void moveTail(int from, FlatBuf dst) {
+    dst.copy(this, from, n);
+    java.util.Arrays.fill(sym, from, n, null); java.util.Arrays.fill(tpe, from, n, null);
+    java.util.Arrays.fill(aux, from, n, null); java.util.Arrays.fill(orig, from, n, null);
+    n = from;
+  }
+
   /**
    * Moves the subtree at `i`, which must be the last rows of this buffer, to a scratch buffer and returns it. Row `k`
    * of the subtree is row `k - i` of the result. The caller then appends the replacement.

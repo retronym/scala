@@ -267,6 +267,7 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Export of a `DefDef` without exactly one parameter list, the last whole-unit fallback.
 - TODO Replayable dump and the JMH harness in perflab.
 - DONE Constructors as member-table edits and new rows (`-Yflat-constructors`, `ports/constructors-port.md`): every Pekko class flat and byte-identical; a class that needs specialization or DelayedInit takes the tree phase, per class. Its symbol-table writes are made on import.
+- DONE Lambdalift's rewrite over flat rows after scalac's own analysis (`-Yflat-lambdalift`, `ports/lambdalift-port.md`): 1,747 of 1,778 Pekko classes flat and byte-identical, alone and with the other four flat phases; outer paths and captured variables take the tree rewrite, per class.
 - TODO Window widens to delambdafy, then mixin, flatten, lambdalift, with the overlay growing as each phase's writes move into it.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
