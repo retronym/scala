@@ -1,0 +1,857 @@
+/*
+ * Scala (https://www.scala-lang.org)
+ *
+ * Copyright EPFL and Lightbend, Inc. dba Akka
+ *
+ * Licensed under Apache License 2.0
+ * (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package scala.tools.nsc
+package transform
+
+import scala.collection.mutable
+import scala.tools.nsc.flat._
+import Tags._
+import symtab.Flags
+
+/**
+ * Measurement only: uncurry as the export of the pre-erasure window (`-Yflat-window-pre`). The exporter writes
+ * uncurry's output for the rewrites that are local to a node: `()` after a reference to a nullary method, one parameter
+ * list for a method with none or several, default arguments dropped from parameters, curried applications flattened,
+ * type trees replaced by `TypeTree`s, and every type passed through the `uncurry` type map, once per distinct type. A
+ * member holding anything else (a lambda, a by-name or varargs argument, a `try` that must be lifted, a non-local
+ * return, ...) is exported by scalac's own transformer instead, on its own tree, at the point the tree phase would
+ * reach it, so fresh names are drawn in the same order.
+ *
+ * Under `-Yflat-uncurry-census` (system property `scalac.flat.uncurry.census`) with the window off, the exporter runs
+ * beside the tree phase and reports what it would do, and the cost of the same edits made as reference rows.
+ */
+trait FlatUnCurry { self: UnCurry =>
+  import global._
+  import definitions._
+
+  private[this] lazy val window: global.flatWindowPre.type = global.flatWindowPre
+
+  /** The pre-erasure window is on and starts at uncurry. */
+  private[transform] def flatUncurryOn: Boolean = window.on && window.phaseNames.contains(phaseName)
+  private[transform] def flatUncurryCensus: Boolean = FlatUnCurry.census
+
+  private object uStats {
+    var flatUnits, fallbackUnits, mismatches, members, redone, opaque, units = 0
+    var rows, redoneRows, wraps, paramLists, flattenedApplies, defaultsDropped, typeTrees, shells = 0L
+    var typed, fast, hits, distinct, changedTypes, retyped = 0L
+    var exportNs, redoNs, adoptNs, importNs, treeNs, fallbackNs, phaseNs = 0L
+    // census: reference rows instead
+    var refEdits, refRows, refAppended, refMembers, refMemberRows, compactRows = 0L
+    var refNs, compactNs, scanPlainNs, scanRefNs, inlineExportNs, plainExportNs, plainRows = 0L
+    var scanPlainVisited, scanRefVisited = 0L
+    val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+    val fallbacks = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+    def reset(): Unit = {
+      flatUnits = 0; fallbackUnits = 0; mismatches = 0; members = 0; redone = 0; opaque = 0; units = 0
+      rows = 0; redoneRows = 0; wraps = 0; paramLists = 0; flattenedApplies = 0; defaultsDropped = 0; typeTrees = 0; shells = 0
+      typed = 0; fast = 0; hits = 0; distinct = 0; changedTypes = 0; retyped = 0
+      exportNs = 0; redoNs = 0; adoptNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
+      refEdits = 0; refRows = 0; refAppended = 0; refMembers = 0; refMemberRows = 0; compactRows = 0
+      refNs = 0; compactNs = 0; scanPlainNs = 0; scanRefNs = 0; inlineExportNs = 0; plainExportNs = 0; plainRows = 0
+      scanPlainVisited = 0; scanRefVisited = 0
+      reasons.clear(); fallbacks.clear()
+    }
+  }
+
+  // ---- The type map, once per distinct type ----
+
+  private[this] var cache: java.util.IdentityHashMap[Type, Type] = null
+
+  /** `uncurry(tp)`, from a per-run cache keyed on the type's identity. A reference to a class without arguments, whose prefix is a `this` type, none, or again such a reference, is its own result. */
+  private def mapType(tp: Type): Type = {
+    uStats.typed += 1
+    if (tp eq null) return null
+    tp match {
+      case tr: TypeRef if plain(tr) => uStats.fast += 1; tp
+      case _ if tp eq NoType => tp
+      case _ =>
+        val c = cache.get(tp)
+        if (c ne null) { uStats.hits += 1; c }
+        else {
+          val r = uncurry(tp)
+          cache.put(tp, r); uStats.distinct += 1
+          if (r ne tp) uStats.changedTypes += 1
+          r
+        }
+    }
+  }
+
+  private def plain(tr: TypeRef): Boolean = tr.args.isEmpty && { val s = tr.sym; s.isClass && !s.isRefinementClass } && (tr.pre match {
+    case p: TypeRef => plain(p)
+    case p => p.isInstanceOf[ThisType] || (p eq NoPrefix)
+  })
+
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) with FusedPhase {
+    override def apply(unit: CompilationUnit): Unit = {
+      val t0 = System.nanoTime
+      if (flatUncurryOn) flatApply(unit, this) else censusApply(unit)
+      uStats.phaseNs += System.nanoTime - t0
+    }
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
+      uStats.reset()
+      cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
+      if (flatUncurryOn) window.startPhase(phaseName)
+    }
+    def end(): Unit = {
+      cache = null
+      import uStats._
+      def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
+      val lines = mutable.ListBuffer(s"uncurry phase ${ms(phaseNs)}")
+      val types = s"types: $typed looked up, $fast plain, $hits cache hits, $distinct distinct of which $changedTypes changed, $retyped trees retyped"
+      val edits = s"$wraps () added, $paramLists parameter lists made one, $defaultsDropped defaults dropped, $flattenedApplies applications flattened, $typeTrees type trees replaced, $shells definitions with new modifiers or type parameters"
+      if (flatUncurryOn) {
+        lines += s"flat uncurry: $flatUnits units ($rows rows, $members members, $redone redone by the tree transformer ($redoneRows rows), $opaque carried as trees) flat, $fallbackUnits units fell back; $edits; $types; " +
+          s"export ${ms(exportNs - redoNs)}, redo ${ms(redoNs)}, adopt ${ms(adoptNs)}, import ${ms(importNs)}, tree uncurry of fallback units ${ms(fallbackNs)}" +
+          (if (window.checkOn) s"; tree uncurry for the check ${ms(treeNs)}; $mismatches mismatches" else "")
+      } else {
+        lines += s"uncurry census: $units units, $rows rows, $members members, $redone would be redone ($redoneRows rows); $edits; $types; " +
+          s"inline export ${ms(inlineExportNs)}; plain export ${ms(plainExportNs)} ($plainRows rows), reference rows ${ms(refNs)} ($refEdits edits, $refRows reference rows, $refAppended rows appended, in $refMembers members of $refMemberRows rows), " +
+          s"compaction ${ms(compactNs)} ($compactRows rows copied), masked scan inline ${ms(scanPlainNs)} ($scanPlainVisited visited), with reference rows ${ms(scanRefNs)} ($scanRefVisited visited); tree uncurry ${ms(treeNs)}"
+      }
+      reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  redo: $n x $r" }
+      fallbacks.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      if (flatUncurryOn && window.isLast(phaseName)) lines += window.report()
+      window.log(lines.toList)
+      if (mismatches > 0) reporter.error(NoPosition, s"flat uncurry: $mismatches mismatches")
+    }
+  }
+
+  // ---- The flat phase ----
+
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
+    import uStats._
+    val t0 = System.nanoTime
+    val check = window.checkOn
+    val firstId = global.getCurrentSymbolIdCount + 1
+    // The tree phase sets types in place, so the check runs it on a copy made before the export, which retypes in place too.
+    val before = if (check) duplicateAndKeepPositions(unit.body) else null
+    val counters0 = if (check) freshCounters(unit) else null
+    val t0a = System.nanoTime
+    treeNs += t0a - t0
+    if (settings.elidebelow.value != scala.annotation.elidable.MINIMUM) { fallback(unit, "-Xelide-below"); return }
+    val chars = unit.source.content.length
+    val buf = new FlatBuf(math.max(256, (chars * 0.07).toInt))
+    val store = new FlatBuf(256)
+    val x = new Exporter(unit, new FlatUnCurryTransformer(unit), census = false, store)
+    if (check) x.paramInfos = mutable.ListBuffer.empty
+    try x.unitTree(unit.body, buf)
+    catch {
+      case u: Unsupported =>
+        x.restoreFrom(0)
+        fallback(unit, u.reason)
+        return
+    }
+    val t1 = System.nanoTime
+    exportNs += t1 - t0a
+    redoNs += x.redoNs
+    x.addEditStats()
+    flatUnits += 1; rows += buf.n
+    val form = new UnitForm(buf, store)
+    form.classesInMembers = x.classesInMembers
+    form.fromStart = true
+    window.stats.exports += 1; window.stats.exportRows += buf.n; window.stats.capacityRows += buf.tag.length; window.stats.exportNs += t1 - t0a
+    // The form as a fresh export of uncurry's result: rewritten chunks take their imported trees, and so do the
+    // packages and classes, so `unit.body` is current for the phases that walk it.
+    adopt(buf, 0)
+    unit.body = adoptStructure(buf)
+    val t2 = System.nanoTime
+    adoptNs += t2 - t1
+    val result = window.finish(unit, form, ph)
+    importNs += System.nanoTime - t2
+    if (check) {
+      val t3 = System.nanoTime
+      val flatCounters = freshCounters(unit)
+      setFreshCounters(unit, counters0)
+      val flatInfos = x.paramInfos.map { case (p, _) => (p, infoState(p)) }
+      x.paramInfos.foreach { case (p, st) => setInfoState(p, st) }
+      val expected = newTransformer(unit).transform(before)
+      flatInfos.foreach { case (p, st) => setInfoState(p, st) }
+      setFreshCounters(unit, flatCounters)
+      treeNs += System.nanoTime - t3
+      val d = new window.NewSymbolDiff(firstId).diff(if (result ne null) result else unit.body, expected)
+      if (d != null) { mismatches += 1; reporter.error(NoPosition, s"flat uncurry mismatch in ${unit.source}: $d") }
+    }
+    if (result ne null) unit.body = result
+  }
+
+  private def fallback(unit: CompilationUnit, reason: String): Unit = {
+    uStats.fallbackUnits += 1; uStats.fallbacks(reason) += 1
+    val t = System.nanoTime
+    newTransformer(unit).transformUnit(unit)
+    uStats.fallbackNs += System.nanoTime - t
+  }
+
+  /** Adopts the chunks under the package or class at row `i` of `b` that the export rewrote. */
+  private def adopt(b: FlatBuf, i: Int): Unit = {
+    val m = Members.of(b, i)
+    var k = 0
+    while (k < m.count) {
+      val mb = m.buf(k); val s = m.start(k)
+      if (Driver.isStructural(mb, s)) adopt(mb, s)
+      else if ((mb.flags(s) & FlatBuf.DIRTY) != 0 || !mb.orig(s).isInstanceOf[Tree]) window.trees.adoptTree(mb, s)
+      k += 1
+    }
+  }
+
+  /** The unit imported from `b`, its packages and classes taking the imported trees as theirs. */
+  private def adoptStructure(b: FlatBuf): Tree = {
+    val t = window.trees.importTree(b, 0)
+    def walk(b: FlatBuf, i: Int, t: Tree): Unit = {
+      b.orig(i) = t; b.flags(i) = (b.flags(i) & ~FlatBuf.DIRTY).toByte
+      val body = t match {
+        case cd: ClassDef => b.orig(i + 1) = cd.impl; b.flags(i + 1) = (b.flags(i + 1) & ~FlatBuf.DIRTY).toByte; cd.impl.body
+        case md: ModuleDef => b.orig(i + 1) = md.impl; b.flags(i + 1) = (b.flags(i + 1) & ~FlatBuf.DIRTY).toByte; md.impl.body
+        case pd: PackageDef => pd.stats
+        case _ => throw new IllegalStateException("flat uncurry: structure " + t.shortClass)
+      }
+      // The parents and self definition of a class are rows of its own, imported with it.
+      if (b.tag(i) == CLASSDEF) {
+        val impl = b.orig(i + 1).asInstanceOf[Template]
+        var c = i + 2; var ps = impl.parents
+        while (!ps.isEmpty) { setOrig(b, c, ps.head); c += b.size(c); ps = ps.tail }
+        setOrig(b, c, impl.self)
+      }
+      val m = Members.of(b, i)
+      var k = 0; var l = body
+      while (k < m.count) {
+        val mb = m.buf(k); val s = m.start(k)
+        if (Driver.isStructural(mb, s)) walk(mb, s, l.head)
+        k += 1; l = l.tail
+      }
+    }
+    walk(b, 0, t)
+    t
+  }
+
+  /** Row `c` of `b`, a subtree that `t` was imported from, as an export of `t`. */
+  private def setOrig(b: FlatBuf, c: Int, t: Tree): Unit =
+    if ((b.flags(c) & FlatBuf.DIRTY) != 0 || !b.orig(c).isInstanceOf[Tree]) {
+      if (b.size(c) == 1) { b.orig(c) = t; b.flags(c) = (b.flags(c) & ~FlatBuf.DIRTY).toByte }
+      else window.trees.adoptTree(b, c)
+    }
+
+  // ---- Type histories, for the check: the tree transformer gives parameters of dependent methods new types ----
+
+  private def symbolField(suffix: String) = {
+    val f = classOf[scala.reflect.internal.Symbols#Symbol].getDeclaredFields.find(f => f.getName == suffix || f.getName.endsWith("$" + suffix)).get
+    f.setAccessible(true); f
+  }
+  private lazy val infosField = symbolField("infos")
+  private lazy val validToField = symbolField("_validTo")
+  private def infoState(s: Symbol): AnyRef = (infosField.get(s), validToField.get(s))
+  private def setInfoState(s: Symbol, st: AnyRef): Unit = st match {
+    case (i, v) => infosField.set(s, i); validToField.set(s, v)
+  }
+
+  // ---- Fresh names, for the check ----
+
+  private lazy val countersMethod = {
+    val m = classOf[scala.reflect.internal.util.FreshNameCreator].getDeclaredMethod("counters")
+    m.setAccessible(true); m
+  }
+  private def counterMap(unit: CompilationUnit) =
+    countersMethod.invoke(unit.fresh).asInstanceOf[java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicLong]]
+  private def freshCounters(unit: CompilationUnit): Map[String, Long] = {
+    var m = Map.empty[String, Long]
+    counterMap(unit).forEach((k, v) => if (v.get != 0) m = m.updated(k, v.get))
+    m
+  }
+  private def setFreshCounters(unit: CompilationUnit, m: Map[String, Long]): Unit =
+    counterMap(unit).forEach((k, v) => v.set(m.getOrElse(k, 0L)))
+
+  // ---- The census ----
+
+  private def censusApply(unit: CompilationUnit): Unit = {
+    import uStats._
+    units += 1
+    if (!flatUncurryCensus || settings.elidebelow.value != scala.annotation.elidable.MINIMUM) {
+      val t = System.nanoTime
+      newTransformer(unit).transformUnit(unit)
+      treeNs += System.nanoTime - t
+      return
+    }
+    val chars = unit.source.content.length
+    def newBuf = new FlatBuf(math.max(256, (chars * 0.07).toInt))
+    // Alternate which export runs first, so neither always finds the type cache warm.
+    val inlineFirst = (units & 1) == 0
+    var inl: FlatBuf = null; var pln: FlatBuf = null
+    var xp: Exporter = null
+    var ok = true
+    def runInline(): Unit = {
+      val b = newBuf; val x = new Exporter(unit, new FlatUnCurryTransformer(unit), census = true, new FlatBuf(64))
+      val t = System.nanoTime
+      try { x.unitTree(unit.body, b); inl = b } catch { case u: Unsupported => fallbacks(u.reason) += 1; ok = false }
+      inlineExportNs += System.nanoTime - t
+      x.restoreFrom(0)
+      if (ok) { rows += b.n; members += x.membersSeen; redone += x.redoMembers; redoneRows += x.redoRows; x.reasonsSeen.foreach { case (r, n) => reasons(r) += n }; x.addEditStats() }
+    }
+    def runPlain(): Unit = {
+      val b = newBuf; val x = new Exporter(unit, new FlatUnCurryTransformer(unit), census = true, new FlatBuf(64))
+      x.wrapping = false
+      val t = System.nanoTime
+      try { x.unitTree(unit.body, b); pln = b; xp = x } catch { case _: Unsupported => ok = false }
+      plainExportNs += System.nanoTime - t
+      x.restoreFrom(0)
+      if (pln ne null) plainRows += b.n
+    }
+    if (inlineFirst) { runInline(); if (ok) runPlain() } else { runPlain(); if (ok) runInline() }
+    if (ok && (inl ne null) && (pln ne null)) {
+      // The `()` edits as reference rows: each reference replaced in place by a reference row to an application
+      // appended to the buffer, whose function is a copy of the reference row with references back to its children.
+      val t1 = System.nanoTime
+      val b = pln
+      val sites = xp.sites; val roots = xp.siteRoots
+      val refs0 = b.refs
+      var k = 0
+      while (k < xp.nSites) {
+        val i = sites(k)
+        val a = b.open(APPLY, b.sym(i), null, null, null)
+        b.reopen(b, i)
+        var c = i + 1; val e = i + b.size(i)
+        while (c < e) { b.refLeaf(c); c += b.size(c) }
+        b.close(); b.close()
+        b.refer(roots(k), i, a)
+        k += 1
+      }
+      refRows += b.refs - refs0; refEdits += xp.nSites
+      val t2 = System.nanoTime
+      refNs += t2 - t1
+      // Compaction: each member chunk holding a reference row copied out without them.
+      val out = new FlatBuf(1024)
+      def compact(m: Members): Unit = {
+        var j = 0
+        while (j < m.count) {
+          val mb = m.buf(j); val s = m.start(j)
+          if (Driver.isStructural(mb, s)) compact(Members.of(mb, s))
+          else if ((mb.flags(s) & FlatBuf.REFS) != 0) {
+            refMembers += 1; refMemberRows += mb.size(s)
+            out.reset(); out.copySubtree(mb, s); compactRows += out.n
+          }
+          j += 1
+        }
+      }
+      compact(Members.of(b, 0))
+      val t3 = System.nanoTime
+      compactNs += t3 - t2
+      refAppended += b.n - xp.exportedRows
+      // A masked scan of DEFDEF and APPLY rows, as tailcalls makes, over both forms.
+      scanPlainVisited += maskedScan(inl, Members.of(inl, 0))
+      val t4 = System.nanoTime
+      scanPlainNs += t4 - t3
+      scanRefVisited += maskedScan(b, Members.of(b, 0))
+      scanRefNs += System.nanoTime - t4
+    }
+    val t = System.nanoTime
+    newTransformer(unit).transformUnit(unit)
+    treeNs += System.nanoTime - t
+  }
+
+  private[this] final val ScanMask = (1L << DEFDEF) | (1L << APPLY)
+
+  /** Visits the DEFDEF and APPLY rows of every member under `m`, following reference rows; returns how many. */
+  private def maskedScan(b0: FlatBuf, m: Members): Long = {
+    var visited = 0L
+    var j = 0
+    while (j < m.count) {
+      val b = m.buf(j); val s = m.start(j)
+      if (Driver.isStructural(b, s)) visited += maskedScan(b, Members.of(b, s))
+      else visited += scanRows(b, s, s + b.size(s))
+      j += 1
+    }
+    visited
+  }
+
+  private def scanRows(b: FlatBuf, from: Int, to: Int): Long = {
+    val tag = b.tag
+    val mask = if (b.refs > 0) ScanMask | (1L << REF) else ScanMask
+    var visited = 0L
+    var base = from
+    while (base < to) {
+      var bits = Driver.rowsIn(tag, mask, base, Math.min(to, base + 64))
+      while (bits != 0) {
+        val r = base + java.lang.Long.numberOfTrailingZeros(bits)
+        bits &= bits - 1
+        if (tag(r) == REF) { val t = b.n1(r); visited += scanRows(b, t, t + b.size(t)) }
+        else visited += 1
+      }
+      base += 64
+    }
+    visited
+  }
+
+  // ---- Scalac's transformer, with its owner frames entered from outside ----
+
+  private final class FlatUnCurryTransformer(unit: CompilationUnit) extends UnCurryTransformer(unit) {
+    def enterFrame(tree: Tree, owner: Symbol): Int = enterOwner(tree, owner)
+    def exitFrame(i: Int): Unit = exitOwner(i)
+  }
+
+  /** Thrown inside a member's export when the member needs scalac's transformer. */
+  private object RedoMember extends scala.util.control.ControlThrowable
+
+  /**
+   * The exporter. Each tree's type is mapped as it is written, in place, and the old type logged, so a member that
+   * is handed to the tree transformer after all, or a unit that falls back, sees its trees as they were.
+   */
+  private final class Exporter(unit: CompilationUnit, tr: FlatUnCurryTransformer, census: Boolean, store: FlatBuf) {
+    private[this] var b: FlatBuf = _
+    var classesInMembers = 0
+    /** Under the check: parameters of dependent methods and their types before the tree transformer packs them. */
+    var paramInfos: mutable.ListBuffer[(Symbol, AnyRef)] = null
+    var redoNs = 0L
+    // census
+    var wrapping = true
+    var membersSeen, redoMembers = 0
+    var redoRows = 0L
+    val reasonsSeen = mutable.HashMap.empty[String, Int].withDefaultValue(0)
+    var sites = new Array[Int](64); var siteRoots = new Array[Int](64); var nSites = 0
+    var exportedRows = 0
+    private[this] var memberRoot = 0
+    private[this] var wraps, paramLists, flattened, defaults, typeTrees, shells, retyped = 0L
+    def addEditStats(): Unit = {
+      uStats.wraps += wraps; uStats.paramLists += paramLists; uStats.flattenedApplies += flattened; uStats.defaultsDropped += defaults
+      uStats.typeTrees += typeTrees; uStats.shells += shells; uStats.retyped += retyped
+    }
+
+    // The undo log of in-place retyping.
+    private[this] var logT = new Array[Tree](256)
+    private[this] var logP = new Array[Type](256)
+    private[this] var logN = 0
+    private def setType(t: Tree, tp: Type): Unit = {
+      if (logN == logT.length) { logT = java.util.Arrays.copyOf(logT, logN * 2); logP = java.util.Arrays.copyOf(logP, logN * 2) }
+      logT(logN) = t; logP(logN) = t.tpe; logN += 1
+      t.setType(tp)
+    }
+    def restoreFrom(n0: Int): Unit = {
+      var k = logN - 1
+      while (k >= n0) { logT(k).setType(logP(k)); logT(k) = null; logP(k) = null; k -= 1 }
+      logN = n0
+    }
+    private def retype(t: Tree): Unit = {
+      val tp = t.tpe
+      if (tp ne null) { val r = mapType(tp); if (r ne tp) { setType(t, r); retyped += 1 } }
+    }
+
+    // The exporter's state, as the tree transformer has it at the node being written.
+    private[this] var inMember = false
+    private[this] var lift = false
+    private[this] var changed = false
+    private[this] var owner: Symbol = NoSymbol
+    private[this] var reason: String = null
+
+    // Census only: the member is exported again after a redo would have been made, with the trees the tree transformer
+    // rewrites written as they are, so the rows are a complete form.
+    private[this] var lenient = false
+
+    private def redo(why: String): Unit =
+      if (!inMember) throw new Unsupported(why)
+      else if (lenient) ()
+      else { reason = why; throw RedoMember }
+
+    private def fin(i: Int): Unit = {
+      b.size(i) = b.n - i
+      if (changed) b.flags(i) = (b.flags(i) | FlatBuf.DIRTY).toByte
+    }
+
+    def unitTree(t: Tree, buf: FlatBuf): Unit = {
+      b = buf
+      try exp(t) finally b = null
+      exportedRows = buf.n
+    }
+
+    private def exps(ts: List[Tree]): Unit = { var l = ts; while (!l.isEmpty) { exp(l.head); l = l.tail } }
+
+    /** The tree for `t`, a type tree, in uncurry's output: `t` if it is a `TypeTree`, else a new one. */
+    private def typeTree(t: Tree): Unit = {
+      val tt = TypeTree(mapType(t.tpe)) setPos t.pos
+      b.leaf(TYPETREE, tt.symbol, tt.tpe, null, tt)
+      changed = true; typeTrees += 1
+    }
+
+    /**
+     * For a reference `t` to `sym` with type `tp`, as `applyUnary`: the result type of the application to `()` it
+     * takes, or null. A reference that is the function of an application only has its type made a method type: the
+     * application uncurry adds is merged into the one it is in.
+     */
+    private def unary(t: Tree, sym: Symbol, isFun: Boolean): Type = {
+      if ((sym eq null) || !(sym.hasFlag(Flags.METHOD) || sym.hasFlag(Flags.MODULE) && !sym.isStatic)) return null
+      val tp = t.tpe
+      if ((tp eq null) || tp.isInstanceOf[PolyType]) return null
+      val mt = tp match {
+        case m: MethodType => m
+        case _ => val m = MethodType(Nil, tp.resultType); setType(t, m); m
+      }
+      if (isFun || !mt.params.isEmpty) null else mt.resultType
+    }
+
+    /** A reference to a by-name parameter or parameter field, which uncurry applies; a method is never one. */
+    private def isByNameRef(sym: Symbol): Boolean =
+      (sym ne null) && !sym.hasFlag(Flags.METHOD | Flags.PACKAGE) && sym.isTerm && isByName(sym)
+
+    private def wrap(restpe: Type, sym: Symbol, t: Tree): Int =
+      if (restpe eq null) -1
+      else if (!wrapping) {
+        if (!inMember) return -1
+        if (nSites == sites.length) { sites = java.util.Arrays.copyOf(sites, nSites * 2); siteRoots = java.util.Arrays.copyOf(siteRoots, nSites * 2) }
+        sites(nSites) = b.n; siteRoots(nSites) = memberRoot; nSites += 1
+        -1
+      }
+      else { wraps += 1; b.leaf(APPLY, sym, restpe, null, t.pos) }
+
+    private def endWrap(w: Int): Unit = if (w >= 0) { changed = true; fin(w) }
+
+    private def exp(t: Tree): Unit = exp0(t, isFun = false)
+
+    private def exp0(t: Tree, isFun: Boolean): Unit = {
+      val b = this.b
+      if (t eq EmptyTree) { b.leaf(EMPTY, null, null, null, t); return }
+      val saved = changed
+      changed = false
+      t match {
+        case s: Select =>
+          if (s.name.isTypeName) typeTree(s)
+          else {
+            val sym = s.symbol
+            if (isByNameRef(sym)) redo("by-name parameter")
+            retype(s)
+            val w = wrap(unary(s, sym, isFun), sym, s)
+            val i = b.leaf(SELECT, sym, s.tpe, s.name, s)
+            val q = s.qualifier
+            // `try` inside a qualifier of a value class's member is lifted.
+            if (!lift && !(q.isInstanceOf[Ident] || q.isInstanceOf[This]) && (q.tpe ne null) && q.tpe.typeSymbol.isDerivedValueClass) {
+              lift = true; exp(q); lift = false
+            } else exp(q)
+            fin(i); endWrap(w)
+          }
+        case tt: TypeTree => retype(tt); b.leaf(TYPETREE, tt.symbol, tt.tpe, null, tt)
+        case a: Apply => expApply(a)
+        case r: Ident =>
+          if (r.name.isTypeName) typeTree(r)
+          else {
+            val sym = r.symbol
+            if (isByNameRef(sym)) redo("by-name parameter")
+            retype(r)
+            val w = wrap(unary(r, sym, isFun), sym, r)
+            b.leaf(IDENT, sym, r.tpe, r.name, r)
+            endWrap(w)
+          }
+        case r: This => retype(r); b.leaf(THIS, r.symbol, r.tpe, null, r)
+        case v: ValDef => expValDef(v, dropRhs = false)
+        case d: DefDef => expDefDef(d)
+        case l: Literal => retype(l); b.leaf(LITERAL, null, l.tpe, l.value, l)
+        case k: Block => retype(k); val i = b.leaf(BLOCK, null, k.tpe, null, k); exps(k.stats); exp(k.expr); fin(i)
+        case s: Super => retype(s); val i = b.leaf(SUPER, null, s.tpe, null, s); exp(s.qual); b.sym(i) = symOfChild(i, s); fin(i)
+        case f: If => retype(f); val i = b.leaf(IF, null, f.tpe, null, f); exp(f.cond); exp(f.thenp); exp(f.elsep); fin(i)
+        case a: TypeApply =>
+          val sym = a.symbol
+          retype(a)
+          val w = wrap(unary(a, sym, isFun), sym, a)
+          val i = b.leaf(TYPEAPPLY, null, a.tpe, null, a); exp(a.fun); b.sym(i) = symOfChild(i, a); exps(a.args); fin(i)
+          endWrap(w)
+        case a: Assign =>
+          if (!a.lhs.isInstanceOf[RefTree]) redo("assignment to " + a.lhs.shortClass)
+          retype(a)
+          val i = b.leaf(ASSIGN, null, a.tpe, null, a)
+          val l0 = lift; lift = true; exp(a.lhs); exp(a.rhs); lift = l0
+          fin(i)
+        case n: New => retype(n); val i = b.leaf(NEW, null, n.tpe, null, n); exp(n.tpt); fin(i)
+        case l: LabelDef => retype(l); val i = b.leaf(LABELDEF, l.symbol, l.tpe, l.name, l); exps(l.params); exp(l.rhs); fin(i)
+        case y: Typed =>
+          y.tpt match { case Ident(tpnme.WILDCARD_STAR) => redo("sequence argument") case _ => }
+          retype(y); val i = b.leaf(TYPED, null, y.tpe, null, y); exp(y.expr); exp(y.tpt); fin(i)
+        case c: ClassDef => expClass(c, c.symbol, c.mods, c.tparams, c.impl)
+        case m: ModuleDef => expClass(m, m.symbol, m.mods, Nil, m.impl)
+        case c: CaseDef => retype(c); val i = b.leaf(CASEDEF, null, c.tpe, null, c); exp(c.pat); exp(c.guard); exp(c.body); fin(i)
+        case f: Function =>
+          redo("function")
+          retype(f); val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); fin(i)
+        case r: Throw => retype(r); val i = b.leaf(THROW, null, r.tpe, null, r); exp(r.expr); fin(i)
+        case m: Match => retype(m); val i = b.leaf(MATCH, null, m.tpe, null, m); exp(m.selector); exps(m.cases); fin(i)
+        case p: PackageDef => expPackage(p)
+        case r: Try =>
+          if (lift && !r.catches.isEmpty) redo("try in expression position")
+          retype(r); val i = b.leaf(TRY, null, r.tpe, null, r); exp(r.block); exps(r.catches); exp(r.finalizer); fin(i)
+        case a: ArrayValue => retype(a); val i = b.leaf(ARRAYVALUE, null, a.tpe, null, a); exp(a.elemtpt); exps(a.elems); fin(i)
+        case d: Bind =>
+          if (d.name.isTypeName) typeTree(d)
+          else { retype(d); val i = b.leaf(BIND, d.symbol, d.tpe, d.name, d); exp(d.body); fin(i) }
+        case a: Alternative => retype(a); val i = b.leaf(ALTERNATIVE, null, a.tpe, null, a); exps(a.trees); fin(i)
+        case r: Return =>
+          val o = owner
+          if ((r.symbol ne o.enclMethod) || o.isLazy || o.isAnonymousFunction) redo("non-local return")
+          retype(r); val i = b.leaf(RETURN, r.symbol, r.tpe, null, r); exp(r.expr); fin(i)
+        case td: TypeDef =>
+          if (inMember) { redo("type definition"); b.leaf(OPAQUE, null, null, null, td) }
+          else {
+            val r = tr.transform(td)
+            if (r ne td) changed = true
+            b.leaf(OPAQUE, null, null, null, r)
+          }
+        case _ =>
+          if (t.isType) typeTree(t)
+          else if (inMember) { redo("tree " + t.shortClass); b.leaf(OPAQUE, null, null, null, t) }
+          else throw new Unsupported("tree " + t.shortClass)
+      }
+      changed = saved | changed
+    }
+
+    /** The symbol of an `Apply`, `TypeApply` or `Super` at row `i`: its first child's, which it forwards to. */
+    private def symOfChild(i: Int, t: Tree): AnyRef = if (b.tag(i + 1) == OPAQUE) t.symbol else b.sym(i + 1)
+
+    /** Whether a call of a method of type `ft` has an argument the tree transformer rewrites: varargs or by-name. */
+    private def checkArgs(ft: Type): Unit = {
+      // As `transformArgs`, from the types before uncurry's.
+      val ps = if (ft eq null) Nil else ft.params
+      if (!ps.isEmpty) {
+        if (isVarArgsList(ps)) redo("varargs")
+        var l = ps
+        while (!l.isEmpty) { if (l.head.info.typeSymbol eq ByNameParamClass) redo("by-name argument"); l = l.tail }
+      }
+    }
+
+    /** An application, with the applications in its function flattened into it, as uncurry flattens curried calls. */
+    private def expApply(a: Apply): Unit = {
+      // The argument lists, innermost first, when there is more than one.
+      var argss: List[List[Tree]] = Nil
+      var depth = 1
+      var f: Tree = a.fun
+      checkArgs(f.tpe)
+      while (f.isInstanceOf[Apply]) {
+        val x = f.asInstanceOf[Apply]
+        if (argss.isEmpty) argss = a.args :: Nil
+        argss = x.args :: argss
+        depth += 1
+        checkArgs(x.fun.tpe)
+        f = x.fun
+      }
+      retype(a)
+      // The flattened application keeps the outer one's attributes and class (an `ApplyToImplicitArgs`), as the tree copier does.
+      val i = b.leaf(APPLY, null, a.tpe, null, a)
+      if (depth > 1) { changed = true; flattened += depth - 1 }
+      val fsym = f.symbol
+      val noReceiver = (fsym ne null) && (fsym.isLabel || (fsym eq currentRun.runDefinitions.Boolean_and) || (fsym eq currentRun.runDefinitions.Boolean_or))
+      exp0(f, isFun = true)
+      b.sym(i) = symOfChild(i, a)
+      val l0 = lift
+      if (!noReceiver) lift = true
+      if (depth == 1) exps(a.args)
+      else { var l = argss; while (!l.isEmpty) { exps(l.head); l = l.tail } }
+      lift = l0
+      fin(i)
+    }
+
+    private def newMods(mods: Modifiers): Modifiers = if (mods.annotations.isEmpty) mods else tr.transformModifiers(mods)
+
+    private def expValDef(v: ValDef, dropRhs: Boolean): Unit = {
+      if (v eq noSelfType) {
+        val i = b.leaf(VALDEF, v.symbol, v.tpe, v.name, v); exp(v.tpt); exp(v.rhs); b.size(i) = b.n - i
+        return
+      }
+      val sym = v.symbol
+      if (sym eq NoSymbol) throw new Unsupported("ValDef without symbol")
+      var orig: Tree = v
+      if (!v.mods.annotations.isEmpty) {
+        val fi = tr.enterFrame(v, sym)
+        val m1 = try newMods(v.mods) finally tr.exitFrame(fi)
+        if (m1 ne v.mods) { orig = copyValDef(v)(mods = m1).copyAttrs(v); changed = true; shells += 1 }
+      }
+      retype(v)
+      val i = b.leaf(VALDEF, sym, v.tpe, v.name, orig)
+      val o0 = owner; val l0 = lift
+      owner = sym
+      if (!sym.owner.isSourceMethod || v.mods.isLazy) lift = true
+      exp(v.tpt)
+      if (dropRhs && (v.rhs ne EmptyTree)) { b.leaf(EMPTY, null, null, null, EmptyTree); changed = true; defaults += 1 }
+      else exp(v.rhs)
+      owner = o0; lift = l0
+      fin(i)
+    }
+
+    private def isSelfSynchronized(rhs: Tree) = rhs match {
+      case Apply(fn @ TypeApply(Select(_, _), _), _) => fn.symbol == Object_synchronized
+      case _ => false
+    }
+
+    private def expDefDef(d: DefDef): Unit = {
+      val sym = d.symbol
+      if (isSelfSynchronized(d.rhs)) redo("synchronized method")
+      if (sym.hasAnnotation(VarargsClass)) redo("@varargs method")
+      val vss = d.vparamss
+      val one = !vss.isEmpty && vss.tail.isEmpty
+      if (!one && !vss.isEmpty) {
+        val mt = sym.info
+        if (mt.isDependentMethodType && mexists(mt.paramss)(_.info exists (_.isImmediatelyDependent))) {
+          // The tree transformer gives the parameters their packed types; the check restores these before it runs.
+          if (paramInfos ne null) vss.foreach(_.foreach(p => paramInfos += ((p.symbol, infoState(p.symbol)))))
+          redo("dependent parameter types")
+        }
+      }
+      if (vss.forall(_.isEmpty)) {
+        val info = sym.info
+        (if (one) info.resultType else info.finalResultType) match {
+          case FoldableConstantType(_) => redo("constant result")
+          case _ =>
+        }
+      }
+      var orig: Tree = d
+      val ctor = sym.isClassConstructor
+      if (!d.tparams.isEmpty || (!ctor && !d.mods.annotations.isEmpty)) {
+        val fi = tr.enterFrame(d, sym)
+        try {
+          val m1 = if (ctor) d.mods else newMods(d.mods)
+          val tps1 = tr.transformTypeDefs(d.tparams)
+          if ((m1 ne d.mods) || (tps1 ne d.tparams)) {
+            orig = DefDef(m1, d.name, tps1, d.vparamss, d.tpt, d.rhs).copyAttrs(d); changed = true; shells += 1
+          }
+        } finally tr.exitFrame(fi)
+      }
+      retype(d)
+      val i = b.leaf(DEFDEF, sym, d.tpe, d.name, orig)
+      if (!one) { changed = true; paramLists += 1 }
+      val o0 = owner; val l0 = lift
+      owner = sym; lift = false
+      exp(d.tpt)
+      var l = vss
+      while (!l.isEmpty) {
+        var ps = l.head
+        while (!ps.isEmpty) { expValDef(ps.head, dropRhs = true); ps = ps.tail }
+        l = l.tail
+      }
+      exp(d.rhs)
+      owner = o0; lift = l0
+      fin(i)
+    }
+
+    /** A class or object; its body is a member table unless it is inside a member. */
+    private def expClass(c: ImplDef, sym: Symbol, mods: Modifiers, tparams: List[TypeDef], impl: Template): Unit = {
+      if (inMember) classesInMembers += 1
+      val clazz = if (c.isInstanceOf[ModuleDef]) sym.moduleClass else sym
+      val fi = tr.enterFrame(c, clazz)
+      try {
+        var orig: Tree = c
+        if (!tparams.isEmpty || !mods.annotations.isEmpty) {
+          val m1 = newMods(mods)
+          val tps1 = tr.transformTypeDefs(tparams)
+          if ((m1 ne mods) || (tps1 ne tparams)) {
+            orig = (c match {
+              case cd: ClassDef => ClassDef(m1, cd.name, tps1, impl)
+              case md: ModuleDef => ModuleDef(m1, md.name, impl)
+            }).copyAttrs(c)
+            changed = true; shells += 1
+          }
+        }
+        retype(c)
+        val i = b.leaf(CLASSDEF, sym, c.tpe, c.name, orig)
+        val o0 = owner; owner = clazz
+        expTemplate(impl)
+        owner = o0
+        fin(i)
+      } finally tr.exitFrame(fi)
+    }
+
+    private def expTemplate(t: Template): Unit = {
+      val fi = tr.enterFrame(t, tr.currentOwner)
+      try {
+        retype(t)
+        val i = b.leaf(TEMPLATE, t.symbol, t.tpe, null, t)
+        var np = 0; var l = t.parents
+        while (!l.isEmpty) { exp(l.head); np += 1; l = l.tail }
+        b.n1(i) = np
+        exp(t.self)
+        if (inMember) exps(t.body)
+        else {
+          val m = new Members(8); b.aux(i) = m
+          stats(m, t.body, t.symbol)
+          // Java varargs forwarders made by the tree transformer for redone members go first, as `postTransform` puts them.
+          val added = tr.flatTemplateMembers(t)
+          if (!added.isEmpty) {
+            var k = 0
+            added.foreach { d =>
+              val s0 = store.n
+              try window.trees.exportTree(d, store)
+              catch { case _: Unsupported => store.abandon(s0); store.leaf(OPAQUE, null, null, null, d); uStats.opaque += 1 }
+              m.insert(k, store, s0); k += 1
+            }
+            changed = true
+          }
+        }
+        fin(i)
+      } finally tr.exitFrame(fi)
+    }
+
+    private def expPackage(p: PackageDef): Unit = {
+      val fi = tr.enterFrame(p, p.symbol)
+      try {
+        val i = b.leaf(PACKAGEDEF, p.symbol, p.tpe, null, p)
+        exp(p.pid)
+        val m = new Members(4); b.aux(i) = m
+        stats(m, p.stats, p.symbol)
+        fin(i)
+      } finally tr.exitFrame(fi)
+    }
+
+    /** The statements of a package or class outside any member: classes are walked as structure, the rest are members. */
+    private def stats(m: Members, ts: List[Tree], exprOwner: Symbol): Unit = {
+      var l = ts
+      while (!l.isEmpty) {
+        val s = l.head
+        if (s.isInstanceOf[ClassDef] || s.isInstanceOf[ModuleDef] || s.isInstanceOf[PackageDef] || s.isInstanceOf[TypeDef]) { m.init(b, b.n); exp(s) }
+        else member(m, s, exprOwner)
+        l = l.tail
+      }
+    }
+
+    private def member(m: Members, stat: Tree, exprOwner: Symbol): Unit = {
+      val n0 = b.n; val l0 = logN
+      m.init(b, n0)
+      membersSeen += 1; uStats.members += (if (census) 0 else 1)
+      val owner1 = if (stat.isTerm) exprOwner else tr.currentOwner
+      val saved = changed
+      inMember = true; lift = false; changed = false; reason = null; owner = owner1; memberRoot = n0
+      val nSites0 = nSites
+      try exp(stat)
+      catch {
+        case RedoMember =>
+          b.abandon(n0); restoreFrom(l0)
+          if (census) {
+            nSites = nSites0
+            lenient = true; lift = false; changed = false; owner = owner1
+            try exp(stat) finally lenient = false
+          }
+          else redoMember(stat, exprOwner, owner1)
+      } finally { inMember = false; changed = saved; owner = NoSymbol }
+      if (census && (reason ne null)) {
+        redoMembers += 1; redoRows += b.n - n0; reasonsSeen(reason) += 1
+        nSites = nSites0 // the tree transformer redoes this member, so its sites are not edits
+      }
+      reason = null
+    }
+
+    private def redoMember(stat: Tree, exprOwner: Symbol, owner1: Symbol): Unit = {
+      val t0 = System.nanoTime
+      uStats.redone += 1; uStats.reasons(reason) += 1
+      val r = if (owner1 ne tr.currentOwner) tr.atOwner(owner1)(tr.transform(stat)) else tr.transform(stat)
+      val n0 = b.n
+      try window.trees.exportTree(r, b)
+      catch { case _: Unsupported => b.abandon(n0); b.leaf(OPAQUE, null, null, null, r); uStats.opaque += 1 }
+      classesInMembers += window.trees.classesInMembers
+      uStats.redoneRows += b.n - n0
+      redoNs += System.nanoTime - t0
+    }
+  }
+}
+
+object FlatUnCurry {
+  private def census = java.lang.Boolean.getBoolean("scalac.flat.uncurry.census")
+}

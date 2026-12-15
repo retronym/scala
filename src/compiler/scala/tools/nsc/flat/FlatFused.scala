@@ -59,7 +59,7 @@ trait FlatFused { self: FlatWindow =>
         fusedNames.forall(n => currentRun.phaseNamed(n).isInstanceOf[FusedPhase])
     }
     if (!fusing || !fusedNames.contains(p.name)) { p.begin(); phaseMajor; sampleLive(); p.end() }
-    else if (first) runFused()
+    else if (p.name == fusedNames.head) runFused()
     if (on && (if (fusing && fusedNames == phaseNames) first else p.name == phaseNames.last)) log(List(liveReport()))
   }
 
@@ -77,7 +77,7 @@ trait FlatFused { self: FlatWindow =>
     ps.foreach(p => at(p)(p.end()))
   }
 
-  /** The window's phases taken unit-major when fused, a prefix of [[phaseNames]]; the rest run phase-major over the kept forms. */
+  /** The window's phases taken unit-major when fused, consecutive phases of [[phaseNames]]; the rest run phase-major over the kept forms. */
   protected def fusedNames: List[String] = phaseNames
 
   /** `-Yflat-fused-batch`, or the system property `scalac.flat.fused.batch`: units taken through each phase before the next phase. */

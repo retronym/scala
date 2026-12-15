@@ -59,7 +59,7 @@ import scala.tools.nsc.symtab.Flags._
  */
 abstract class UnCurry extends InfoTransform
                           with scala.reflect.internal.transform.UnCurry
-                          with TypingTransformers with ast.TreeDSL {
+                          with TypingTransformers with ast.TreeDSL with FlatUnCurry {
   val global: Global               // need to repeat here because otherwise last mixin defines global as
                                    // SymbolTable. If we had DOT this would not be an issue
   import CODE._
@@ -69,6 +69,7 @@ abstract class UnCurry extends InfoTransform
   val phaseName: String = "uncurry"
 
   def newTransformer(unit: CompilationUnit): AstTransformer = new UnCurryTransformer(unit)
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = if (flatUncurryOn || flatUncurryCensus) new FlatPhase(prev) else super.newPhase(prev)
   override def changesBaseClasses = false
 
 // ------ Type transformation --------------------------------------------------------
@@ -108,6 +109,13 @@ abstract class UnCurry extends InfoTransform
     /** Add a new synthetic member for `currentOwner` */
     private def addNewMember(t: Tree): Unit =
       newMembers.getOrElseUpdate(currentOwner, mutable.Buffer()) += t
+
+    /** For the flat uncurry: the synthetic members of the class of `tree`, transformed as `postTransform` transforms them, and removed. */
+    private[transform] def flatTemplateMembers(tree: Template): List[Tree] =
+      useNewMembers(currentClass) { newMembers =>
+        if (newMembers.nonEmpty) localTyper = typer.atOwner(tree, currentClass)
+        transformTrees(newMembers)
+      }
 
     /** Process synthetic members for `owner`. They are removed form the `newMembers` as a side-effect. */
     @inline private def useNewMembers[T](owner: Symbol)(f: List[Tree] => T): T =

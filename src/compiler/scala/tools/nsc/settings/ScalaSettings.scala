@@ -308,7 +308,8 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YflatPosterasure = BooleanSetting  ("-Yflat-posterasure", "Measurement only: run posterasure over flat trees; with -Yflat-check, also run the tree posterasure and compare.")
   val YflatWindow7    = BooleanSetting    ("-Yflat-window7", "Measurement only: export each unit once before flat posterasure and import it once after flat delambdafy, keeping the flat form between; implies the seven flat phases.")
                          .withPostSetHook { s => if (s.value) { YflatPosterasure.value = true; YflatWindow6.value = true } }
-  val YflatWindowPre  = BooleanSetting    ("-Yflat-window-pre", "Measurement only: a flat window in front of erasure, exported once before fields and imported once after explicitouter (after tailcalls unless -no-specialization).")
+  val YflatWindowPre  = BooleanSetting    ("-Yflat-window-pre", "Measurement only: a flat window in front of erasure, exported by uncurry (or before fields under -Yflat-window-pre-from:fields) and imported once after explicitouter (after tailcalls unless -no-specialization).")
+  val YflatWindowPreFrom = ChoiceSetting  ("-Yflat-window-pre-from", "phase", "Measurement only: the first phase of -Yflat-window-pre, uncurry (the default) or fields.", List("uncurry", "fields"), "uncurry")
   val YflatPhaseMajor = BooleanSetting    ("-Yflat-phase-major", "Measurement only: with -Yflat-window6, -Yflat-window7 or -Yflat-window-pre, run the window's phases phase by phase rather than unit by unit.")
   val YflatFusedBatch = IntSetting        ("-Yflat-fused-batch", "Measurement only: with -Yflat-window6 or -Yflat-window7 in unit-major order, units taken through each phase of the window before the next phase.", 1, Some((1, 1000000)), _ => None)
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")

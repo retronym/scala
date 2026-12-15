@@ -16,15 +16,20 @@ import scala.reflect.internal.Flags
 
 /**
  * Measurement only (`-Yflat-window-pre`, system property `scalac.flat.windowpre`): a second window, in front of erasure,
- * over fields, tailcalls and explicitouter, with one export at the start of fields and one import at the end of the
- * window. Specialize sits between tailcalls and explicitouter; under `-no-specialization` it reads and writes no tree
+ * over uncurry, fields, tailcalls and explicitouter, exported by uncurry (`FlatUnCurry`), or at the start of fields under
+ * `-Yflat-window-pre-from:fields`, and imported once at the end of the window. Specialize sits between tailcalls and explicitouter; under `-no-specialization` it reads and writes no tree
  * and the window spans it, otherwise the window ends after tailcalls and explicitouter is the tree phase.
  */
 abstract class FlatWindowPre extends FlatWindow with FlatFused {
   import global._
 
-  override def phaseNames: List[String] =
-    if (settings.nospecialization.value) FlatWindowPre.phases else FlatWindowPre.phases.filter(_ != "explicitouter")
+  override def phaseNames: List[String] = {
+    val ps = if (settings.nospecialization.value) FlatWindowPre.phases else FlatWindowPre.phases.filter(_ != "explicitouter")
+    if (fromUncurry) ps else ps.tail
+  }
+  /** Whether the window starts at uncurry, which then writes the export: unless `-Yflat-window-pre-from:fields` or the system property `scalac.flat.windowpre.from=fields`. */
+  def fromUncurry: Boolean = settings.YflatWindowPreFrom.value != "fields" && FlatWindowPre.fromProp != "fields"
+
   override def six = false
   override def seven = false
   override def on: Boolean = settings.YflatWindowPre.value || FlatWindowPre.sysprop
@@ -32,9 +37,11 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
   /**
    * Explicitouter makes private members accessed from elsewhere public by expanding their names, and fields in another
    * unit clones a trait's module var from its object's name, so explicitouter only follows fields once every unit is
-   * through fields.
+   * through fields. Fields' info transform, run for a trait from another unit's fields, expands the names of the
+   * trait's private members, and uncurry names a lifted lambda after its enclosing method, so every unit is through
+   * uncurry before the first is through fields.
    */
-  override protected def fusedNames: List[String] = phaseNames.filter(_ != "explicitouter")
+  override protected def fusedNames: List[String] = phaseNames.filter(n => n != "explicitouter" && n != "uncurry")
 
   override protected def passesOver(ph: scala.tools.nsc.Phase): Boolean = ph.name == "specialize" && settings.nospecialization.value
 
@@ -77,13 +84,17 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
     private def sameOverloaded(x: Symbol, y: Symbol) = x != null && y != null && x.isOverloaded && y.isOverloaded && x.alternatives == y.alternatives
     def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && ((x, y) match {
       case (OverloadedType(p1, a1), OverloadedType(p2, a2)) => p1 =:= p2 && a1 == a2
+      // A polymorphic overloaded type, as a type map gives it afresh with new type parameters, which its prefix's type arguments name.
+      case (PolyType(ps1, OverloadedType(p1, a1)), PolyType(ps2, OverloadedType(p2, a2))) =>
+        ps1.length == ps2.length && a1 == a2 && p1.toString == p2.toString
       case _ => (x =:= y) || mentionsNew(x) && mentionsNew(y) && x.toString == y.toString
     })
     private def mentionsNew(t: Type) = t.exists(p => isNew(p.typeSymbolDirect) || isNew(p.termSymbol))
     def diff(a: Tree, b: Tree): String =
       if (a eq b) null
       else if (a.getClass ne b.getClass) s"${a.shortClass} vs ${b.shortClass}: $a vs $b"
-      else if (!sameSym(a.symbol, b.symbol)) s"symbol of ${a.shortClass}: ${a.symbol} vs ${b.symbol} in $a"
+      // A type tree's symbol is its type's: a refinement mapped by a type map twice has two refinement classes.
+      else if (!sameSym(a.symbol, b.symbol) && !(a.isInstanceOf[TypeTree] && sameType(a.tpe, b.tpe))) s"symbol of ${a.shortClass}: ${a.symbol} vs ${b.symbol} in $a"
       else if (!sameType(a.tpe, b.tpe)) s"type of ${a.shortClass}: ${a.tpe} vs ${b.tpe} in $a"
       else if (a.pos != b.pos) s"position of ${a.shortClass}: ${a.pos} vs ${b.pos} in $a"
       else {
@@ -115,6 +126,7 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
 }
 
 object FlatWindowPre {
-  private val phases = List("fields", "tailcalls", "explicitouter")
+  private val phases = List("uncurry", "fields", "tailcalls", "explicitouter")
+  private def fromProp = System.getProperty("scalac.flat.windowpre.from", "")
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.windowpre")
 }
