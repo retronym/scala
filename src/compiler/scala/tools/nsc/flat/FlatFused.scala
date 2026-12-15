@@ -21,7 +21,7 @@ trait FusedPhase {
 }
 
 /**
- * Measurement only (`-Yflat-fused`, system property `scalac.flat.fused`): under `-Yflat-window6`, each unit is taken
+ * Measurement only (`-Yflat-fused`, system property `scalac.flat.fused`): under `-Yflat-window6` or `-Yflat-window7`, each unit is taken
  * through all of the window's phases, each pass at its own phase, before the next unit; with `-Yflat-fused-batch N`, each
  * group of N units. Phase-major otherwise, and also when the window would end inside (see [[FlatWindow.endsAfter]]).
  */
@@ -47,7 +47,11 @@ trait FlatFused { self: FlatWindow =>
   }
 
   /** Runs phase `p` of the window: as its own run phase-major, as all of the window's phases at its first if fused, else nothing. */
-  def runPhase(p: scala.tools.nsc.Phase with FusedPhase)(phaseMajor: => Unit): Unit = {
+  def runPhase(p: scala.tools.nsc.Phase with FusedPhase)(phaseMajor: => Unit): Unit =
+    if (!on || !phaseNames.contains(p.name)) { p.begin(); phaseMajor; p.end() }
+    else runWindowPhase(p)(phaseMajor)
+
+  private def runWindowPhase(p: scala.tools.nsc.Phase with FusedPhase)(phaseMajor: => Unit): Unit = {
     val first = p.name == phaseNames.head
     if (first) {
       live.reset()
@@ -75,6 +79,8 @@ trait FlatFused { self: FlatWindow =>
 
   /** `-Yflat-fused-batch`, or the system property `scalac.flat.fused.batch`: units taken through each phase before the next phase. */
   def fusedBatch: Int = math.max(1, math.max(settings.YflatFusedBatch.value, FlatFused.batchProp))
+
+  def orderReport: String = s"${if (fusing) s"unit-major${if (fusedBatch > 1) s" in batches of $fusedBatch" else ""}" else "phase-major"}, peak ${live.peakRows} rows in kept forms (${live.peakCapacity} allocated)"
 
   def liveReport(): String = s"flat live: ${if (fusing) "unit-major" else "phase-major"}, peak ${live.peakCapacity} rows allocated, ${live.peakRows} written in kept forms"
 }

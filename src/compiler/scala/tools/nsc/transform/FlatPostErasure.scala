@@ -89,17 +89,19 @@ trait FlatPostErasure { self: PostErasure =>
     case p => p.isInstanceOf[ThisType] || (p eq NoPrefix)
   })
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) with scala.tools.nsc.flat.FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       if (flatPosterasureOn) flatApply(unit, this) else censusApply(unit)
       peStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       peStats.reset()
       if (flatPosterasureOn) window.startPhase(phaseName)
       cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
-      super.run()
+    }
+    def end(): Unit = {
       cache = null; ownIn.clear(); ownStore.clear(); scratch.clear()
       import peStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"

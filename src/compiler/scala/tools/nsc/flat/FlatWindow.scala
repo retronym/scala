@@ -326,10 +326,13 @@ abstract class FlatWindow {
   }
 
   /** The statistics of the run so far, for the log of the window's last phase. */
+  /** The order the window ran in and the most rows its kept forms held (`FlatFused`). */
+  def orderReport: String
+
   def report(): String = {
     import stats._
     def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-    s"flat window: $endToEnd units end to end, $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
+    s"flat window: $orderReport; $endToEnd units end to end, $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
       s"$adopted chunks imported for a later phase ($adoptedRows rows), $refreshed chunks imported after lambdalift ($refreshedRows rows, $reexported of them exported again), $restores units restored and $released imported for a tree phase, $dropped left the window early; " +
       s"export ${ms(exportNs)}, import ${ms(importNs)}, chunk imports ${ms(adoptNs)}, imports after lambdalift ${ms(refreshNs)}, snapshots ${ms(snapshotNs)}"
   }
