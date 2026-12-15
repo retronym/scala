@@ -64,7 +64,7 @@ The forks get `-Xms4G -Xmx4G -Xss4M` from `@Fork`; the compile needs the 4M stac
 
 A spike, not a result: one fork per benchmark and layout, one round, on m4 (Apple M4, MacBook Air) through perflab, campaign `m4-flat-cleanup-pekko-spike` in the scala2 lab. Patched JDK 26 (26.0.2.1-internal, the lab's integration build), `-Xms4G -Xmx4G -Xss4M -Xmn1536m -XX:-G1UseAdaptiveIHOP`, `-bm avgt -tu ms -wi 12 -w 1s -i 6 -r 1s`. Built once by perflab with release optimizer settings (`SCALA_RELEASE_OPT=1`), so the flat and tree benchmarks share one build. Pekko, 386 flat units, 834,661 rows (344,064 for `importTrees`). Errors are JMH's 99.9% intervals over the 6 iterations of the one fork.
 
-Every benchmark is flat from its first or second warmup iteration except `treeCleanup` (about 5). The machine ran at thermal state "fair" throughout, at 3.40 GHz (natural) and 3.28 GHz (gcShuffled); an earlier natural fork at nominal thermal state and 3.97 GHz measured every benchmark 15 to 25% faster, with the same ordering. Compare ratios within a layout, not absolute times across runs.
+Every benchmark is flat from its first or second warmup iteration except `treeCleanup` (about 5). The machine ran at thermal state "fair" throughout, at 3.40 GHz (natural) and 3.28 GHz (gcShuffled); an earlier natural fork at nominal thermal state and 3.97 GHz measured every benchmark 12 to 26% faster, with the same ordering. Compare ratios within a layout, not absolute times across runs.
 
 | Benchmark | ms/op natural | ns/node natural | ms/op gcShuffled | ns/node gcShuffled |
 |---|---|---|---|---|
