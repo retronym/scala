@@ -61,6 +61,10 @@ trait FlatDelambdafy { self: Delambdafy =>
   /** Chunks of the boxing bridges, for the current unit. */
   private[this] val chunks = new FlatBuf(1 << 10)
 
+  /** `-Yflat-delambdafy` and `-Yflat-check`, or the system properties `scalac.flat.delambdafy` and `scalac.flat.check` for test runners that do not pass options through. */
+  protected def flatDelambdafyOn: Boolean = settings.YflatDelambdafy.value || java.lang.Boolean.getBoolean("scalac.flat.delambdafy")
+  private def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
+
   private object dlStats {
     var flatUnits, fallbackUnits, classes, renamed, lambdas, bridges, targetsStatic, targetsSelf, liftedStatic, elided, retyped, copiedMembers, mismatches, writeMismatches = 0
     var members, membersWithSites, rowLambdas = 0
@@ -88,14 +92,16 @@ trait FlatDelambdafy { self: Delambdafy =>
       super.run()
       import dlStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"delambdafy phase ${ms(phaseNs)}")
-      reporter.echo(s"flat delambdafy: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+      val lines = new mutable.ListBuffer[String]
+      lines += s"delambdafy phase ${ms(phaseNs)}"
+      lines += (s"flat delambdafy: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"$lambdas lambdas, $bridges bridges appended, $targetsStatic lambda bodies made static ($targetsSelf with a $$this parameter, $retyped rows retyped, $renamed references renamed), $liftedStatic lifted methods made static, $elided outer arguments elided; " +
         s"pre-scan visited $visitedRows rows of $members members, $membersWithSites with a rewrite; $copiedMembers members copied ($copiedRows rows: $blockRows copied in blocks, $pathRows one by one); " +
         s"export ${ms(exportNs)}, pre-scan (this-reference analysis and sites) ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which per class ${ms(passNs - copyNs)}, copying ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
-        (if (settings.YflatCheck.value) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
-      reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
-      reporter.echo(s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
+        (if (flatCheckOn) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
+      reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      lines += (s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
+      scala.tools.nsc.flat.FlatWindow.log(reporter.echo(_), lines.toList, currentRun.units.map(_.source.path).take(1).mkString)
     }
   }
 
@@ -125,7 +131,7 @@ trait FlatDelambdafy { self: Delambdafy =>
     exportNs += t1 - t0
 
     // Under the check the tree phase runs first and makes the symbol writes; the flat pass then compares its own with them.
-    val check = settings.YflatCheck.value
+    val check = flatCheckOn
     val firstId = global.getCurrentSymbolIdCount + 1
     val pass = new UnitPass(unit, check)
     try pass.prescan(classRows)
@@ -240,15 +246,21 @@ trait FlatDelambdafy { self: Delambdafy =>
       visitedRows += visited
     }
 
-    private[this] final val SitesMask = 1 << FUNCTION | 1 << APPLY | 1 << DEFDEF
-    private[this] final val SitesAndThisMask = SitesMask | 1 << THIS
+    /**
+     * A constructor call `APPLY(SELECT(q, <init>), ...)` is found at its qualifier `q`, a `NEW`, `SUPER` or `THIS`, and
+     * a call of a lifted method `APPLY(SELECT(THIS, m), ...)` at its `THIS`: the three rows are consecutive in
+     * pre-order, and these tags are much rarer than `APPLY`.
+     */
+    private[this] final val SitesMask = 1 << FUNCTION | 1 << NEW | 1 << SUPER | 1 << THIS | 1 << DEFDEF
 
     /** Records the sites of the member at row `s` of `b`, and if `cur` is not null, the analysis facts of the method `cur`. */
     private def scanMember(b: FlatBuf, s: Int, cur: Symbol): Unit = {
       val end = s + b.size(s)
       val tag = b.tag
-      val mask = if (cur ne null) SitesAndThisMask else SitesMask
       val encl = if (cur ne null) cur.enclClass else null
+      val ctor = nme.CONSTRUCTOR
+      // `THIS` rows are needed for the analysis, and for a call of another constructor, which only a constructor makes.
+      val mask = if ((cur ne null) || tag(s) == DEFDEF && (b.aux(s) eq ctor)) SitesMask else SitesMask & ~(1 << THIS)
       var base = s; var skipTo = s
       while (base < end) {
         val lim = Math.min(end, base + 64)
@@ -258,23 +270,23 @@ trait FlatDelambdafy { self: Delambdafy =>
           bits &= bits - 1
           if (i >= skipTo) {
             visited += 1
-            (tag(i): @switch) match {
+            val t = tag(i)
+            // The row is the qualifier of a selection that is the function of an application.
+            val qualOfFun = t != FUNCTION && t != DEFDEF && i - 2 >= s && tag(i - 1) == SELECT && tag(i - 2) == APPLY
+            if (qualOfFun && (b.aux(i - 1) eq ctor) && elidable(b, i - 2)) {
+              // The function's other rows and the elided outer argument are neither analysed nor rewritten.
+              addSite(i - 2); val a = i - 1 + b.size(i - 1); skipTo = a + b.size(a)
+            } else (t: @switch) match {
               case FUNCTION =>
                 // Not drilled into: its body is a call of the lambda body, and the tree phase replaces it whole.
                 addSite(i)
                 if (cur ne null) note(cur, sym(b, funBody(b, i) + 1))
                 skipTo = i + b.size(i)
-              case APPLY =>
-                val f = i + 1
-                if (tag(f) == SELECT) {
-                  if (b.aux(f) eq nme.CONSTRUCTOR) {
-                    // The function and the elided outer argument are neither analysed nor rewritten.
-                    if (elidable(b, i)) { addSite(i); val a = f + b.size(f); skipTo = a + b.size(a) }
-                  } else if ((cur ne null) && tag(f + 1) == THIS && sym(b, f).isLiftedMethod) {
-                    note(cur, sym(b, f)); skipTo = f + b.size(f)
-                  }
+              case THIS =>
+                if (cur ne null) {
+                  if (qualOfFun && sym(b, i - 1).isLiftedMethod) note(cur, sym(b, i - 1))
+                  else if (sym(b, i) eq encl) refs += cur
                 }
-              case THIS => if (sym(b, i) eq encl) refs += cur
               case DEFDEF => if (i != s) throw new Unsupported("method inside a member")
               case _ =>
             }
@@ -598,16 +610,23 @@ trait FlatDelambdafy { self: Delambdafy =>
       o.copy(s, 1 + s.size(1), s.n); o.close()
     }
 
+    /** `substThis(retypeClass, retypeSelf)` of the types met in the class's lambda bodies, by identity. */
+    private[this] val substituted = new java.util.IdentityHashMap[Type, Type]
+    private[this] var retypeClass: Symbol = null
+    private[this] var retypeSelf: Type = null
+
     /** As `ThisSubstituter`, which retypes every tree of the body in place before replacing `this`. */
     def retype(b: FlatBuf, i: Int, clazz: Symbol, selfTpe: Type): Unit = {
+      if ((clazz ne retypeClass) || (selfTpe ne retypeSelf)) { substituted.clear(); retypeClass = clazz; retypeSelf = selfTpe }
       val end = i + b.size(i)
       var r = lastChild(b, i)
       while (r < end) {
         b.orig(r) match {
-          case t: Tree =>
+          case t: Tree if t.tpe ne null =>
             val before = t.tpe
-            t.modifyType(_.substThis(clazz, selfTpe))
-            if (t.tpe ne before) { b.tpe(r) = t.tpe; retyped += 1 }
+            var after = substituted.get(before)
+            if (after eq null) { after = before.substThis(clazz, selfTpe); substituted.put(before, after) }
+            if (after ne before) { t.setType(after); b.tpe(r) = after; retyped += 1 }
           case _ =>
         }
         r += 1

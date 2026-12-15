@@ -54,7 +54,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
   }
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = {
-    if (settings.Ydelambdafy.value == "method") { if (settings.YflatDelambdafy.value) new FlatPhase(prev) else new Phase(prev) }
+    if (settings.Ydelambdafy.value == "method") { if (flatDelambdafyOn) new FlatPhase(prev) else new Phase(prev) }
     else new SkipPhase(prev)
   }
 
