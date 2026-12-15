@@ -44,67 +44,90 @@ abstract class FlatTrees {
 
   def exportTree(tree: Tree, b: FlatBuf): Unit = {
     classesInMembers = 0
-    var inMember = false
-    def open(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.open(tag, t.symbol, t.tpe, aux, t)
-    def leaf(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.leaf(tag, t.symbol, t.tpe, aux, t)
-    def exps(ts: List[Tree]): Unit = { var l = ts; while (!l.isEmpty) { exp(l.head); l = l.tail } }
-    def exp(t: Tree): Unit = t match {
-      case EmptyTree                    => b.leaf(EMPTY, null, null, null, t)
-      case Apply(fun, args)             => open(APPLY, t); exp(fun); exps(args); b.close()
-      case Select(qual, name)           => open(SELECT, t, name); exp(qual); b.close()
-      case Ident(name)                  => leaf(IDENT, t, name)
-      case _: This                      => leaf(THIS, t)
-      case Literal(value)               => leaf(LITERAL, t, value)
-      case _: TypeTree                  => leaf(TYPETREE, t)
-      case Block(stats, expr)           => open(BLOCK, t); exps(stats); exp(expr); b.close()
-      case TypeApply(fun, args)         => open(TYPEAPPLY, t); exp(fun); exps(args); b.close()
-      case ValDef(_, name, tpt, rhs)    => open(VALDEF, t, name); exp(tpt); exp(rhs); b.close()
-      case DefDef(_, name, _, vparamss, tpt, rhs) =>
+    xb = b; xInMember = false; xEmpty = EmptyTree
+    try exp(tree) finally xb = null
+  }
+
+  // The exporter's state, in fields rather than captured by closures. Its cases are in order of frequency (Pekko).
+  private[this] var xb: FlatBuf = _
+  private[this] var xInMember = false
+  private[this] var xEmpty: Tree = _
+
+  private[this] def exps(ts: List[Tree]): Unit = { var l = ts; while (!l.isEmpty) { exp(l.head); l = l.tail } }
+
+  /** The symbol of an `Apply`, `TypeApply` or `Super` at row `i`: its first child's, which it forwards to. */
+  private[this] def symOfChild(b: FlatBuf, i: Int, t: Tree): AnyRef = if (b.tag(i + 1) == OPAQUE) t.symbol else b.sym(i + 1)
+
+  private[this] def exp(t: Tree): Unit = {
+    val b = xb
+    if (t eq xEmpty) { b.leaf(EMPTY, null, null, null, t); return }
+    t match {
+      case s: Select   => val i = b.leaf(SELECT, s.symbol, s.tpe, s.name, s); exp(s.qualifier); b.size(i) = b.n - i
+      case _: TypeTree => b.leaf(TYPETREE, t.symbol, t.tpe, null, t)
+      case a: Apply    =>
+        val i = b.leaf(APPLY, null, a.tpe, null, a); exp(a.fun); b.sym(i) = symOfChild(b, i, a); exps(a.args); b.size(i) = b.n - i
+      case r: Ident    => b.leaf(IDENT, r.symbol, r.tpe, r.name, r)
+      case r: This     => b.leaf(THIS, r.symbol, r.tpe, null, r)
+      case v: ValDef   => val i = b.leaf(VALDEF, v.symbol, v.tpe, v.name, v); exp(v.tpt); exp(v.rhs); b.size(i) = b.n - i
+      case d: DefDef   =>
+        val vparamss = d.vparamss
         if (vparamss.isEmpty || !vparamss.tail.isEmpty) throw new Unsupported("DefDef without exactly one parameter list")
-        open(DEFDEF, t, name); exp(tpt); exps(vparamss.head); exp(rhs); b.close()
-      case Assign(lhs, rhs)             => open(ASSIGN, t); exp(lhs); exp(rhs); b.close()
-      case If(cond, thenp, elsep)       => open(IF, t); exp(cond); exp(thenp); exp(elsep); b.close()
-      case New(tpt)                     => open(NEW, t); exp(tpt); b.close()
-      case Typed(expr, tpt)             => open(TYPED, t); exp(expr); exp(tpt); b.close()
-      case Super(qual, _)               => open(SUPER, t); exp(qual); b.close()
-      case Match(selector, cases)       => open(MATCH, t); exp(selector); exps(cases); b.close()
-      case CaseDef(pat, guard, body)    => open(CASEDEF, t); exp(pat); exp(guard); exp(body); b.close()
-      case Try(block, catches, fin)     => open(TRY, t); exp(block); exps(catches); exp(fin); b.close()
-      case Throw(expr)                  => open(THROW, t); exp(expr); b.close()
-      case Return(expr)                 => open(RETURN, t); exp(expr); b.close()
-      case LabelDef(name, params, rhs)  => open(LABELDEF, t, name); exps(params); exp(rhs); b.close()
-      case ArrayValue(elemtpt, elems)   => open(ARRAYVALUE, t); exp(elemtpt); exps(elems); b.close()
-      case Function(vparams, body)      => open(FUNCTION, t); exps(vparams); exp(body); b.close()
-      case ApplyDynamic(qual, args)     => open(APPLYDYNAMIC, t); exp(qual); exps(args); b.close()
-      case Alternative(trees)           => open(ALTERNATIVE, t); exps(trees); b.close()
-      case Bind(name, body)             => open(BIND, t, name); exp(body); b.close()
-      case ClassDef(_, name, _, impl)   => if (inMember) classesInMembers += 1; open(CLASSDEF, t, name); exp(impl); b.close()
-      case Template(parents, self, body) =>
-        open(TEMPLATE, t); val ti = b.n - 1; b.n1(ti) = parents.length; exps(parents); exp(self)
-        if (inMember) exps(body)
-        else {
-          val m = new Members(body.length); b.aux(ti) = m
-          var l = body
-          while (!l.isEmpty) {
-            val s = l.head
-            m.init(b, b.n)
-            if (s.isInstanceOf[ClassDef]) exp(s) else { inMember = true; exp(s); inMember = false }
-            l = l.tail
-          }
-        }
-        b.close()
-      case PackageDef(pid, stats)       =>
+        val i = b.leaf(DEFDEF, d.symbol, d.tpe, d.name, d); exp(d.tpt); exps(vparamss.head); exp(d.rhs); b.size(i) = b.n - i
+      case l: Literal  => b.leaf(LITERAL, null, l.tpe, l.value, l)
+      case k: Block    => val i = b.leaf(BLOCK, null, k.tpe, null, k); exps(k.stats); exp(k.expr); b.size(i) = b.n - i
+      case s: Super    => val i = b.leaf(SUPER, null, s.tpe, null, s); exp(s.qual); b.sym(i) = symOfChild(b, i, s); b.size(i) = b.n - i
+      case f: If       => val i = b.leaf(IF, null, f.tpe, null, f); exp(f.cond); exp(f.thenp); exp(f.elsep); b.size(i) = b.n - i
+      case a: TypeApply =>
+        val i = b.leaf(TYPEAPPLY, null, a.tpe, null, a); exp(a.fun); b.sym(i) = symOfChild(b, i, a); exps(a.args); b.size(i) = b.n - i
+      case a: Assign   => val i = b.leaf(ASSIGN, null, a.tpe, null, a); exp(a.lhs); exp(a.rhs); b.size(i) = b.n - i
+      case n: New      => val i = b.leaf(NEW, null, n.tpe, null, n); exp(n.tpt); b.size(i) = b.n - i
+      case l: LabelDef => val i = b.leaf(LABELDEF, l.symbol, l.tpe, l.name, l); exps(l.params); exp(l.rhs); b.size(i) = b.n - i
+      case y: Typed    => val i = b.leaf(TYPED, null, y.tpe, null, y); exp(y.expr); exp(y.tpt); b.size(i) = b.n - i
+      case c: ClassDef =>
+        if (xInMember) classesInMembers += 1
+        val i = b.leaf(CLASSDEF, c.symbol, c.tpe, c.name, c); exp(c.impl); b.size(i) = b.n - i
+      case m: Template => expTemplate(b, m)
+      case c: CaseDef  => val i = b.leaf(CASEDEF, null, c.tpe, null, c); exp(c.pat); exp(c.guard); exp(c.body); b.size(i) = b.n - i
+      case f: Function => val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); b.size(i) = b.n - i
+      case r: Throw    => val i = b.leaf(THROW, null, r.tpe, null, r); exp(r.expr); b.size(i) = b.n - i
+      case m: Match    => val i = b.leaf(MATCH, null, m.tpe, null, m); exp(m.selector); exps(m.cases); b.size(i) = b.n - i
+      case p: PackageDef =>
         // A package's statements are a member table, as a template's are.
-        open(PACKAGEDEF, t); val pi = b.n - 1; exp(pid)
-        val m = new Members(stats.length); b.aux(pi) = m
-        var l = stats
+        val i = b.leaf(PACKAGEDEF, p.symbol, p.tpe, null, p); exp(p.pid)
+        val m = new Members(4); b.aux(i) = m
+        var l = p.stats
         while (!l.isEmpty) { m.init(b, b.n); exp(l.head); l = l.tail }
-        b.close()
+        b.size(i) = b.n - i
+      case r: Try      => val i = b.leaf(TRY, null, r.tpe, null, r); exp(r.block); exps(r.catches); exp(r.finalizer); b.size(i) = b.n - i
+      case a: ArrayValue => val i = b.leaf(ARRAYVALUE, null, a.tpe, null, a); exp(a.elemtpt); exps(a.elems); b.size(i) = b.n - i
+      case d: Bind     => val i = b.leaf(BIND, d.symbol, d.tpe, d.name, d); exp(d.body); b.size(i) = b.n - i
+      case a: Alternative => val i = b.leaf(ALTERNATIVE, null, a.tpe, null, a); exps(a.trees); b.size(i) = b.n - i
+      case r: Return   => val i = b.leaf(RETURN, r.symbol, r.tpe, null, r); exp(r.expr); b.size(i) = b.n - i
+      case a: ApplyDynamic => val i = b.leaf(APPLYDYNAMIC, a.symbol, a.tpe, null, a); exp(a.qual); exps(a.args); b.size(i) = b.n - i
       case _ =>
         if (t.children.isEmpty) b.leaf(OPAQUE, null, null, null, t)
         else throw new Unsupported("tree " + t.shortClass)
     }
-    exp(tree)
+  }
+
+  private[this] def expTemplate(b: FlatBuf, t: Template): Unit = {
+    val i = b.leaf(TEMPLATE, t.symbol, t.tpe, null, t)
+    var np = 0; var l = t.parents
+    while (!l.isEmpty) { exp(l.head); np += 1; l = l.tail }
+    b.n1(i) = np
+    exp(t.self)
+    if (xInMember) exps(t.body)
+    else {
+      val m = new Members(8); b.aux(i) = m
+      l = t.body
+      while (!l.isEmpty) {
+        val s = l.head
+        m.init(b, b.n)
+        if (s.isInstanceOf[ClassDef]) exp(s) else { xInMember = true; exp(s); xInMember = false }
+        l = l.tail
+      }
+    }
+    b.size(i) = b.n - i
   }
 
   private[this] lazy val copier = newLazyTreeCopier
