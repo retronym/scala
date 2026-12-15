@@ -288,9 +288,11 @@ trait FlatConstructors { self: Constructors =>
         val nested = countNested(b, i)
         ctorStats.treeClassCount += nested
         if (nested > 0) ctorStats.classReasons("nested in a class that falls back") += nested
+        // Under the window the class's rows may have changed since the export (lambdalift's rewrite), so its tree is imported.
+        val current = if (window.on) flatTrees.importTree(b, i).asInstanceOf[ClassDef] else cd
         val storeRow = store.leaf(OPAQUE, null, null, null, null)
         outer.set(k, store, storeRow)
-        fallbacks += new Fallback(unit, cd, frames, outer, k, storeRow)
+        fallbacks += new Fallback(unit, current, frames, outer, k, storeRow)
       } else {
         if (!checkOn) { flatClassDefs += c.clazz; flatClassMembers += c.m.copy() }
         c.edit()
@@ -966,7 +968,7 @@ trait FlatConstructors { self: Constructors =>
       if (nextSite == nSites || sites(nextSite) >= end) store.copySubtree(b, c)
       else if (sites(nextSite) == c) {
         val p = siteParams(nextSite); nextSite += 1
-        store.leaf(IDENT, p, p.tpeHK, p.name, b.orig(c).asInstanceOf[Tree].pos)
+        store.leaf(IDENT, p, p.tpeHK, p.name, rowPos(b, c))
       } else {
         val o = store.row(b, c)
         store.flags(o) = (store.flags(o) | FlatBuf.DIRTY).toByte
