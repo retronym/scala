@@ -23,7 +23,10 @@ import static scala.tools.nsc.flat.Tags.*;
  */
 public final class Driver {
   private final MiniPhase[] phases;
-  private final boolean[] enters = new boolean[Tags.COUNT], leaves = new boolean[Tags.COUNT];
+  /** The phase, when there is one: called without a loop over the phases. */
+  private final MiniPhase only;
+  /** Bit `t` set when some phase has an `enter` (`leave`) hook for tag `t`, in a copying walk and in a scan in place. */
+  private final int enterMask, leaveMask, scanEnterMask, scanLeaveMask;
   private int[] outAt = new int[64], endAt = new int[64], editsAt = new int[64];
   private final FlatBuf scratch = new FlatBuf(1 << 10);
   private FlatBuf store;
@@ -44,8 +47,24 @@ public final class Driver {
 
   public Driver(MiniPhase... phases) {
     this.phases = phases;
-    for (MiniPhase p : phases)
-      for (int t = 0; t < Tags.COUNT; t++) { enters[t] |= p.enters[t]; leaves[t] |= p.leaves[t]; }
+    this.only = phases.length == 1 ? phases[0] : null;
+    int e = 0, l = 0, se = 0, sl = 0;
+    for (MiniPhase p : phases) { e |= p.enterMask(); l |= p.leaveMask(); se |= p.scanEnterMask(); sl |= p.scanLeaveMask(); }
+    enterMask = e; leaveMask = l; scanEnterMask = se; scanLeaveMask = sl;
+  }
+
+  private static boolean has(int mask, int t) { return (mask >>> t & 1) != 0; }
+
+  /** Calls the `enter` hooks for row `i` with tag `t`, which some phase wants. */
+  private void enter(FlatBuf in, int i, int t, boolean scanning) {
+    if (only != null) { only.enter(in, i); return; }
+    for (MiniPhase p : phases) if (has(scanning ? p.scanEnterMask() : p.enterMask(), t)) p.enter(in, i);
+  }
+
+  /** Calls the `leave` hooks for row `i` with tag `t`, which some phase wants. */
+  private void leave(FlatBuf b, int i, int t, boolean scanning) {
+    if (only != null) { only.leave(b, i); return; }
+    for (MiniPhase p : phases) if (has(scanning ? p.scanLeaveMask() : p.leaveMask(), t)) p.leave(b, i);
   }
 
   /** A PACKAGEDEF, or a CLASSDEF whose template has a member table: rows the driver walks itself rather than scans. */
@@ -161,11 +180,10 @@ public final class Driver {
 
   private void hooksInPlace(FlatBuf b, int i, boolean enter) {
     byte t = b.tag[i];
-    if (enter ? !enters[t] : !leaves[t]) return;
+    if (!has(enter ? scanEnterMask : scanLeaveMask, t)) return;
     b.frozen = true;
     try {
-      for (MiniPhase p : phases)
-        if (enter ? p.enters[t] : p.leaves[t]) { if (enter) p.enter(b, i); else p.leave(b, i); }
+      if (enter) enter(b, i, t, true); else leave(b, i, t, true);
     } catch (RuntimeException ex) {
       if (ex == FlatBuf.NEEDS_COPY) throw new IllegalStateException("a hook rewrote a class or package row, tag " + t);
       throw ex;
@@ -180,8 +198,8 @@ public final class Driver {
     for (int i = from; i < to; i++) {
       while (sp > 0 && endAt[sp - 1] == i) close(out, --sp);
       byte t = tag[i];
-      if (enters[t]) for (MiniPhase p : phases) if (p.enters[t]) p.enter(in, i);
-      if (size[i] == 1 && !leaves[t]) out.row(in, i);
+      if (has(enterMask, t)) enter(in, i, t, false);
+      if (size[i] == 1 && !has(leaveMask, t)) out.row(in, i);
       else {
         if (sp == outAt.length) grow(sp);
         outAt[sp] = out.row(in, i); endAt[sp] = i + size[i]; editsAt[sp] = out.edits;
@@ -194,25 +212,48 @@ public final class Driver {
   /**
    * Calls the hooks over rows `[from, to)` of `in` without copying them. The first hook that replaces a node gets
    * {@link FlatBuf#NEEDS_COPY} from `detach`, which propagates to the caller.
+   *
+   * Only rows whose tag some hook wants are visited, found 64 rows at a time from a bit mask built from `tag` without
+   * branches, so that mispredicted branches come at those rows only; only a node with a `leave` hook and children
+   * takes an entry on the stack of open nodes.
    */
   public void scan(FlatBuf in, int from, int to) {
     final byte[] tag = in.tag;
     final int[] size = in.size;
+    final int enterMask = scanEnterMask, leaveMask = scanLeaveMask, anyMask = enterMask | leaveMask;
+    if (anyMask == 0) return;
     int sp = 0;
     in.frozen = true;
     try {
-      for (int i = from; i < to; i++) {
-        while (sp > 0 && endAt[sp - 1] == i) { int o = outAt[--sp]; for (MiniPhase p : phases) if (p.leaves[tag[o]]) p.leave(in, o); }
-        byte t = tag[i];
-        if (enters[t]) for (MiniPhase p : phases) if (p.enters[t]) p.enter(in, i);
-        if (leaves[t]) {
-          if (sp == outAt.length) grow(sp);
-          outAt[sp] = i; endAt[sp] = i + size[i];
-          sp++;
+      for (int base = from; base < to; base += 64) {
+        long bits = rowsIn(tag, anyMask, base, Math.min(to, base + 64));
+        while (bits != 0) {
+          int i = base + Long.numberOfTrailingZeros(bits);
+          bits &= bits - 1;
+          // A leave is due before any hook of a later row, so it waits for the next row that has one.
+          while (sp > 0 && endAt[sp - 1] <= i) { int o = outAt[--sp]; leave(in, o, tag[o], true); }
+          int t = tag[i];
+          if (has(enterMask, t)) enter(in, i, t, true);
+          if (has(leaveMask, t)) {
+            int s = size[i];
+            if (s == 1) leave(in, i, t, true);
+            else {
+              if (sp == outAt.length) grow(sp);
+              outAt[sp] = i; endAt[sp] = i + s;
+              sp++;
+            }
+          }
         }
       }
-      while (sp > 0) { int o = outAt[--sp]; for (MiniPhase p : phases) if (p.leaves[tag[o]]) p.leave(in, o); }
+      while (sp > 0) { int o = outAt[--sp]; leave(in, o, tag[o], true); }
     } finally { in.frozen = false; }
+  }
+
+  /** Bit `k` set when row `from + k` has a tag in `mask`, for rows `[from, to)`, at most 64 of them. */
+  private static long rowsIn(byte[] tag, int mask, int from, int to) {
+    long bits = 0;
+    for (int k = from; k < to; k++) bits |= (long) (mask >>> tag[k] & 1) << (k - from);
+    return bits;
   }
 
   private void grow(int sp) { outAt = Arrays.copyOf(outAt, sp * 2); endAt = Arrays.copyOf(endAt, sp * 2); editsAt = Arrays.copyOf(editsAt, sp * 2); }
@@ -221,9 +262,9 @@ public final class Driver {
     int o = outAt[sp];
     out.size[o] = out.n - o;
     byte t = out.tag[o];
-    if (leaves[t])
+    if (has(leaveMask, t))
       for (MiniPhase p : phases)
-        if (p.leaves[out.tag[o]]) { p.leave(out, o); out.size[o] = out.n - o; }
+        if (has(p.leaveMask(), out.tag[o])) { p.leave(out, o); out.size[o] = out.n - o; }
     if (out.edits != editsAt[sp]) out.flags[o] |= FlatBuf.DIRTY;
   }
 }
