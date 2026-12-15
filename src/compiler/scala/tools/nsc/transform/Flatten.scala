@@ -61,9 +61,12 @@ abstract class Flatten extends InfoTransform {
     }
   }
 
+  // After erasure, type comparison and the back end ignore the prefix of a class type.
+  private def skipTypes = settings.YflattenSkipTypes.value
+
   private val flattened = new TypeMap {
     def apply(tp: Type): Type = tp match {
-      case TypeRef(pre, sym, args) if isFlattenablePrefix(pre) =>
+      case TypeRef(pre, sym, args) if !skipTypes && isFlattenablePrefix(pre) =>
         val top = sym.enclosingTopLevelClass
         assert(args.isEmpty && top != NoSymbol, sym.ownerChain)
         typeRef(top.owner.thisType, sym, Nil)
@@ -146,6 +149,12 @@ abstract class Flatten extends InfoTransform {
           if (tree.symbol.sourceModule.isStaticModule)
             removeSymbolInCurrentScope(tree.symbol.sourceModule)
           EmptyTree
+        case _: ClassDef | _: Template if skipTypes =>
+          tree.transform(this)
+        case _ if skipTypes =>
+          // Lambdalift has made every local class a template member, and the JVM back end loads a
+          // nested static module directly, evaluating an impure qualifier, so member bodies need no change.
+          tree
         case _ =>
           tree.transform(this)
       }
@@ -165,7 +174,7 @@ abstract class Flatten extends InfoTransform {
         case _ =>
           tree
       }
-      tree1 setType flattened(tree1.tpe)
+      if (skipTypes) tree1 else tree1 setType flattened(tree1.tpe)
     }
 
     /** Transform statements and add lifted definitions to them. */
