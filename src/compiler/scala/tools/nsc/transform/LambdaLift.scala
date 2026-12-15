@@ -199,24 +199,49 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     }
 
     /**
-     * For the flat rewrite (`-Yflat-lambdalift`): each package or template statement and each local definition whose
-     * subtree holds something the rewrite changes, with `TOUCHED`, and `HAS_LOCAL_CLASS` if a local class is defined
-     * in it. The rewrite leaves the inside of one not in the map as it is.
+     * For the flat rewrite (`-Yflat-lambdalift`): of each template or package body, the statements whose subtree holds
+     * something the rewrite changes, in order, with `TOUCHED`, and `HAS_LOCAL_CLASS` if a local class is defined in
+     * the statement. The rewrite leaves the inside of a statement not listed as it is.
      */
-    private[transform] val touchedStats: java.util.IdentityHashMap[Tree, Integer] =
-      if (settings.YflatLambdalift.value) new java.util.IdentityHashMap[Tree, Integer] else null
-    private[this] var statStack = new Array[Tree](16)
-    private[this] var statDepth = 0
+    private[transform] val touchedIn: java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] =
+      if (settings.YflatLambdalift.value) new java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] else null
+    /** For the flat rewrite: the same for local definitions, by definition. */
+    private[transform] val touchedLocals: java.util.IdentityHashMap[Tree, Integer] =
+      if (touchedIn eq null) null else new java.util.IdentityHashMap[Tree, Integer]
 
-    /** Records `bits` for the statements being traversed, innermost first, until one already has them. */
-    private def touch(bits: Int): Unit = if (touchedStats ne null) {
-      var k = statDepth - 1
+    // The statements and local definitions being traversed, outermost first: the tree, the template or package
+    // whose statement it is (null for a local definition), the bits recorded and the index in the template's list.
+    private[this] var levels = new Array[Tree](16)
+    private[this] var levelBody = new Array[Tree](16)
+    private[this] var levelBits = new Array[Int](16)
+    private[this] var levelIndex = new Array[Int](16)
+    private[this] var depth = 0
+    private[this] var curBody: Tree = null
+
+    private def pushLevel(t: Tree, body: Tree): Unit = {
+      if (depth == levels.length) {
+        levels = java.util.Arrays.copyOf(levels, depth * 2); levelBody = java.util.Arrays.copyOf(levelBody, depth * 2)
+        levelBits = java.util.Arrays.copyOf(levelBits, depth * 2); levelIndex = java.util.Arrays.copyOf(levelIndex, depth * 2)
+      }
+      levels(depth) = t; levelBody(depth) = body; levelBits(depth) = 0; levelIndex(depth) = -1
+      depth += 1
+    }
+    private def popLevel(): Unit = { depth -= 1; levels(depth) = null; levelBody(depth) = null }
+
+    /** Records `bits` for the levels being traversed, innermost first, until one already has them. */
+    private def touch(bits: Int): Unit = if (touchedIn ne null) {
+      var k = depth - 1
       while (k >= 0) {
-        val s = statStack(k)
-        val old = touchedStats.get(s)
-        val o = if (old eq null) 0 else old.intValue
-        if ((o & bits) == bits) return
-        touchedStats.put(s, Integer.valueOf(o | bits))
+        if ((levelBits(k) & bits) == bits) return
+        val b = levelBits(k) | bits
+        levelBits(k) = b
+        val body = levelBody(k)
+        if (body eq null) touchedLocals.put(levels(k), Integer.valueOf(b))
+        else {
+          var l = touchedIn.get(body)
+          if (l eq null) { l = new FlatLambdaLift.Touched; touchedIn.put(body, l) }
+          if (levelIndex(k) < 0) levelIndex(k) = l.add(levels(k), b) else l.bits(levelIndex(k)) = b
+        }
         k -= 1
       }
     }
@@ -224,14 +249,14 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     /** The traverse function */
     private val freeVarTraverser = new InternalTraverser {
       override def traverseStats(stats: List[Tree], exprOwner: Symbol): Unit =
-        if (touchedStats eq null) super.traverseStats(stats, exprOwner)
+        if (touchedIn eq null) super.traverseStats(stats, exprOwner)
         else {
+          val body = curBody
           var l = stats
           while (!l.isEmpty) {
-            if (statDepth == statStack.length) statStack = java.util.Arrays.copyOf(statStack, statDepth * 2)
-            statStack(statDepth) = l.head; statDepth += 1
+            pushLevel(l.head, body)
             super.traverseStats(l.head :: Nil, exprOwner)
-            statDepth -= 1; statStack(statDepth) = null
+            popLevel()
             l = l.tail
           }
         }
@@ -261,7 +286,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
             } else if (sym.isLocalToBlock) {
               val owner = logicallyEnclosingMember(currentOwner)
               if (sym.isTerm && !sym.isMethod) {
-                if ((touchedStats ne null) && owner != logicallyEnclosingMember(sym.owner)) touch(FlatLambdaLift.TOUCHED)
+                if ((touchedIn ne null) && owner != logicallyEnclosingMember(sym.owner)) touch(FlatLambdaLift.TOUCHED)
                 markFree(sym, owner)
               }
               else if (sym.isMethod) {
@@ -275,7 +300,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
               touch(FlatLambdaLift.TOUCHED)
               markCalled(sym, logicallyEnclosingMember(currentOwner))
             }
-          case Block(stats, _) if touchedStats ne null =>
+          case Block(stats, _) if touchedIn ne null =>
             var l = stats
             while (!l.isEmpty) {
               l.head match {
@@ -287,14 +312,20 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
             }
           case _ =>
         }
-        // A local definition is a level of `touchedStats` too: one with nothing to rewrite inside is lifted unread.
-        val level = (touchedStats ne null) && (tree.isInstanceOf[DefDef] || tree.isInstanceOf[ClassDef]) && sym.isLocalToBlock
-        if (level) {
-          if (statDepth == statStack.length) statStack = java.util.Arrays.copyOf(statStack, statDepth * 2)
-          statStack(statDepth) = tree; statDepth += 1
+        if (touchedIn eq null) tree.traverse(this)
+        else tree match {
+          case _: Template | _: PackageDef =>
+            val saved = curBody
+            curBody = tree
+            tree.traverse(this)
+            curBody = saved
+          case _: DefDef | _: ClassDef if sym.isLocalToBlock =>
+            // A local definition is a level too: one with nothing to rewrite inside is lifted unread.
+            pushLevel(tree, null)
+            tree.traverse(this)
+            popLevel()
+          case _ => tree.traverse(this)
         }
-        tree.traverse(this)
-        if (level) { statDepth -= 1; statStack(statDepth) = null }
 //       } catch {//debug
 //         case ex: Throwable =>
 //           Console.println(s"$ex while traversing $tree")

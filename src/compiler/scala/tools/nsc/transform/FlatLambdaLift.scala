@@ -23,9 +23,28 @@ import Tags._
  * it handles, and a class it does not handle takes scalac's rewrite.
  */
 object FlatLambdaLift {
-  /** Bits of `LambdaLifter.touchedStats`: the statement holds something the rewrite changes; it defines a local class. */
+  /** Bits of `LambdaLifter.touchedIn`: the statement holds something the rewrite changes; it defines a local class. */
   final val TOUCHED = 1
   final val HAS_LOCAL_CLASS = 2
+
+  /** Statements of one template or package body, in order, with their bits. */
+  final class Touched {
+    var trees = new Array[AnyRef](4)
+    var bits = new Array[Int](4)
+    var n = 0
+    def add(t: AnyRef, b: Int): Int = {
+      if (n == trees.length) { trees = java.util.Arrays.copyOf(trees, n * 2); bits = java.util.Arrays.copyOf(bits, n * 2) }
+      trees(n) = t; bits(n) = b; n += 1
+      n - 1
+    }
+  }
+
+  /** Walks a body's statements in order against its `Touched`: `bitsOf` is called with each statement in turn. */
+  final class TouchedCursor(l: Touched) {
+    private[this] var p = 0
+    def bitsOf(stat: AnyRef): Int =
+      if ((l ne null) && p < l.n && (l.trees(p) eq stat)) { p += 1; l.bits(p - 1) } else 0
+  }
 }
 
 trait FlatLambdaLift { self: LambdaLift =>
@@ -62,7 +81,7 @@ trait FlatLambdaLift { self: LambdaLift =>
   }
 
   /** `lifted` of the types retyping met in the run. */
-  private[this] val liftedCache = new java.util.IdentityHashMap[Type, Type]
+  private[this] val liftedCache = new java.util.IdentityHashMap[Type, Type](1 << 16)
 
   private val verifyRetype = java.lang.Boolean.getBoolean("scalac.flat.ll.verify")
 
@@ -133,8 +152,8 @@ trait FlatLambdaLift { self: LambdaLift =>
     val t5 = System.nanoTime
     fallbackNs += t5 - t4
 
-    // The tree rewrite consumes the lifted-definition buffer of each class it reaches; the flat classes' are empty.
-    if (!check) lifter.liftedDefs --= pass.flatClassSyms
+    // The tree rewrite consumes the lifted-definition buffer of each class it reaches; the flat classes' stay empty.
+    if (!check) lifter.liftedDefs.filterInPlace((_, ds) => ds.nonEmpty)
     pass.applySymbolWrites(check)
     val result = pass.importPackage(in, 0)
     importNs += System.nanoTime - t5
@@ -162,14 +181,14 @@ trait FlatLambdaLift { self: LambdaLift =>
   private final val DEEP = 2
   /** On the row of a top-level class the analysis found nothing to rewrite in. */
   private final val UNTOUCHED_TOP = 4
+  /** On the first row of a member that defines a local class. */
+  private final val LOCAL_CLASS = 8
 
   private final class UnitPass(lifter: LambdaLifter) {
     val fallbacks = mutable.ArrayBuffer.empty[Fallback]
     /** Rows of top-level classes in `in` whose trees are not imported from rows. */
     val topReplaced = mutable.HashMap.empty[Int, Tree]
     var flatCount = 0
-    /** The classes in the flat top-level classes. */
-    val flatClassSyms = mutable.ArrayBuffer.empty[Symbol]
 
     private[this] val need = new Array[Byte](in.n)
 
@@ -179,10 +198,12 @@ trait FlatLambdaLift { self: LambdaLift =>
       val pd = b.orig(i).asInstanceOf[PackageDef]
       val ps = pkgs :+ pd
       val end = i + b.size(i)
+      val cur = cursor(pd)
       var c = i + 1 + b.size(i + 1)
       while (c < end) {
+        val bits = cur.bitsOf(b.orig(c))
         if (b.tag(c) == PACKAGEDEF) pkg(b, c, ps)
-        else if (b.tag(c) == CLASSDEF) topLevel(b, c, ps)
+        else if (b.tag(c) == CLASSDEF) topLevel(b, c, ps, bits)
         c += b.size(c)
       }
     }
@@ -193,21 +214,22 @@ trait FlatLambdaLift { self: LambdaLift =>
       fallbacks += new Fallback(b.orig(i).asInstanceOf[ClassDef], pkgs, i)
     }
 
-    private def touched(b: FlatBuf, i: Int): Int = {
-      val v = lifter.touchedStats.get(b.orig(i))
+    private def cursor(body: AnyRef) = new FlatLambdaLift.TouchedCursor(lifter.touchedIn.get(body))
+
+    /** The bits of the local definition at row `i`. */
+    private def touchedLocal(b: FlatBuf, i: Int): Int = {
+      val v = lifter.touchedLocals.get(b.orig(i))
       if (v eq null) 0 else v.intValue
     }
 
-    private def topLevel(b: FlatBuf, i: Int, pkgs: List[Tree]): Unit = {
+    private def topLevel(b: FlatBuf, i: Int, pkgs: List[Tree], bits: Int): Unit = {
       val tc = System.nanoTime
-      if (touched(b, i) == 0) {
+      if (bits == 0) {
         // The analysis found nothing to rewrite in the class: no row is read, and the class imports as its tree.
         if (verifyRetype && retypes(b, i, i + b.size(i))) llStats.retypeBugs += 1
         need(i) = UNTOUCHED_TOP
         llStats.flatClassCount += 1; flatCount += 1; llStats.untouchedClasses += 1
         llStats.flatRows += b.size(i)
-        var c = i; val e = i + b.size(i)
-        while (c < e) { if (b.tag(c) == CLASSDEF) flatClassSyms += sym(b, c); c += 1 }
         llStats.classifyNs += System.nanoTime - tc
         return
       }
@@ -228,8 +250,6 @@ trait FlatLambdaLift { self: LambdaLift =>
           llStats.flatClassCount += 1; flatCount += 1
           if ((need(i) & DEEP) == 0) llStats.untouchedClasses += 1
           llStats.flatRows += b.size(i)
-          var c = i; val e = i + b.size(i)
-          while (c < e) { if (b.tag(c) == CLASSDEF) flatClassSyms += sym(b, c); c += 1 }
         }
       }
     }
@@ -257,12 +277,18 @@ trait FlatLambdaLift { self: LambdaLift =>
       while (k > 0) { hdrEnd += b.size(hdrEnd); k -= 1 }
       classify(b, i, hdrEnd)
       val m = Members.of(b, i)
+      val cur = cursor(b.orig(i + 1))
       var deep = false
       k = 0
       while (k < m.count) {
         val mb = m.buf(k); val s = m.start(k)
-        if (touched(mb, s) != 0) {
-          if (Driver.isStructural(mb, s)) classifyClass(mb, s) else classify(mb, s, s + mb.size(s))
+        val bits = cur.bitsOf(mb.orig(s))
+        if (bits != 0) {
+          if (Driver.isStructural(mb, s)) classifyClass(mb, s)
+          else {
+            classify(mb, s, s + mb.size(s))
+            if ((bits & HAS_LOCAL_CLASS) != 0) need(s) = (need(s) | LOCAL_CLASS).toByte
+          }
           if ((need(s) & DEEP) != 0) deep = true
         } else if (verifyRetype && retypes(mb, s, s + mb.size(s))) llStats.retypeBugs += 1
         k += 1
@@ -290,7 +316,7 @@ trait FlatLambdaLift { self: LambdaLift =>
         (b.tag(i): @annotation.switch) match {
           case DEFDEF =>
             val s = sym(b, i)
-            if (s.isLocalToBlock) { mark(i); skip = touched(b, i) == 0 }
+            if (s.isLocalToBlock) { mark(i); skip = touchedLocal(b, i) == 0 }
             else if (!s.isConstructor) {
               val rhs = lastChild(b, i)
               if (b.tag(rhs) == BLOCK && liftsAllStats(b, rhs)) mark(i)
@@ -298,7 +324,7 @@ trait FlatLambdaLift { self: LambdaLift =>
             if (lifter.proxies.contains(s)) mark(i)
           case CLASSDEF =>
             val s = sym(b, i)
-            if (s.isLocalToBlock) { mark(i); if (s.isTrait) localClass = true; skip = touched(b, i) == 0 }
+            if (s.isLocalToBlock) { mark(i); if (s.isTrait) localClass = true; skip = touchedLocal(b, i) == 0 }
             if (s.isSubClass(definitions.DelayedInitClass)) delayedInit = true
           case VALDEF =>
             if (sym(b, i).isCapturedVariable) captured = true
@@ -353,7 +379,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     /** `lifted(tp)`. A reference to a class with a `this` prefix and no arguments, the commonest type, is its own result. */
     private def liftedCached(tp: Type): Type = tp match {
       case tr: TypeRef if tr.args.isEmpty && tr.pre.isInstanceOf[ThisType] => tp
-      case NoType => tp
+      case _ if tp eq NoType => tp
       case _ =>
         val c = liftedCache.get(tp)
         if (c ne null) c else { val l = lifted(tp); liftedCache.put(tp, l); l }
@@ -436,7 +462,7 @@ trait FlatLambdaLift { self: LambdaLift =>
             val at = store.n
             val t = mb.tag(s)
             val owner = if (t == VALDEF || t == DEFDEF) clazz else localDummy
-            retypeOn = (touched(mb, s) & HAS_LOCAL_CLASS) != 0
+            retypeOn = (need(s) & LOCAL_CLASS) != 0
             rw(mb, s, owner)
             if (store.n == at || store.size(at) != store.n - at) throw new ClassFallback("member became other than one tree")
             retype(store, at, store.n)
@@ -449,10 +475,14 @@ trait FlatLambdaLift { self: LambdaLift =>
         clazz = saved._1; lifts = saved._2
       }
 
-      private def isSelfOrSuperCall(b: FlatBuf, i: Int): Boolean = b.orig(i) match {
-        case t: Tree => treeInfo.isSelfOrSuperConstrCall(t) || treeInfo.isEarlyDef(t)
+      private def isSelfOrSuperCall(b: FlatBuf, i: Int): Boolean = (b.tag(i): @annotation.switch) match {
+        case APPLY => isConstructorApply(b, i) && treeInfo.isSelfOrSuperConstrCall(b.orig(i).asInstanceOf[Tree])
+        case BLOCK => isConstructorApply(b, lastChild(b, i)) && treeInfo.isSelfOrSuperConstrCall(b.orig(i).asInstanceOf[Tree])
+        case VALDEF => b.orig(i) match { case t: Tree => treeInfo.isEarlyDef(t) case _ => false }
         case _ => false
       }
+      private def isConstructorApply(b: FlatBuf, i: Int) =
+        b.tag(i) == APPLY && b.orig(i).isInstanceOf[Tree] && (b.sym(i) match { case s: Symbol => s.isConstructor case _ => false })
 
       /** Appends the rewrite of the subtree at row `i` of `b` to `out`: one subtree, or none for a lifted definition. */
       private def rw(b: FlatBuf, i: Int, owner: Symbol): Unit = {
@@ -680,7 +710,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       }
 
       /** Whether the member being rewritten defines a local class, so that `lifted` can change a type in it. */
-      private[this] var retypeOn = true
+      private[this] var retypeOn = false
 
       /**
        * `setType(lifted(tpe))` on rows `[from, to)` of `rb`: in the type column, and in place on the trees the rows
