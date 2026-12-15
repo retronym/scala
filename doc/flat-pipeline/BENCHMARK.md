@@ -18,7 +18,8 @@ Every op covers all the flat units. The secondary result `nodes` is the rows per
 |---|---|
 | `export` | `FlatTrees.exportTree` of every unit into one reused buffer, member tables included. |
 | `scanInPlace` | The driver's walk with cleanup's hooks over the retained buffers (`Driver.scanUnitInPlace`). A member in which a hook would replace a node is abandoned at that node, as in the phase, but not redone. |
-| `scanNoHooks` | The same walk with a mini-phase that handles no tag: the driver's floor. |
+| `scanNoHooks` | The same walk with a mini-phase that handles no tag: the driver's floor. It visits packages, class headers and member tables; it reads no row of a member, since no hook wants any. |
+| `scanEmptyHooks` | The same walk with hooks that do nothing, for the tags cleanup's hooks handle in a scan in place: the cost of dispatch alone. |
 | `rewrite` | The flat cleanup without export and import: `Driver.scanUnit` with cleanup's hooks, including the redo of the 275 members with a rewrite into a chunk store. |
 | `importTrees` | `FlatTrees.importTree` of the 88 units whose member tables a rewrite changed, from their state after one rewrite. |
 | `treeCleanup` | scalac's `CleanUpTransformer` over every unit's tree, result discarded. |
@@ -60,6 +61,8 @@ sbt> bench/Jmh/runMain scala.tools.nsc.transform.FlatCleanUpCheck <pk-srcs.txt> 
 
 The forks get `-Xms4G -Xmx4G -Xss4M` from `@Fork`; the compile needs the 4M stack. Each fork compiles the corpus in setup, about 30 s for Pekko.
 
+On a busy machine one fork can run at well over 1.5 times the speed of the next. `FlatScanCompare` (a `main` beside the benchmark, arguments sources, classpath and rounds) times `scanNoHooks`, `scanEmptyHooks` and `scanInPlace` round-robin in one JVM, so that such drift hits all three alike; comparing two hooks or two scan loops is best done there, both in one JVM.
+
 ## Numbers (m4 spike)
 
 A spike, not a result: one fork per benchmark and layout, one round, on m4 (Apple M4, MacBook Air) through perflab, campaign `m4-flat-cleanup-pekko-spike` in the scala2 lab. Patched JDK 26 (26.0.2.1-internal, the lab's integration build), `-Xms4G -Xmx4G -Xss4M -Xmn1536m -XX:-G1UseAdaptiveIHOP`, `-bm avgt -tu ms -wi 12 -w 1s -i 6 -r 1s`. Built once by perflab with release optimizer settings (`SCALA_RELEASE_OPT=1`), so the flat and tree benchmarks share one build. Pekko, 386 flat units, 834,661 rows (344,064 for `importTrees`). Errors are JMH's 99.9% intervals over the 6 iterations of the one fork.
@@ -83,6 +86,28 @@ Every benchmark is flat from its first or second warmup iteration except `treeCl
 - The tree baselines move by 5 to 9% from natural to gcShuffled, within the error of one fork and of the clock difference between the two cells.
 
 `nodes` is the exported rows, the same denominator for the flat and the tree benchmarks; for `importTrees` it is the rows of the 88 units imported.
+
+## Dispatch
+
+How the scan in place reaches the hooks:
+
+- A mini-phase names the tags its `enter` and `leave` hooks handle as bit masks (`onEnter`, `onLeave`), and may name other tags for the scan in place (`onScan`), which only decides whether a member needs a copy; the hooks tell the two walks apart by `FlatBuf.frozen`. Cleanup checks an Apply on entry in the scan, so that an Apply takes no place on the stack of open nodes.
+- The scan builds a bit mask of the wanted rows 64 rows at a time, without branches, and visits only those rows, so that mispredicted branches come at wanted rows only. A leaf's `leave` runs at once; a node with children goes on the stack, and its `leave` runs before the hooks of the next wanted row past its end. With cleanup's tags 0.19 rows in 1 get a call (Apply is 14% of the rows, Literal 3.5%, the others under 1%).
+- In cleanup's hooks an Apply's function row is tested first: a TypeApply, or a Select named `apply`, `Nil`, `hashCode`, `toString`, `isNaN`, `isInfinite` or one of the `xValue` conversions. Nine Applies in ten fail the test and run no extractor. The scan allocates about 40 KB per op over 1M rows.
+
+On Pekko (the corpus now exports 423 units, 1,003,615 rows), laptop M4 with other work running, JDK 21, both builds by `sbt compiler/compile bench/Jmh/compile` without release optimizer settings; three JMH runs alternating with the build before these changes (`4829aa5ed3`), `-f 1 -wi 6 -i 5`, ns per row:
+
+| Benchmark | before | after |
+|---|---|---|
+| per-row walk with no hooks (`scanNoHooks` before) | 1.49, 1.43, 1.85 | |
+| `scanNoHooks` (member tables only) | | 0.46, 0.36, 0.46 |
+| `scanEmptyHooks` | | 1.50, 1.45, 1.51 |
+| `scanInPlace` | 11.29, 9.10, 7.90 | 3.60, 3.30, 3.70 |
+| `rewrite` | 10.57, 10.53, 10.53 | 6.43, 6.53, 6.79 |
+
+`scanInPlace` is 2.0 to 2.4 times the per-row walk of the same round, against 4.3 to 7.6 before. In one JVM (`FlatScanCompare`), the test of the function row halves the hooks' cost (10.3 to 5.5 ns per row); the bit mask beats a per-row loop and a scalar skip loop (`while (!wanted(tag[i])) i++`) by 5 to 20% on empty hooks; checking an Apply on entry rather than on leave saves 4 to 15%. An 8-way unrolled mask and a switch on a per-tag action code did not help; the mask costs 0.27 ns per row alone, and in the scan its cost is the first read of the tag column.
+
+What remains in `scanInPlace`, from a CPU profile: the bit mask 19%, the Java entry-point check on each module class (the same work as the tree cleanup) about 10%, the test of the function row 13%, the driver's loop 12%, the rest in the hook calls and the 10% of Applies that run the cases.
 
 ## Under perflab
 
