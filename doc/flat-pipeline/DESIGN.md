@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review, with a first prototype of one phase.
+Status: design for review, with prototypes of two phases: cleanup as a mini-phase, and flatten as member-table edits.
 
 ## Problem
 
@@ -174,7 +174,7 @@ On Pekko (423 Scala units, about 1.0M tree nodes):
 - Extractor patterns over value-class node indices compile to integer code with no allocation, as intended.
 - 298 of the 386 units need no rewrite at all, and there are 294 rewrites in the rest.
 
-Storage follows the design's chunks. The exporter writes a unit's rows contiguously, and each template outside a method gets a member table (`Members`) with one entry per statement, pointing at the statement's subtree: a chunk is a buffer and a row, so the exported rows serve as the initial chunks without a copy. The table, not the rows after the template's header, is the class body, so members are added, removed, replaced and reordered without touching any chunk. A nested class that is a member has its own table; a class inside a method body stays in the method's chunk.
+Storage follows the design's chunks. The exporter writes a unit's rows contiguously, and each template outside a method gets a member table (`Members`) with one entry per statement, pointing at the statement's subtree: a chunk is a buffer and a row, so the exported rows serve as the initial chunks without a copy. The table, not the rows after the template's header, is the class body, so members are added, removed, replaced and reordered without touching any chunk. A nested class that is a member has its own table; a class inside a method body stays in the method's chunk. A package's statements are a table too.
 
 The driver walks packages and class headers itself and scans each member in place. When a hook replaces a node, the member alone is redone through a scratch buffer sized for one member and reused, the result is appended to a per-unit chunk store, and the member's table entry points at it. A mini-phase resets state that spans nodes in `startMember`, which runs before each member's scan and before its redo. Class and package rows are scanned in place and may not be rewritten. The importer rebuilds packages and templates from their tables and reuses the trees of unchanged members.
 
@@ -208,6 +208,24 @@ What the numbers say about the design:
 
 The prototype deviates from the design above in two ways: the unit of work is the compilation unit, not the class; and columns hold object references, not indices into per-class tables.
 
+## Second result: flatten as member-table edits
+
+`-Yflat-flatten` lifts every class that is a member of a class to the end of its package's table, outer before inner, by moving table entries: no body row is read, copied or written. It implies `-Yflatten-skip-types`, which leaves class type prefixes alone and the static-module `Select` rewrite to the back end; the symbol-table side stays with scalac's info transformer. `ports/flatten-port.md` has the details.
+
+On Pekko: all 423 units flat, 2,442 classes lifted, 0 mismatches against the tree phase under `-Yflatten-skip-types`, classfiles byte-identical to the unmodified compiler's, alone and with `-Yflat-cleanup`. No class is inside a method body at flatten's input.
+
+Timing, same conditions as above (indicative):
+
+| | ms per compile |
+|---|---|
+| Tree flatten, types rewritten | 42 to 70 |
+| Tree flatten, `-Yflatten-skip-types` | 4 to 7 |
+| Flat flatten, whole phase | 16 to 32 |
+| of which export | 18 to 26 |
+| of which table edits, scope unlinks and import | about 2 |
+
+The pass is as cheap as the design said a member-table edit would be, and export is the whole cost: a standalone flat phase is slower than the skip-types tree phase, which walks only packages and templates. Flatten pays only inside a window that shares one export with its neighbours.
+
 ## What is measured
 
 - Per pass, on a replayable dump of Pekko's exported classes under JMH: ns, instructions and L1D misses per node, against the same phases of the baseline measured with `-Yprofile-enabled`.
@@ -237,6 +255,7 @@ Each step ends byte-identical on Pekko and committed.
 - DONE Flat storage, exporter and importer, and cleanup's symbol-free cases as a mini-phase, byte-identical on Pekko (`-Yflat-cleanup`, `-Yflat-check`).
 - DONE Attribute the scan's cost: hooks 4 to 6 ns per row, copying 22 to 31.
 - DONE Member tables and per-member chunks: only a member with a rewrite is copied, through a reused scratch buffer, and mini-phase state restarts at each member.
+- DONE Package tables; flatten as member-table edits, byte-identical on Pekko (`-Yflat-flatten`).
 - TODO Integer columns.
 - TODO The rest of cleanup's cases, which need the symbol overlay and typed fragments.
 - TODO Replayable dump and the JMH harness in perflab.
