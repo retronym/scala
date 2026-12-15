@@ -108,7 +108,7 @@ Kernel addition: the exporter carries a `TypeDef` (a type member or alias, which
 
 On Pekko: 423 units, 818k rows, 32,317 members; the scan visits 153,877 rows (19%) and keeps 193 members, of which 171 are rewritten (29k rows); 356 units are unchanged. On the library, reflect and compiler sources: 457, 241 and 301 members kept of 28.9k, 18.5k and 21.1k, of which 212, 130 and 180 are rewritten.
 
-Correctness: Pekko classfiles identical to the base build with `-Yflat-tailcalls` and with `-Yflat-tailcalls -Yflat-check`, 0 mismatches; the library, reflect and compiler sources compiled by the quick compiler give classfiles identical to no flags in both settings, 0 mismatches; `FlatTailCallsTest` compares bytecode with and without the flag and the check.
+Correctness: Pekko classfiles identical to the base build with `-Yflat-tailcalls` and with `-Yflat-tailcalls -Yflat-check`, 0 mismatches; the library, reflect and compiler sources compiled by the quick compiler give classfiles identical to no flags in both settings, 0 mismatches; `FlatTailCallsTest` compares bytecode with and without the flag and the check. partest `--pos --run --jvm` with `-Dscalac.flat.tailcalls=true -Dscalac.flat.check=true`: all 4,088 pass; over 8,860 compiler runs 8,978 units go through the flat pass with 0 mismatches, 338 members kept and 179 rewritten, and 11 units fall back whole for a `ReferenceToBoxed` tree.
 
 Timing, warm, one JVM, Pekko compiled 10 times per setting with three settings alternating (tree, flat, flat with the check), compiles 4 to 10, all with `-no-specialization`, on the loaded laptop (indicative):
 
