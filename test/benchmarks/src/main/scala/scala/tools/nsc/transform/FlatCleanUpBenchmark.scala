@@ -42,6 +42,7 @@ class FlatCleanUpBenchmark {
   }
 
   @Benchmark def export(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAll() }
+  @Benchmark def exportRef(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAllRef() }
   @Benchmark def scanInPlace(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.bench.driver) }
   @Benchmark def scanNoHooks(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.noHooks) }
   @Benchmark def rewrite(s: FlatRewriteState, n: FlatNodes): Int = { n.nodes += c.rows; c.rewrite(s.store) }
@@ -80,7 +81,7 @@ class FlatImportState {
  * A compile of the sources stopped at cleanup, before it runs, with the phase set to cleanup, and the units the flat
  * cleanup handles exported, each into a buffer of its own.
  */
-final class FlatCorpus(sourcesFile: String, classpath: String) {
+final class FlatCorpus(sourcesFile: String, classpath: String, stopAt: String = "cleanup") {
   private object Stop extends ControlThrowable
 
   val reporter = new StoreReporter(new Settings)
@@ -103,11 +104,11 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
     else Files.readAllLines(p).asScala.map(_.trim).filter(_.nonEmpty).toList
   }
   private val run: Run = new Run {
-    override def advancePhase(): Unit = { super.advancePhase(); if (globalPhase.name == "cleanup") throw Stop }
+    override def advancePhase(): Unit = { super.advancePhase(); if (globalPhase.name == stopAt) throw Stop }
   }
   try run.compile(files) catch { case Stop => }
   if (reporter.hasErrors) sys.error(reporter.infos.filter(_.severity == reporter.ERROR).take(10).mkString("compile failed:\n", "\n", ""))
-  if (globalPhase.name != "cleanup") sys.error(s"compile stopped at ${globalPhase.name}, not cleanup")
+  if (globalPhase.name != stopAt) sys.error(s"compile stopped at ${globalPhase.name}, not $stopAt")
   // As in the cleanup phase: Phase.run reads symbols and types at the phase being run.
   global.phase = globalPhase
 
@@ -129,7 +130,11 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
       tmp.n = 0; tmpStore.n = 0
       try {
         // The flat phase decides a unit's fate in its rewriting scan, redo included.
-        inUnit(unit) { bench.exportTree(unit.body, tmp); if (!Driver.isStructural(tmp, 0)) throw new Unsupported("unit is not a package"); bench.driver.scanUnit(tmp, 0, tmpStore) }
+        inUnit(unit) {
+          bench.exportTree(unit.body, tmp)
+          if (!Driver.isStructural(tmp, 0)) throw new Unsupported("unit is not a package")
+          if (stopAt == "cleanup") bench.driver.scanUnit(tmp, 0, tmpStore)
+        }
         val b = new FlatBuf(tmp.n)
         bench.exportTree(unit.body, b)
         us += unit; bs += b
@@ -199,6 +204,12 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
     sum
   }
 
+  def exportAllRef(): Int = {
+    var sum = 0; var u = 0
+    while (u < units.length) { exportBuf.n = 0; exportRef(units(u).body, exportBuf); sum += exportBuf.n; u += 1 }
+    sum
+  }
+
   def scanInPlace(d: Driver): Int = {
     var redo = 0; var u = 0
     while (u < units.length) { val b = bufs(u); redo += inUnit(units(u))(d.scanUnitInPlace(b, 0)); u += 1 }
@@ -238,6 +249,132 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
     println(f"[flatbench] ${scalaUnits.length} Scala units; ${units.length} flat ($rows rows, ${treeWalk()} tree nodes), " +
       f"${scalaUnits.length - units.length} fall back ($fallbackRows rows): ${fallbacks.toList.sortBy(-_._2).mkString(", ")}; " +
       f"live heap after setup ${(rt.totalMemory - rt.freeMemory) / 1e9}%.2f GB")
+  }
+
+  /**
+   * Where the exported rows are (FlatCensus): class and package headers, and member chunks by kind, with the members
+   * that contain a nested method, class or function; and the tree classes by count.
+   */
+  def census(): String = {
+    import scala.tools.nsc.flat.Tags._
+    val sb = new StringBuilder
+    var header, ctor, defs, defSigs, vals, other, nested, nestedMembers, members = 0L
+    def chunk(b: FlatBuf, i: Int): Unit = {
+      val sz = b.size(i); val end = i + sz
+      members += 1
+      b.tag(i) match {
+        case DEFDEF =>
+          if (b.aux(i) == nme.CONSTRUCTOR) ctor += sz
+          else {
+            defs += sz
+            var c = i + 1; var l = c; while (c < end) { l = c; c += b.size(c) }
+            defSigs += l - i
+          }
+        case VALDEF => vals += sz
+        case _ => other += sz
+      }
+      var c = i + 1; var has = false
+      while (c < end && !has) { val t = b.tag(c); has = t == DEFDEF || t == CLASSDEF || t == FUNCTION; c += 1 }
+      if (has) { nested += sz; nestedMembers += 1 }
+    }
+    def walk(b: FlatBuf, i: Int): Unit = {
+      val m = Members.of(b, i)
+      if (m != null) for (k <- 0 until m.count) {
+        val mb = m.buf(k); val s = m.start(k)
+        if (mb.tag(s) == CLASSDEF && Members.of(mb, s) != null) walk(mb, s) else chunk(mb, s)
+      }
+    }
+    for (b <- bufs) walk(b, 0)
+    header = rows - ctor - defs - vals - other
+    def pc(x: Long) = f"$x%,d (${100.0 * x / rows}%.1f%%)"
+    sb ++= s"rows ${pc(rows)}; class/package headers ${pc(header)}; $members member chunks: constructors ${pc(ctor)}, " +
+      s"other methods ${pc(defs)} (signatures without body ${pc(defSigs)}), vals ${pc(vals)}, other statements ${pc(other)}; " +
+      s"$nestedMembers members with a nested method, class or function ${pc(nested)}\n"
+    val tags = new Array[Long](COUNT)
+    for (b <- bufs; i <- 0 until b.n) tags(b.tag(i)) += 1
+    val names = classOf[scala.tools.nsc.flat.Tags].getFields.filter(_.getType == java.lang.Byte.TYPE).map(f => f.getByte(null).toInt -> f.getName).toMap
+    sb ++= tags.indices.filter(tags(_) > 0).sortBy(-tags(_)).map(t => f"${names.getOrElse(t, t.toString)} ${100.0 * tags(t) / rows}%.1f%%").mkString("tags: ", ", ", "\n")
+    val cls = collection.mutable.HashMap.empty[String, Long].withDefaultValue(0L)
+    units.foreach(_.body.foreach(t => cls(t.getClass.getSimpleName) += 1))
+    val nodes = cls.values.sum
+    sb ++= cls.toList.sortBy(-_._2).map { case (c, n) => f"$c ${100.0 * n / nodes}%.1f%%" }.mkString("tree classes: ", ", ", "\n")
+    sb.toString
+  }
+
+  /** The exporter as first written, a plain match over the tree classes: the reference the fast one must agree with. */
+  def exportRef(tree: Tree, b: FlatBuf): Unit = {
+    import scala.tools.nsc.flat.Tags._
+    var inMember = false
+    def open(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.open(tag, t.symbol, t.tpe, aux, t)
+    def leaf(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.leaf(tag, t.symbol, t.tpe, aux, t)
+    def exps(ts: List[Tree]): Unit = ts.foreach(exp)
+    def table(i: Int, ts: List[Tree], members: Boolean): Unit = {
+      val m = new Members(ts.length); b.aux(i) = m
+      ts.foreach { s => m.init(b, b.n); if (s.isInstanceOf[ClassDef] || !members) exp(s) else { inMember = true; exp(s); inMember = false } }
+    }
+    def exp(t: Tree): Unit = t match {
+      case EmptyTree                    => b.leaf(EMPTY, null, null, null, t)
+      case Apply(fun, args)             => open(APPLY, t); exp(fun); exps(args); b.close()
+      case Select(qual, name)           => open(SELECT, t, name); exp(qual); b.close()
+      case Ident(name)                  => leaf(IDENT, t, name)
+      case _: This                      => leaf(THIS, t)
+      case Literal(value)               => leaf(LITERAL, t, value)
+      case _: TypeTree                  => leaf(TYPETREE, t)
+      case Block(stats, expr)           => open(BLOCK, t); exps(stats); exp(expr); b.close()
+      case TypeApply(fun, args)         => open(TYPEAPPLY, t); exp(fun); exps(args); b.close()
+      case ValDef(_, name, tpt, rhs)    => open(VALDEF, t, name); exp(tpt); exp(rhs); b.close()
+      case DefDef(_, name, _, vparamss, tpt, rhs) =>
+        if (vparamss.isEmpty || !vparamss.tail.isEmpty) throw new Unsupported("DefDef without exactly one parameter list")
+        open(DEFDEF, t, name); exp(tpt); exps(vparamss.head); exp(rhs); b.close()
+      case Assign(lhs, rhs)             => open(ASSIGN, t); exp(lhs); exp(rhs); b.close()
+      case If(cond, thenp, elsep)       => open(IF, t); exp(cond); exp(thenp); exp(elsep); b.close()
+      case New(tpt)                     => open(NEW, t); exp(tpt); b.close()
+      case Typed(expr, tpt)             => open(TYPED, t); exp(expr); exp(tpt); b.close()
+      case Super(qual, _)               => open(SUPER, t); exp(qual); b.close()
+      case Match(selector, cases)       => open(MATCH, t); exp(selector); exps(cases); b.close()
+      case CaseDef(pat, guard, body)    => open(CASEDEF, t); exp(pat); exp(guard); exp(body); b.close()
+      case Try(block, catches, fin)     => open(TRY, t); exp(block); exps(catches); exp(fin); b.close()
+      case Throw(expr)                  => open(THROW, t); exp(expr); b.close()
+      case Return(expr)                 => open(RETURN, t); exp(expr); b.close()
+      case LabelDef(name, params, rhs)  => open(LABELDEF, t, name); exps(params); exp(rhs); b.close()
+      case ArrayValue(elemtpt, elems)   => open(ARRAYVALUE, t); exp(elemtpt); exps(elems); b.close()
+      case Function(vparams, body)      => open(FUNCTION, t); exps(vparams); exp(body); b.close()
+      case ApplyDynamic(qual, args)     => open(APPLYDYNAMIC, t); exp(qual); exps(args); b.close()
+      case Alternative(trees)           => open(ALTERNATIVE, t); exps(trees); b.close()
+      case Bind(name, body)             => open(BIND, t, name); exp(body); b.close()
+      case ClassDef(_, name, _, impl)   => open(CLASSDEF, t, name); exp(impl); b.close()
+      case Template(parents, self, body) =>
+        open(TEMPLATE, t); val ti = b.n - 1; b.n1(ti) = parents.length; exps(parents); exp(self)
+        if (inMember) exps(body) else table(ti, body, members = true)
+        b.close()
+      case PackageDef(pid, stats)       => open(PACKAGEDEF, t); val pi = b.n - 1; exp(pid); table(pi, stats, members = false); b.close()
+      case _ =>
+        if (t.children.isEmpty) b.leaf(OPAQUE, null, null, null, t)
+        else throw new Unsupported("tree " + t.shortClass)
+    }
+    exp(tree)
+  }
+
+  /** Null, or the first unit whose export differs from [[exportRef]]'s in any column or member table. */
+  def exportMatchesRef(): String = {
+    val a = new FlatBuf(1 << 16); val r = new FlatBuf(1 << 16)
+    def tables(b: FlatBuf): List[List[(FlatBuf, Int)]] = (0 until b.n).toList.flatMap { i =>
+      b.aux(i) match { case m: Members => List((0 until m.count).toList.map(k => (m.buf(k), m.start(k)))) case _ => Nil }
+    }
+    for (u <- units) {
+      a.n = 0; r.n = 0
+      bench.exportTree(u.body, a); exportRef(u.body, r)
+      if (a.n != r.n) return s"${u.source}: ${a.n} rows vs ${r.n}"
+      for (i <- 0 until a.n) {
+        val same = a.tag(i) == r.tag(i) && a.size(i) == r.size(i) && a.flags(i) == r.flags(i) && a.n1(i) == r.n1(i) &&
+          (a.sym(i) eq r.sym(i)) && (a.tpe(i) eq r.tpe(i)) && (a.orig(i) eq r.orig(i)) &&
+          ((a.aux(i) eq r.aux(i)) || a.aux(i).isInstanceOf[Members] && r.aux(i).isInstanceOf[Members])
+        if (!same) return s"${u.source}: row $i (tag ${a.tag(i)} vs ${r.tag(i)}) differs"
+      }
+      val ta = tables(a).map(_.map { case (b, s) => (b eq a, s) }); val tr = tables(r).map(_.map { case (b, s) => (b eq r, s) })
+      if (ta != tr) return s"${u.source}: member tables differ"
+    }
+    null
   }
 
   // Repeatability checks (FlatCleanUpCheck).
@@ -296,6 +433,17 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
   }
 }
 
+/** Where the rows are at the start of each flat phase: `bench/Jmh/runMain scala.tools.nsc.transform.FlatCensus <sources> <classpath> [phase...]`. */
+object FlatCensus {
+  def main(args: Array[String]): Unit = {
+    val phases = if (args.length > 2) args.drop(2).toList else List("lambdalift", "constructors", "flatten", "mixin", "cleanup")
+    for (p <- phases) {
+      val c = new FlatCorpus(args(0), args(1), p)
+      println(s"[flatcensus] before $p (${c.units.length} units): " + c.census())
+    }
+  }
+}
+
 /** Runs each op three times and checks that it does the same work each time: `bench/Jmh/runMain scala.tools.nsc.transform.FlatCleanUpCheck <sources> <classpath>`. */
 object FlatCleanUpCheck {
   def main(args: Array[String]): Unit = {
@@ -312,6 +460,8 @@ object FlatCleanUpCheck {
       println(s"[flatbench check] ${if (ok) "ok  " else "FAIL"} $what: results ${rs.map(_._1).mkString(" / ")}; symbols created ${rs.map(_._2).mkString(" / ")}; trees and members unchanged ${rs.map(_._3).mkString(" / ")}")
     }
     val store = new FlatBuf(1 << 16)
+    val e = c.exportMatchesRef()
+    println(s"[flatbench check] ${if (e == null) "ok  " else "FAIL"} export equals the reference exporter's in every column and member table${if (e == null) "" else ": " + e}")
     check("export (rows)")(c.exportAll())
     check("scanInPlace (members that would be redone)")(c.scanInPlace(c.bench.driver))
     check("scanNoHooks")(c.scanInPlace(c.noHooks))
