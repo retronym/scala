@@ -67,11 +67,11 @@ trait FlatPostErasure { self: PostErasure =>
   private[this] val noType: Type = NoType
 
   /**
-   * `elimErasedValueType(tp)`. A reference to a class without arguments whose prefix is a `this` type or none, the
-   * commonest type, is its own result.
+   * `elimErasedValueType(tp)`. A reference without arguments whose prefix is a `this` type, none, or again such a
+   * reference, the commonest type after erasure, is its own result.
    */
   private def elim(tp: Type): Type = tp match {
-    case tr: TypeRef if tr.args.isEmpty && { val p = tr.pre; p.isInstanceOf[ThisType] || (p eq NoPrefix) } => tp
+    case tr: TypeRef if plain(tr) => tp
     case _ if tp eq noType => tp
     case _ =>
       val c = cache.get(tp)
@@ -84,6 +84,11 @@ trait FlatPostErasure { self: PostErasure =>
       }
   }
 
+  private def plain(tr: TypeRef): Boolean = tr.args.isEmpty && (tr.pre match {
+    case p: TypeRef => plain(p)
+    case p => p.isInstanceOf[ThisType] || (p eq NoPrefix)
+  })
+
   class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
@@ -95,14 +100,14 @@ trait FlatPostErasure { self: PostErasure =>
       if (flatPosterasureOn) window.startPhase(phaseName)
       cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
       super.run()
-      cache = null; ownIn.clear(); ownStore.clear()
+      cache = null; ownIn.clear(); ownStore.clear(); scratch.clear()
       import peStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = new mutable.ListBuffer[String]
       lines += s"posterasure phase ${ms(phaseNs)}"
       if (flatPosterasureOn) {
         lines += s"flat posterasure: $flatUnits units flat ($rows rows, $retyped rows retyped, $distinct distinct types met of which $changedTypes changed), $fallbackUnits units fell back; " +
-          s"$candidates candidate applications, $matches rewrites in $rewrittenUnits units, $fallbackMembers members took the tree phase, $reexported units exported again; " +
+          s"$candidates candidate applications, $matches rewrites in $rewrittenUnits units, $fallbackMembers members took the tree phase, $reexported units compacted or exported again; " +
           s"export ${ms(exportNs)}, retyping scan ${ms(retypeNs)}, rewrites ${ms(rewriteNs)}, import ${ms(importNs)}, tree phase of fallback units ${ms(fallbackNs)}" +
           (if (flatCheckOn) s"; tree posterasure for the check ${ms(treeNs)}; $mismatches mismatches" else "")
         kinds.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  rewrite: $n x $r" }
@@ -201,27 +206,29 @@ trait FlatPostErasure { self: PostErasure =>
     retypeNs += t2 - t1
     rows += in.n
 
-    var rewritten = false
+    // Rows of the applications a rewrite matches as they are, in order; a rewrite that matches only after another is
+    // inside a member that has one of these.
+    var nh = 0
     var k = 0
-    while (k < cands.n && !rewritten) { if (matchAt(in, cands.rows(k)) != 0) rewritten = true; k += 1 }
+    while (k < cands.n) { if (matchAt(in, cands.rows(k)) != 0) { cands.rows(nh) = cands.rows(k); nh += 1 }; k += 1 }
     candidates += cands.n
+    val rewritten = nh > 0
     var result: Tree = null
     try {
       if (rewritten) {
         rewrittenUnits += 1
         val store = if (form ne null) form.store else ownStore
         val mini = new PostErasureMini(unit)
-        val driver = new Driver(mini)
-        driver.fallback = mini
-        driver.scanUnit(in, 0, store)
+        new Redo(in, cands.rows, nh, store, mini).structural(in, 0)
         matches += mini.rewrites
         val t3 = System.nanoTime
         rewriteNs += t3 - t2
-        unit.body = flatTrees.importTree(in, 0)
         if (form ne null) {
           // Lambdalift reads the form as a fresh export of posterasure's result.
-          form = window.formOf(unit); reexported += 1
-        }
+          if (reexport) { unit.body = flatTrees.importTree(in, 0); form = window.formOf(unit) }
+          else { form = compacted(form); unit.body = form.buf.orig(0).asInstanceOf[Tree] }
+          reexported += 1
+        } else unit.body = flatTrees.importTree(in, 0)
         importNs += System.nanoTime - t3
       } else rewriteNs += System.nanoTime - t2
       val t4 = System.nanoTime
@@ -247,6 +254,110 @@ trait FlatPostErasure { self: PostErasure =>
       if (d != null) { mismatches += 1; reporter.error(NoPosition, s"flat posterasure mismatch in ${unit.source}: $d") }
     }
     if (result ne null) unit.body = result
+  }
+
+  /** Measurement only: the system property `scalac.flat.pe.reexport` exports a unit with a rewrite again, rather than compacting its form. */
+  private[this] val reexport = java.lang.Boolean.getBoolean("scalac.flat.pe.reexport")
+
+  /**
+   * The form `f` after a rewrite, as a fresh export of its result: the chunks the rewrite changed take their imported
+   * trees, as do the classes and packages around them, and the rows are copied in pre-order into one buffer with new
+   * member tables.
+   */
+  private def compacted(f: UnitForm): UnitForm = {
+    refresh(f.buf, 0)
+    val out = new FlatBuf(f.buf.n + f.store.n / 2 + 16)
+    copyStructural(f.buf, 0, out)
+    val g = new UnitForm(out, f.store)
+    f.store.clear()
+    g.fromStart = f.fromStart; g.classesInMembers = f.classesInMembers
+    g
+  }
+
+  private def stale(b: FlatBuf, i: Int): Boolean = (b.flags(i) & FlatBuf.DIRTY) != 0 || !b.orig(i).isInstanceOf[Tree]
+
+  /** Adopts the changed chunks of the package or class at row `i` of `b`, then the package or class if any changed. */
+  private def refresh(b: FlatBuf, i: Int): Boolean = {
+    val m = Members.of(b, i)
+    var changed = m.changed
+    var k = 0
+    while (k < m.count) {
+      val mb = m.buf(k); val s = m.start(k)
+      if (Driver.isStructural(mb, s)) { if (refresh(mb, s)) changed = true }
+      else if (stale(mb, s)) { flatTrees.adoptTree(mb, s); changed = true }
+      k += 1
+    }
+    if (changed) {
+      val t = flatTrees.importTree(b, i)
+      b.orig(i) = t; b.flags(i) = (b.flags(i) & ~FlatBuf.DIRTY).toByte
+      t match {
+        case cd: ClassDef => b.orig(i + 1) = cd.impl; b.flags(i + 1) = (b.flags(i + 1) & ~FlatBuf.DIRTY).toByte
+        case _ =>
+      }
+    }
+    changed
+  }
+
+  /** Appends the package or class with a member table at row `i` of `b` to `out`, members in table order, with new tables. */
+  private def copyStructural(b: FlatBuf, i: Int, out: FlatBuf): Unit = {
+    val at = out.n
+    val m = Members.of(b, i)
+    val nm = new Members(math.max(m.count, 1))
+    if (b.tag(i) == PACKAGEDEF) {
+      out.row(b, i); out.aux(at) = nm
+      out.copySubtree(b, i + 1)
+    } else {
+      out.row(b, i); out.row(b, i + 1); out.aux(at + 1) = nm
+      // The parents and the self definition.
+      var c = i + 2; var n = b.n1(i + 1) + 1
+      while (n > 0) { out.copySubtree(b, c); c += b.size(c); n -= 1 }
+    }
+    var k = 0
+    while (k < m.count) {
+      val mb = m.buf(k); val s = m.start(k)
+      nm.init(out, out.n)
+      if (Driver.isStructural(mb, s)) copyStructural(mb, s, out) else out.copySubtree(mb, s)
+      k += 1
+    }
+    if (b.tag(i) == CLASSDEF) out.size(at + 1) = out.n - at - 1
+    out.size(at) = out.n - at
+  }
+
+  private[this] val scratch = new FlatBuf(1 << 10)
+
+  /**
+   * Redoes the members of a fresh export `in` that hold one of the `n` rows in `hits`, in ascending order, through the
+   * mini-phase's copying walk, and puts the result in `store`.
+   */
+  private final class Redo(in: FlatBuf, hits: Array[Int], n: Int, store: FlatBuf, mini: PostErasureMini) {
+    private[this] var h = 0
+    def structural(b: FlatBuf, i: Int): Unit = {
+      val owner = { val s = b.sym(i).asInstanceOf[Symbol]; if (b.tag(i) == PACKAGEDEF) s.moduleClass else s }
+      val m = Members.of(b, i)
+      var k = 0
+      while (k < m.count && h < n) {
+        val mb = m.buf(k); val s = m.start(k); val e = s + mb.size(s)
+        if (mb ne in) throw new IllegalStateException("not a fresh export")
+        while (h < n && hits(h) < s) h += 1
+        if (h < n && hits(h) < e) {
+          if (Driver.isStructural(mb, s)) structural(mb, s)
+          else {
+            member(m, k, mb, s, e, owner)
+            while (h < n && hits(h) < e) h += 1
+          }
+        }
+        k += 1
+      }
+    }
+    private def member(m: Members, k: Int, b: FlatBuf, s: Int, e: Int, owner: Symbol): Unit =
+      try {
+        scratch.reset()
+        mini.driver.run(b, s, e, scratch)
+        if (scratch.size(0) != scratch.n) throw new IllegalStateException("a member became " + scratch.n + " rows in more than one subtree")
+        val at = store.n
+        store.copy(scratch, 0, scratch.n)
+        m.set(k, store, at)
+      } catch { case u: Unsupported => mini.fallback(m, k, store, owner, u) }
   }
 
   /** Rows of applications that a rewrite may match. */
@@ -354,22 +465,12 @@ trait FlatPostErasure { self: PostErasure =>
    * The rewrites, at each application. A comparison of boxes, which the tree phase types with the typer, sends the
    * member to the tree phase.
    */
-  private final class PostErasureMini(unit: CompilationUnit) extends MiniPhase with Driver.Fallback {
-    onEnter(PACKAGEDEF, CLASSDEF)
-    onLeave(APPLY, PACKAGEDEF, CLASSDEF)
+  private final class PostErasureMini(unit: CompilationUnit) extends MiniPhase {
+    onLeave(APPLY)
     var rewrites = 0
-    private[this] var owners = new Array[Symbol](8)
-    private[this] var depth = 0
+    val driver = new Driver(this)
 
-    // The owners of the members, for a member that takes the tree phase: packages and classes with a member table.
-    override def enter(in: FlatBuf, i: Int): Unit = if (Driver.isStructural(in, i)) {
-      val s = in.sym(i).asInstanceOf[Symbol]
-      if (depth == owners.length) owners = java.util.Arrays.copyOf(owners, depth * 2)
-      owners(depth) = if (in.tag(i) == PACKAGEDEF) s.moduleClass else s; depth += 1
-    }
-
-    override def leave(o: FlatBuf, i: Int): Unit = (o.tag(i): @annotation.switch) match {
-      case APPLY =>
+    override def leave(o: FlatBuf, i: Int): Unit =
         matchAt(o, i) match {
           case 0 =>
           case CAST =>
@@ -380,24 +481,20 @@ trait FlatPostErasure { self: PostErasure =>
             val s = o.detach(i); o.copySubtree(s, v); count("unbox of a box")
           case _ => throw new Unsupported("comparison of boxes")
         }
-      case _ => if (Driver.isStructural(o, i)) depth -= 1
-    }
 
     private def count(kind: String): Unit = { rewrites += 1; peStats.kinds(kind) += 1 }
 
-    def member(m: Members, k: Int, store: FlatBuf, t: Throwable): Int = t match {
-      case u: Unsupported =>
-        val b = m.buf(k); val s = m.start(k)
-        val orig = b.orig(s) match { case t: Tree if (b.flags(s) & FlatBuf.DIRTY) == 0 => t case _ => return -1 }
-        val tr = new PostErasureTransformer(unit)
-        val r = tr.atOwner(owners(depth - 1))(tr.transform(orig))
-        val at = store.n
-        flatTrees.exportTree(r, store)
-        m.set(k, store, at)
-        peStats.fallbackMembers += 1; peStats.reasons("member: " + u.reason) += 1
-        rewrites += 1; peStats.kinds(u.reason) += 1
-        k
-      case _ => -1
+    /** Member `k` of `m`, owned by `owner`, takes the tree phase: its tree is transformed and exported into `store`. */
+    def fallback(m: Members, k: Int, store: FlatBuf, owner: Symbol, u: Unsupported): Unit = {
+      val b = m.buf(k); val s = m.start(k)
+      val orig = b.orig(s).asInstanceOf[Tree]
+      val tr = new PostErasureTransformer(unit)
+      val r = tr.atOwner(owner)(tr.transform(orig))
+      val at = store.n
+      flatTrees.exportTree(r, store)
+      m.set(k, store, at)
+      peStats.fallbackMembers += 1; peStats.reasons("member: " + u.reason) += 1
+      rewrites += 1; peStats.kinds(u.reason) += 1
     }
   }
 }
