@@ -52,3 +52,37 @@ case class VirtualDirectoryClassPath(dir: VirtualDirectory) extends ClassPath wi
   protected def isMatchingFile(f: AbstractFile, siblingExists: String => Boolean): Boolean =
     f.isClass && !(f.hasExtension("class") && siblingExists(classNameToTasty(f.name)))
 }
+
+/** The sources under a directory that is not on disk, such as the contents of a JAR held in memory. */
+private[nsc] final class VirtualDirectorySourcePath(val dir: VirtualDirectory) extends ClassPath with DirectoryLookup[SourceFileEntryImpl] with NoClassPaths {
+  type F = AbstractFile
+
+  protected def emptyFiles: Array[AbstractFile] = Array.empty
+  protected def getSubDir(packageDirName: String): Option[AbstractFile] =
+    Option(AbstractFileClassLoader.lookupPath(dir)(packageDirName.split('/').toIndexedSeq, directory = true))
+  protected def listChildren(dir: AbstractFile, filter: Option[AbstractFile => Boolean] = None): Array[F] = filter match {
+    case Some(f) => dir.iterator.filter(f).toArray
+    case _ => dir.toArray
+  }
+  protected def hasChild(dir: AbstractFile, name: String): Boolean = dir.lookupName(name, directory = false) != null
+
+  protected def getName(f: AbstractFile): String = f.name
+  protected def toAbstractFile(f: AbstractFile): AbstractFile = f
+  protected def isPackage(f: AbstractFile): Boolean = f.isPackage
+
+  def asURLs: Seq[URL] = Nil
+  def asClassPathStrings: Seq[String] = Seq(dir.path)
+  def asSourcePathString: String = asClassPathString
+
+  override def findClass(className: String): Option[ClassRepresentation] = {
+    val relativePath = FileUtils.dirPath(className)
+    Iterator("scala", "java")
+      .map(ext => AbstractFileClassLoader.lookupPath(dir)(s"$relativePath.$ext".split('/').toIndexedSeq, directory = false))
+      .collectFirst { case file if file != null => SourceFileEntryImpl(file) }
+  }
+
+  private[nsc] def sources(inPackage: PackageName): Seq[SourceFileEntry] = files(inPackage)
+
+  protected def createFileEntry(file: AbstractFile): SourceFileEntryImpl = SourceFileEntryImpl(file)
+  protected def isMatchingFile(f: AbstractFile, siblingExists: String => Boolean): Boolean = f.isScalaOrJavaSource
+}

@@ -13,7 +13,7 @@
 package scala.tools.nsc.classpath
 
 import scala.reflect.io.{AbstractFile, VirtualDirectory}
-import scala.tools.nsc.{CloseableRegistry, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, Settings}
 import FileUtils.AbstractFileOps
 import scala.tools.nsc.util.ClassPath, ClassPath.{expandDir, expandPath}
 
@@ -63,7 +63,15 @@ class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry 
       }
     } yield newClassPath(dir)
 
-  private def createSourcePath(file: AbstractFile): ClassPath =
+  private def createSourcePath(file: AbstractFile): ClassPath = file match {
+    case archive: InMemoryArchive =>
+      def load() = new ClassPathFactory.InMemoryClassPath(new VirtualDirectorySourcePath(archive.load(None)))
+      if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
+      else closeableRegistry.acquire(CacheManager.SourcepathJar, CacheKey("in-memory"), archive.inputFile :: Nil)(load()).classPath
+    case _ => createSourcePathOnDisk(file)
+  }
+
+  private def createSourcePathOnDisk(file: AbstractFile): ClassPath =
     if (file.isJarOrZip)
       ZipAndJarSourcePathFactory.create(file, settings, closeableRegistry)
     else if (file.isDirectory)
@@ -73,8 +81,22 @@ class ClassPathFactory(settings: Settings, closeableRegistry: CloseableRegistry 
 }
 
 object ClassPathFactory {
+  // The classes of a JAR held in memory, as a value that a `CacheManager` can hold. There is nothing to close.
+  private final class InMemoryClassPath(val classPath: ClassPath) extends AutoCloseable {
+    def close(): Unit = ()
+  }
+
   def newClassPath(file: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry = new CloseableRegistry): ClassPath = file match {
     case vd: VirtualDirectory => VirtualDirectoryClassPath(vd)
+    case archive: InMemoryArchive =>
+      val release = settings.releaseValue
+      def load() = new InMemoryClassPath(new VirtualDirectoryClassPath(archive.load(release)) {
+        // For the macro class loader, which reads the class path by its URLs.
+        override def asURLs: Seq[java.net.URL] = Seq(archive.classLoaderURL)
+      })
+      if (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) load().classPath
+      // Keyed apart from a JAR on disk, whose value is of another class.
+      else closeableRegistry.acquire(CacheManager.ClasspathJar, CacheKey(("in-memory", release)), archive.inputFile :: Nil)(load()).classPath
     case _ =>
       if (file.isJarOrZip)
         ZipAndJarClassPathFactory.create(file, settings, closeableRegistry)

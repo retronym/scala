@@ -1795,7 +1795,12 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
 
   def createJavadoc    = false
 
-  final lazy val closeableRegistry: CloseableRegistry = new CloseableRegistry
+  /** Decides the lifetime and sharing of the classpath entries and class loaders that can outlive this compiler.
+   *  To be overridden by a build tool that manages them itself.
+   */
+  def cacheManager: CacheManager = DefaultCacheManager.global
+
+  final lazy val closeableRegistry: CloseableRegistry = new CloseableRegistry(cacheManager)
 
   def close(): Unit = {
     perRunCaches.clearAll()

@@ -14,16 +14,11 @@ package scala.tools.nsc.classpath
 
 import java.io.{Closeable, File}
 import java.net.URL
-import java.nio.file.Files
-import java.nio.file.attribute.{BasicFileAttributes, FileTime}
-import java.util.{Timer, TimerTask}
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.reflect.io.{AbstractFile, FileZipArchive, ManifestResources}
 import scala.tools.nsc.util.{ClassPath, ClassRepresentation}
-import scala.tools.nsc.{CloseableRegistry, Settings}
+import scala.tools.nsc.{CacheManager, CloseableRegistry, DiskFile, FileProviderPathFactory, Settings}
 import FileUtils._
 import scala.tools.nsc.io.Jar
 
@@ -33,23 +28,28 @@ import scala.tools.nsc.io.Jar
  * when there are a lot of projects having a lot of common dependencies.
  */
 sealed trait ZipAndJarFileLookupFactory {
-  case class ZipSettings(releaseValue: Option[String])
-  private val cache = new FileBasedCache[ZipSettings, ClassPath with Closeable]
+  /** The `CacheManager` kind of the entries this factory creates. */
+  protected def kind: String
 
   def create(zipFile: AbstractFile, settings: Settings, closeableRegistry: CloseableRegistry): ClassPath = {
     val disabled = (settings.YdisableFlatCpCaching.value && !settings.YforceFlatCpCaching.value) || zipFile.file == null
-    val zipSettings = ZipSettings(settings.releaseValue)
-    cache.checkCacheability(zipFile.toURL :: Nil, checkStamps = true, disableCache = disabled) match {
-      case Left(_) =>
-        val result: ClassPath with Closeable = createForZipFile(zipFile, zipSettings)
-        closeableRegistry.registerCloseable(result)
-        result
-      case Right(paths) =>
-        cache.getOrCreate(zipSettings, paths, () => createForZipFile(zipFile, zipSettings), closeableRegistry, checkStamps = true)
+    val release = settings.releaseValue
+    if (disabled || !Jar.isJarOrZip(zipFile.file)) {
+      // Includes a JAR without a file, which `ClassPathFactory` handles unless it is a `ManifestResources`.
+      val result = createForZipFile(zipFile, release)
+      closeableRegistry.registerCloseable(result)
+      result
+    } else
+    {
+      val input = settings.pathFactory match {
+        case files: FileProviderPathFactory => files.inputFile(zipFile.file.toPath)
+        case _                              => new DiskFile(zipFile.file.toPath)
+      }
+      closeableRegistry.acquire[ClassPath with Closeable](kind, CacheKey(release), input :: Nil)(createForZipFile(zipFile, release))
     }
   }
 
-  protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable
+  protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable
 }
 
 /**
@@ -57,6 +57,8 @@ sealed trait ZipAndJarFileLookupFactory {
  * It should be the only way of creating them as it provides caching.
  */
 object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
+  protected def kind: String = CacheManager.ClasspathJar
+
   private case class ZipArchiveClassPath(zipFile: File, override val release: Option[String])
     extends ZipArchiveFileLookup[ClassFileEntryImpl]
     with NoSourcePaths {
@@ -157,9 +159,9 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
     case class PackageInfo(packageName: String, subpackages: List[AbstractFile])
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable =
+  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable =
     if (zipFile.file == null) createWithoutUnderlyingFile(zipFile)
-    else ZipArchiveClassPath(zipFile.file, zipSettings.releaseValue)
+    else ZipArchiveClassPath(zipFile.file, release)
 
   private def createWithoutUnderlyingFile(zipFile: AbstractFile) = zipFile match {
     case manifestRes: ManifestResources =>
@@ -175,6 +177,8 @@ object ZipAndJarClassPathFactory extends ZipAndJarFileLookupFactory {
  * It should be the only way of creating them as it provides caching.
  */
 object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
+  protected def kind: String = CacheManager.SourcepathJar
+
   private case class ZipArchiveSourcePath(zipFile: File)
     extends ZipArchiveFileLookup[SourceFileEntryImpl]
     with NoClassPaths {
@@ -188,144 +192,13 @@ object ZipAndJarSourcePathFactory extends ZipAndJarFileLookupFactory {
     override protected def isRequiredFileType(file: AbstractFile, siblingExists: String => Boolean): Boolean = file.isScalaOrJavaSource
   }
 
-  override protected def createForZipFile(zipFile: AbstractFile, zipSettings: ZipSettings): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
+  override protected def createForZipFile(zipFile: AbstractFile, release: Option[String]): ClassPath with Closeable = ZipArchiveSourcePath(zipFile.file)
 }
 
-final class FileBasedCache[K, T] {
-  import java.nio.file.Path
-  private val NoFileKey = new Object
-
-  private case class Stamp(lastModified: FileTime, size: Long, fileKey: Object)
-  private case class Entry(k: K, stamps: Seq[Stamp], t: T) {
-    val referenceCount: AtomicInteger = new AtomicInteger(1)
-    var timerTask: TimerTask = null
-    def cancelTimer(): Unit =
-      timerTask match {
-        case null =>
-        case task => task.cancel()
-      }
-  }
-  private val cache = collection.mutable.Map.empty[(K, Seq[Path]), Entry]
-
-  private def referenceCountDecrementer(e: Entry, key: (K, Seq[Path])): Closeable = {
-    // Cancel the deferred close timer (if any) that was started when the reference count
-    // last dropped to zero.
-    e.cancelTimer()
-
-    new Closeable {
-      val closed = new AtomicBoolean(false)
-      override def close(): Unit = {
-        if (closed.compareAndSet(false, true)) {
-          val count = e.referenceCount.decrementAndGet()
-          if (count == 0) {
-            e.t match {
-              case cl: Closeable =>
-                FileBasedCache.timer match {
-                  case Some(timer) =>
-                    val task = new TimerTask {
-                      override def run(): Unit = {
-                        cache.synchronized {
-                          if (e.referenceCount.compareAndSet(0, -1)) {
-                            cache.subtractOne(key)
-                            cl.close()
-                          }
-                        }
-                      }
-                    }
-                    e.timerTask = task
-                    timer.schedule(task, FileBasedCache.deferCloseMs.toLong)
-                  case None =>
-                    cl.close()
-                }
-              case _ =>
-            }
-          }
-        }
-      }
-    }
-  }
-
-  def checkCacheability(urls: Seq[URL], checkStamps: Boolean, disableCache: Boolean): Either[String, Seq[java.nio.file.Path]] = {
-    import scala.reflect.io.{AbstractFile, Path}
-    lazy val urlsAndFiles = urls.filterNot(_.getProtocol == "jrt").map(u => u -> AbstractFile.getURL(u))
-    lazy val paths = urlsAndFiles.map(t => Path(t._2.file).jfile.toPath)
-    if (disableCache) Left("caching is disabled due to a policy setting")
-    else if (!checkStamps) Right(paths)
-    else {
-      val nonJarZips = urlsAndFiles.filter { case (_, file) => file == null || !Jar.isJarOrZip(file.file) }
-      if (nonJarZips.nonEmpty) Left(s"caching is disabled because of the following classpath elements: ${nonJarZips.map(_._1).mkString(", ")}.")
-      else Right(paths)
-    }
-  }
-
-  def getOrCreate(k: K, paths: Seq[Path], create: () => T, closeableRegistry: CloseableRegistry, checkStamps: Boolean): T = cache.synchronized {
-    val stamps = if (!checkStamps) Nil else paths.map { path =>
-      try {
-      val attrs = Files.readAttributes(path, classOf[BasicFileAttributes])
-      val lastModified = attrs.lastModifiedTime()
-      // only null on some platforms, but that's okay, we just use the last modified timestamp as our stamp
-      val fileKey = attrs.fileKey()
-      Stamp(lastModified, attrs.size(), if (fileKey == null) NoFileKey else fileKey)
-      } catch {
-        case _: java.nio.file.NoSuchFileException =>
-          // Dummy stamp for (currently) non-existent file.
-          Stamp(FileTime.fromMillis(0), -1, new Object)
-      }
-    }
-    val key = (k, paths)
-
-    cache.get(key) match {
-      case Some(e@Entry(k1, cachedStamps, cached)) =>
-        if (!checkStamps || cachedStamps == stamps) {
-          // Cache hit
-          val count = e.referenceCount.incrementAndGet()
-          assert(count > 0, (stamps, count))
-          closeableRegistry.registerCloseable(referenceCountDecrementer(e, (k1, paths)))
-          cached
-        } else {
-          // Cache miss: we found an entry but the underlying files have been modified
-          cached match {
-            case c: Closeable =>
-              if (e.referenceCount.get() == 0) {
-                c.close()
-              } else {
-                // TODO: What do do here? Maybe add to a list of closeables polled by a cleanup thread?
-              }
-            case x => throw new MatchError(x)
-          }
-          val value = create()
-          val entry = Entry(k, stamps, value)
-          cache.update(key, entry)
-          closeableRegistry.registerCloseable(referenceCountDecrementer(entry, key))
-          value
-        }
-      case _ =>
-        // Cache miss
-        val value = create()
-        val entry = Entry(k, stamps, value)
-        cache.update(key, entry)
-        closeableRegistry.registerCloseable(referenceCountDecrementer(entry, key))
-        value
-    }
-  }
-
-  def clear(): Unit = cache.synchronized {
-    // TODO support closing
-    // cache.valuesIterator.foreach(_.close())
-    cache.clear()
-  }
-}
-
-object FileBasedCache {
-  // The tension here is that too long a delay could lead to an error (on Windows) with an inability
-  // to overwrite the JAR. To short a delay and the entry could be evicted before a subsequent
-  // sub-project compilation is able to get a cache hit. A more comprehensive solution would be to
-  // involve build tools in the policy: they could close entries with refcount of zero when that
-  // entry's JAR is about to be overwritten.
-  private val deferCloseMs = Integer.getInteger("scalac.filebasedcache.defer.close.ms", 1000)
-  private val timer: Option[Timer] = {
-    if (deferCloseMs > 0)
-      Some(new java.util.Timer(true))
-    else None
-  }
-}
+/** The compiler's part of a cache key. As a class of this compiler, it never equals a key made
+ *  by another version of the compiler that shares the `CacheManager`.
+ *
+ *  @param discriminator What distinguishes values derived from the same input files, such as the
+ *                       `-release` that selects the entries seen in a multi-release JAR.
+ */
+private[nsc] final case class CacheKey(discriminator: Any)
