@@ -36,6 +36,10 @@ public final class FlatBuf {
   /** Counts rebuilds, so a driver can tell whether a subtree changed. */
   public int edits;
 
+  /** While set, `detach` throws {@link #NEEDS_COPY}: the buffer is being scanned in place. */
+  public boolean frozen;
+  public static final RuntimeException NEEDS_COPY = new RuntimeException("flat buffer needs a copy", null, false, false) {};
+
   private int[] open = new int[64];
   private int depth;
   private FlatBuf scratch;
@@ -108,6 +112,7 @@ public final class FlatBuf {
    * of the subtree is row `k - i` of the result. The caller then appends the replacement.
    */
   public FlatBuf detach(int i) {
+    if (frozen) throw NEEDS_COPY;
     if (scratch == null) scratch = new FlatBuf(Math.max(64, n - i));
     FlatBuf s = scratch;
     s.n = 0;

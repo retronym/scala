@@ -45,6 +45,31 @@ public final class Driver {
     while (sp > 0) close(out, --sp);
   }
 
+  /**
+   * Calls the hooks over `in` without copying it, for input that most often needs no change. The first hook that
+   * replaces a node gets {@link FlatBuf#NEEDS_COPY} from `detach`; the caller then starts again with `run`.
+   */
+  public void scan(FlatBuf in) {
+    final int n = in.n;
+    final byte[] tag = in.tag;
+    final int[] size = in.size;
+    int sp = 0;
+    in.frozen = true;
+    try {
+      for (int i = 0; i < n; i++) {
+        while (sp > 0 && endAt[sp - 1] == i) { int o = outAt[--sp]; for (MiniPhase p : phases) if (p.leaves[tag[o]]) p.leave(in, o); }
+        byte t = tag[i];
+        if (enters[t]) for (MiniPhase p : phases) if (p.enters[t]) p.enter(in, i);
+        if (leaves[t]) {
+          if (sp == outAt.length) { outAt = Arrays.copyOf(outAt, sp * 2); endAt = Arrays.copyOf(endAt, sp * 2); editsAt = Arrays.copyOf(editsAt, sp * 2); }
+          outAt[sp] = i; endAt[sp] = i + size[i];
+          sp++;
+        }
+      }
+      while (sp > 0) { int o = outAt[--sp]; for (MiniPhase p : phases) if (p.leaves[tag[o]]) p.leave(in, o); }
+    } finally { in.frozen = false; }
+  }
+
   private void close(FlatBuf out, int sp) {
     int o = outAt[sp];
     out.size[o] = out.n - o;

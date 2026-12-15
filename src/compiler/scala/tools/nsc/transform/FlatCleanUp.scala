@@ -28,9 +28,9 @@ trait FlatCleanUp { self: CleanUp =>
   private[this] val out = new FlatBuf(1 << 14)
 
   private object flatStats {
-    var flatUnits, fallbackUnits, mismatches, rewrites = 0
+    var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites = 0
     var flatRows, fallbackRows = 0L
-    var exportNs, scanNs, importNs, treeNs = 0L
+    var exportNs, scanNs, importNs, treeNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
   }
 
@@ -42,12 +42,17 @@ trait FlatCleanUp { self: CleanUp =>
   }
 
   class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
-    override def apply(unit: CompilationUnit): Unit = flatApply(unit)
+    override def apply(unit: CompilationUnit): Unit = {
+      val t0 = System.nanoTime
+      if (settings.YflatCleanup.value) flatApply(unit) else newTransformer(unit).transformUnit(unit)
+      flatStats.phaseNs += System.nanoTime - t0
+    }
     override def run(): Unit = {
       super.run()
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"flat cleanup: $flatUnits units ($flatRows rows, $rewrites rewrites) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+      reporter.echo(s"cleanup phase ${ms(phaseNs)}")
+      if (settings.YflatCleanup.value) reporter.echo(s"flat cleanup: $flatUnits units ($flatRows rows, $rewrites rewrites, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"export ${ms(exportNs)}, scan ${ms(scanNs)}, import ${ms(importNs)}" +
         (if (settings.YflatCheck.value) s"; tree cleanup of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
@@ -61,12 +66,20 @@ trait FlatCleanUp { self: CleanUp =>
     try {
       flatTrees.exportTree(unit.body, in)
       val t1 = System.nanoTime
-      val mini = new CleanUpMini(unit)
-      new Driver(mini).run(in, out)
-      val t2 = System.nanoTime
-      val result = flatTrees.importTree(out, 0)
-      val t3 = System.nanoTime
-      exportNs += t1 - t0; scanNs += t2 - t1; importNs += t3 - t2
+      // Most units need no rewrite: scan in place first, and copy only when a hook replaces a node.
+      val result =
+        try { new Driver(new CleanUpMini(unit)).scan(in); scanNs += System.nanoTime - t1; sharedUnits += 1; unit.body }
+        catch {
+          case FlatBuf.NEEDS_COPY =>
+            val t2 = System.nanoTime
+            new Driver(new CleanUpMini(unit)).run(in, out)
+            val t2b = System.nanoTime
+            scanNs += t2b - t1
+            val r = flatTrees.importTree(out, 0)
+            importNs += System.nanoTime - t2b
+            r
+        }
+      exportNs += t1 - t0
       flatUnits += 1; flatRows += in.n; rewrites += out.edits
       if (settings.YflatCheck.value) {
         val t4 = System.nanoTime
@@ -90,6 +103,9 @@ trait FlatCleanUp { self: CleanUp =>
     private[this] val rd = currentRun.runDefinitions
     private[this] val mainClass = settings.mainClass.valueSetByUser.map(_.toString)
     private[this] val arrayModuleClass = ArrayModule.moduleClass
+    // Member lookups in Definitions, made once here: the guards below run for every Apply.
+    private[this] val genericArrayApply = ArrayModule_genericApply
+    private[this] val symbolApply = Symbol_apply
 
     // What `enter` decided for each open Apply: the length of the List literal to rewrite, or -1.
     private[this] var marks = new Array[Int](64)
@@ -185,14 +201,14 @@ trait FlatCleanUp { self: CleanUp =>
         o.leaf(FRESH, NilModule, null, nilRef, null)
 
       // The cases below need new symbols or scalac's tree helpers: the unit takes the tree cleanup.
-      case FApply(fun @ FSelect(_), _) if sym(fun) eq ArrayModule_genericApply =>
+      case FApply(fun @ FSelect(_), _) if sym(fun) eq genericArrayApply =>
         throw new Unsupported("generic Array.apply")
       case FApply(fun @ FSelect(_), Args2(_, nil)) if (sym(nil) eq NilModule) && (sym(fun).owner eq arrayModuleClass) =>
         throw new Unsupported("Array(elem, Nil)")
       case FApply(sel @ FSelect(FApply(box @ FSelect(_), _)), Args0())
       if rd.PreDef_primitives2Primitives.contains(sym(box)) || ((sel.name == nme.hashCode_ || sel.name == nme.toString_) && rd.isBox(sym(box))) =>
         throw new Unsupported("method on a boxed primitive")
-      case FApply(fun, _) if sym(fun) eq Symbol_apply =>
+      case FApply(fun, _) if sym(fun) eq symbolApply =>
         throw new Unsupported("Symbol literal")
       case _ =>
     }
