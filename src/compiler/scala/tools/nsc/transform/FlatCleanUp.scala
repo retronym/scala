@@ -25,10 +25,13 @@ trait FlatCleanUp { self: CleanUp =>
   private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
 
   private[this] val in = new FlatBuf(1 << 14)
-  private[this] val out = new FlatBuf(1 << 14)
+  /** Chunks of the members a hook rewrote, for the current unit. */
+  private[this] val store = new FlatBuf(1 << 12)
+  private[this] var mini: CleanUpMini = null
+  private[this] var driver: Driver = null
 
   private object flatStats {
-    var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites = 0
+    var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites, copiedMembers = 0
     var flatRows, fallbackRows = 0L
     var exportNs, scanNs, copyNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     var copiedRows = 0L
@@ -53,12 +56,14 @@ trait FlatCleanUp { self: CleanUp =>
       flatStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
+      if (settings.YflatCleanup.value) { mini = new CleanUpMini; driver = new Driver(mini) }
       super.run()
       import flatStats._
+      mini = null; driver = null
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"cleanup phase ${ms(phaseNs)}")
       if (settings.YflatCleanup.value) reporter.echo(s"flat cleanup: $flatUnits units ($flatRows rows, $rewrites rewrites, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
-        s"export ${ms(exportNs)}, scan in place ${ms(scanNs)}, copying scan of $copiedRows rows ${ms(copyNs)}, import ${ms(importNs)}, tree cleanup of fallback units ${ms(fallbackNs)}" +
+        s"export ${ms(exportNs)}, scan in place ${ms(scanNs)}, copying scan of $copiedMembers members ($copiedRows rows) ${ms(copyNs)}, import ${ms(importNs)}, tree cleanup of fallback units ${ms(fallbackNs)}" +
         (if (settings.YflatCheck.value) s"; tree cleanup of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
     }
@@ -66,27 +71,25 @@ trait FlatCleanUp { self: CleanUp =>
 
   private def flatApply(unit: CompilationUnit): Unit = {
     import flatStats._
-    in.n = 0; out.n = 0; out.edits = 0
+    in.n = 0; store.n = 0
     val t0 = System.nanoTime
     try {
       flatTrees.exportTree(unit.body, in)
+      if (!Driver.isStructural(in, 0)) throw new Unsupported("unit is not a package")
       val t1 = System.nanoTime
-      // Most units need no rewrite: scan in place first, and copy only when a hook replaces a node.
-      val result =
-        try { new Driver(new CleanUpMini(unit)).scan(in); scanNs += System.nanoTime - t1; sharedUnits += 1; unit.body }
-        catch {
-          case FlatBuf.NEEDS_COPY =>
-            val t2 = System.nanoTime
-            scanNs += t2 - t1
-            new Driver(new CleanUpMini(unit)).run(in, out)
-            val t2b = System.nanoTime
-            copyNs += t2b - t2; copiedRows += in.n
-            val r = flatTrees.importTree(out, 0)
-            importNs += System.nanoTime - t2b
-            r
-        }
       exportNs += t1 - t0
-      flatUnits += 1; flatRows += in.n; rewrites += out.edits
+      // Members are scanned in place; only a member in which a hook replaces a node is copied.
+      mini.unit = unit
+      val redoNs0 = driver.redoNs; val redoneRows0 = driver.redoneRows; val redone0 = driver.redoneMembers; val edits0 = driver.edits
+      val changed = driver.scanUnit(in, 0, store)
+      val t2 = System.nanoTime
+      val redoNs = driver.redoNs - redoNs0
+      scanNs += (t2 - t1) - redoNs; copyNs += redoNs
+      copiedRows += driver.redoneRows - redoneRows0; copiedMembers += driver.redoneMembers - redone0; rewrites += driver.edits - edits0
+      val result =
+        if (!changed) { sharedUnits += 1; unit.body }
+        else { val r = flatTrees.importTree(in, 0); importNs += System.nanoTime - t2; r }
+      flatUnits += 1; flatRows += in.n
       if (settings.YflatCheck.value) {
         val t4 = System.nanoTime
         val expected = newTransformer(unit).transform(unit.body)
@@ -104,7 +107,8 @@ trait FlatCleanUp { self: CleanUp =>
     }
   }
 
-  private final class CleanUpMini(unit: CompilationUnit) extends MiniPhase {
+  private final class CleanUpMini extends MiniPhase {
+    var unit: CompilationUnit = null
     onEnter(APPLY)
     onLeave(APPLY, CLASSDEF, APPLYDYNAMIC, LITERAL, MATCH)
 
@@ -141,6 +145,8 @@ trait FlatCleanUp { self: CleanUp =>
         }
       case _ => -1
     }
+
+    override def startMember(): Unit = { depth = 0; listLimit = 8; inner = -1 }
 
     override def enter(in: FlatBuf, i: Int): Unit = {
       implicit val b: FlatBuf = in

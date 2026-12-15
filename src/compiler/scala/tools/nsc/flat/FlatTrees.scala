@@ -25,8 +25,13 @@ abstract class FlatTrees {
   val global: Global
   import global._
 
-  /** Appends `tree` to `b`. Each row keeps the tree it came from, so unchanged subtrees import as the same objects. */
+  /**
+   * Appends `tree` to `b`. Each row keeps the tree it came from, so unchanged subtrees import as the same objects.
+   * A template outside any member gets a [[Members]] table with one chunk per statement; the chunks start as the
+   * statements' rows in `b`.
+   */
   def exportTree(tree: Tree, b: FlatBuf): Unit = {
+    var inMember = false
     def open(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.open(tag, t.symbol, t.tpe, aux, t)
     def leaf(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.leaf(tag, t.symbol, t.tpe, aux, t)
     def exps(ts: List[Tree]): Unit = { var l = ts; while (!l.isEmpty) { exp(l.head); l = l.tail } }
@@ -62,7 +67,19 @@ abstract class FlatTrees {
       case Bind(name, body)             => open(BIND, t, name); exp(body); b.close()
       case ClassDef(_, name, _, impl)   => open(CLASSDEF, t, name); exp(impl); b.close()
       case Template(parents, self, body) =>
-        open(TEMPLATE, t); b.n1(b.n - 1) = parents.length; exps(parents); exp(self); exps(body); b.close()
+        open(TEMPLATE, t); val ti = b.n - 1; b.n1(ti) = parents.length; exps(parents); exp(self)
+        if (inMember) exps(body)
+        else {
+          val m = new Members(body.length); b.aux(ti) = m
+          var l = body
+          while (!l.isEmpty) {
+            val s = l.head
+            m.init(b, b.n)
+            if (s.isInstanceOf[ClassDef]) exp(s) else { inMember = true; exp(s); inMember = false }
+            l = l.tail
+          }
+        }
+        b.close()
       case PackageDef(pid, stats)       => open(PACKAGEDEF, t); exp(pid); exps(stats); b.close()
       case _ =>
         if (t.children.isEmpty) b.leaf(OPAQUE, null, null, null, t)
@@ -73,10 +90,14 @@ abstract class FlatTrees {
 
   private[this] lazy val copier = newLazyTreeCopier
 
-  /** The tree for the subtree at row `i`. A row whose subtree is unchanged gives back the tree it was exported from. */
+  /**
+   * The tree for the subtree at row `i`. A row whose subtree is unchanged gives back the tree it was exported from.
+   * Packages and classes with a member table are always rebuilt from their tables, and are the same tree objects when
+   * no member changed.
+   */
   def importTree(b: FlatBuf, i: Int): Tree = {
     val o = b.orig(i)
-    if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree]) return o.asInstanceOf[Tree]
+    if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
     val end = i + b.size(i)
     def kids(from: Int, to: Int): List[Tree] = {
       val lb = new ListBuffer[Tree]; var c = from
@@ -140,7 +161,15 @@ abstract class FlatTrees {
         val t = o.asInstanceOf[Template]
         var c = i + 1; var k = b.n1(i); val ps = new ListBuffer[Tree]
         while (k > 0) { ps += importTree(b, c); c += b.size(c); k -= 1 }
-        copier.Template(t, ps.toList, importTree(b, c).asInstanceOf[ValDef], kids(c + b.size(c), end))
+        val self = importTree(b, c).asInstanceOf[ValDef]
+        val body = b.aux(i) match {
+          case m: Members =>
+            val lb = new ListBuffer[Tree]; var k = 0
+            while (k < m.count) { lb += importTree(m.buf(k), m.start(k)); k += 1 }
+            lb.toList
+          case _ => kids(c + b.size(c), end)
+        }
+        copier.Template(t, ps.toList, self, body)
       case PACKAGEDEF => val t = o.asInstanceOf[PackageDef]; copier.PackageDef(t, child1.asInstanceOf[RefTree], kids(after1, end))
       case _          => unsupported
     }
