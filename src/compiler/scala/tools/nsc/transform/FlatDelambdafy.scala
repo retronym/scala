@@ -97,9 +97,11 @@ trait FlatDelambdafy { self: Delambdafy =>
     def begin(): Unit = {
       dlStats.reset()
       sams.clear()
-      prepared = null; par.units = 0; par.ns = 0; par.mainThread = 0
-      if (window.flatThreads > 0) prescanInParallel(window.flatThreads)
+      prepared = if (window.flatThreads > 0) new java.util.IdentityHashMap else null
+      par.units = 0; par.ns = 0; par.mainThread = 0
     }
+    override def prepare(units: Array[Global#CompilationUnit]): Unit =
+      if (prepared ne null) prescanInParallel(units.asInstanceOf[Array[CompilationUnit]], window.flatThreads)
     def end(): Unit = {
       sams.clear()
       val parLine = if (prepared eq null) Nil else List(f"flat threads: delambdafy pre-scanned ${par.units} units on ${window.flatThreads} threads in ${par.ns / 1e6}%.2f ms; ${par.mainThread} left to the phase (an outer argument without a tree)")
@@ -126,12 +128,11 @@ trait FlatDelambdafy { self: Delambdafy =>
   private object par { var units, mainThread = 0; var ns = 0L }
 
   /**
-   * Makes the pass of every unit with a kept form here and runs its pre-scan on `n` threads, before the phase's first
-   * unit. The pre-scan reads rows and symbols and writes only its pass; one that would import a row (an outer argument
+   * Makes the pass of each of `units` with a kept form here and runs its pre-scan on `n` threads, before the phase's
+   * pass over them. The pre-scan reads rows and symbols and writes only its pass; one that would import a row (an outer argument
    * without a tree) is left to the phase, as is one that throws.
    */
-  private def prescanInParallel(n: Int): Unit = {
-    val units = currentRun.units.toArray
+  private def prescanInParallel(units: Array[CompilationUnit], n: Int): Unit = {
     val todo = mutable.ArrayBuffer.empty[(CompilationUnit, mutable.ArrayBuffer[(Members, Int)], UnitPass, Long)]
     units.foreach { u =>
       val f = window.kept(u)
@@ -149,8 +150,7 @@ trait FlatDelambdafy { self: Delambdafy =>
       catch { case e: VirtualMachineError => throw e case _: Throwable => false }
       finally pass.parallel = false
     }
-    par.ns = System.nanoTime - t0
-    prepared = new java.util.IdentityHashMap
+    par.ns += System.nanoTime - t0
     var i = 0
     while (i < todo.length) {
       if (ok(i)) { prepared.put(todo(i)._1, todo(i)._3); par.units += 1 } else par.mainThread += 1

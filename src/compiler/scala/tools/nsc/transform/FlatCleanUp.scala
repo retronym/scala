@@ -73,9 +73,11 @@ trait FlatCleanUp { self: CleanUp =>
     override def run(): Unit = window.runPhase(this)(super.run())
     def begin(): Unit = {
       if (flatCleanupOn) { mini = new CleanUpMini; driver = new Driver(mini); driver.fallback = memberFallback }
-      classified = null; par.units = 0; par.clean = 0; par.ns = 0
-      if (flatCleanupOn && window.flatThreads > 0) classifyInParallel(window.flatThreads)
+      classified = if (flatCleanupOn && window.flatThreads > 0) new java.util.IdentityHashMap else null
+      par.units = 0; par.clean = 0; par.ns = 0
     }
+    override def prepare(units: Array[Global#CompilationUnit]): Unit =
+      if (classified ne null) classifyInParallel(units.asInstanceOf[Array[CompilationUnit]], window.flatThreads)
     def end(): Unit = {
       import flatStats._
       val parLine = if (classified eq null) Nil else List(f"flat threads: cleanup classified ${par.units} units on ${window.flatThreads} threads in ${par.ns / 1e6}%.2f ms; ${par.clean} members clean, ${driver.skippedMembers} scans skipped")
@@ -101,12 +103,11 @@ trait FlatCleanUp { self: CleanUp =>
   private object par { var units, clean = 0; var ns = 0L }
 
   /**
-   * Classifies the members of every unit with a kept form on `n` threads, each with its own mini-phase and driver made
-   * here, before the phase's first unit; the scan of the phase then skips the members found clean. A unit whose
+   * Classifies the members of each of `units` with a kept form on `n` threads, each with its own mini-phase and driver
+   * made here, before the phase's pass over them; the scan of the phase then skips the members found clean. A unit whose
    * classification throws is scanned whole.
    */
-  private def classifyInParallel(n: Int): Unit = {
-    val units = currentRun.units.toArray
+  private def classifyInParallel(units: Array[CompilationUnit], n: Int): Unit = {
     val forms = units.map(window.kept)
     val idx = units.indices.filter(i => (forms(i) ne null) && !units(i).isJava).toArray
     // The definitions the hooks read, and the info of `List` at this phase, forced here rather than on a worker.
@@ -131,8 +132,7 @@ trait FlatCleanUp { self: CleanUp =>
       } finally workers.put((m, d))
       clean
     }
-    par.ns = System.nanoTime - t0
-    classified = new java.util.IdentityHashMap
+    par.ns += System.nanoTime - t0
     var i = 0
     while (i < idx.length) {
       classified.put(units(idx(i)), results(i)); par.units += 1
