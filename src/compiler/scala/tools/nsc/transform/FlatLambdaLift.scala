@@ -70,8 +70,8 @@ trait FlatLambdaLift { self: LambdaLift =>
 
   private object llStats {
     var flatUnits, mixedUnits, fallbackUnits, flatClassCount, untouchedClasses, treeClasses, mismatches, retypeBugs, writeMismatches = 0
-    var liftedClasses, retypedRows, liftedInPlace, liftedCopied, copiedMembers, methodRefs, proxyRefs, freeArgs, freeParams, unwraps, outerPaths, capturedVars, compactedMembers = 0
-    var copiedRows, rowsWritten, liftedRowsWritten, scannedRows, compactedRows = 0L
+    var liftedClasses, retypedRows, liftedInPlace, liftedCopied, copiedMembers, methodRefs, proxyRefs, freeArgs, freeParams, unwraps, outerPaths, capturedVars, compactedMembers, inPlaceMembers, liftEdited = 0
+    var copiedRows, rowsWritten, liftedRowsWritten, scannedRows, compactedRows, inPlaceRows, inPlaceWritten = 0L
     var compactNs = 0L
     var flatRows, treeRows = 0L
     var classifyNs, analysisNs, exportNs, passNs, fallbackNs, importNs, treeNs, phaseNs = 0L
@@ -79,7 +79,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; liftedClasses = 0; retypedRows = 0; liftedInPlace = 0; liftedCopied = 0; copiedMembers = 0; methodRefs = 0; proxyRefs = 0; freeArgs = 0; freeParams = 0; unwraps = 0; outerPaths = 0; capturedVars = 0; copiedRows = 0; rowsWritten = 0; liftedRowsWritten = 0; scannedRows = 0; writeMismatches = 0; mixedUnits = 0; fallbackUnits = 0; flatClassCount = 0; untouchedClasses = 0; treeClasses = 0; mismatches = 0; retypeBugs = 0
-      flatRows = 0; treeRows = 0; compactedMembers = 0; compactedRows = 0; compactNs = 0
+      flatRows = 0; treeRows = 0; compactedMembers = 0; compactedRows = 0; compactNs = 0; inPlaceMembers = 0; inPlaceRows = 0; inPlaceWritten = 0; liftEdited = 0
       classifyNs = 0; analysisNs = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
     }
@@ -105,6 +105,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     def begin(): Unit = {
       llStats.reset()
       treeAnalysis = java.lang.Boolean.getBoolean("scalac.flat.ll.treeAnalysis")
+      inPlaceMode = System.getProperty("scalac.flat.ll.inplace", "auto")
       adopt = System.getProperty("scalac.flat.ll.adopt", "none")
       window.startPhase(phaseName)
       liftedCache.clear()
@@ -116,7 +117,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = new mutable.ListBuffer[String]
       lines += s"lambdalift phase ${ms(phaseNs)}"
-      lines += (s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes, $scannedRows scanned; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written, $liftedRowsWritten of them in lifted chunks), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps, $outerPaths outer paths, $capturedVars captured variables, $compactedMembers members with reference rows compacted ($compactedRows rows); " +
+      lines += (s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes, $scannedRows scanned; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written, $liftedRowsWritten of them in lifted chunks), $inPlaceMembers rewritten in place ($inPlaceRows rows in, $inPlaceWritten rows written, $liftEdited methods lifted from them with edits), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps, $outerPaths outer paths, $capturedVars captured variables, $compactedMembers members with reference rows compacted ($compactedRows rows); " +
         s"analysis ${ms(analysisNs)}, export ${ms(exportNs)}, flat pass ${ms(passNs)} (of which classifying scan ${ms(classifyNs)}), import ${ms(importNs)} (of which compaction ${ms(compactNs)}), tree rewrite of fallback classes ${ms(fallbackNs)}" +
         (if (verifyRetype) s"; $retypeBugs untouched classes with a type lambdalift changes" else "") +
         (if (flatCheckOn) s"; tree rewrite of whole units for the check ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
@@ -129,6 +130,14 @@ trait FlatLambdaLift { self: LambdaLift =>
 
   /** The system property `scalac.flat.ll.treeAnalysis`, read per run: the analysis traverses trees before the export rather than reading rows after it. */
   private[this] var treeAnalysis = false
+
+  /**
+   * The system property `scalac.flat.ll.inplace`, read per run, for measurement: `auto` (the default) rewrites in
+   * place the members `inPlaceable` accepts when the phase's result is imported, and copies them when the window keeps
+   * the form for constructors, which would copy them again to drop their reference rows; `always` and `never`.
+   */
+  private[this] var inPlaceMode = "auto"
+  private[this] var inPlaceOn = true
 
   private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import llStats._
@@ -163,6 +172,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     val t2 = System.nanoTime
     analysisNs += t2 - t2a
 
+    inPlaceOn = inPlaceMode match { case "always" => true case "never" => false case _ => (form eq null) || window.endsAfter(ph) }
     bufs.foreach(_.reset())
     val pass = new UnitPass(lifter)
     afterOwnPhase(pass.pkg(in, 0, Nil))
@@ -567,7 +577,11 @@ trait FlatLambdaLift { self: LambdaLift =>
       private[this] val jobCaptured = mutable.ArrayBuffer.empty[Tree]
       /** The new info of each lifted method whose definition was rewritten, for references that follow it. */
       private[this] val infoNow = mutable.HashMap.empty[Symbol, Type]
-      private[this] var copied, copiedRowsJob, inPlace, liftCopied, liftedCls, retyped, mrefs, prefs, fargs, fparams, unwrapsJob, outerPaths, capturedVars = 0
+      private[this] var copied, copiedRowsJob, inPlace, liftCopied, liftedCls, retyped, mrefs, prefs, fargs, fparams, unwrapsJob, outerPaths, capturedVars, inPlace1 = 0
+      private[this] var inPlaceRows1, inPlaceWritten1 = 0L
+      private[this] var liftEdited = 0
+      /** The root of the member being rewritten in place. */
+      private[this] var root = -1
 
       def commit(): Unit = {
         sets.foreach { case (m, k, b, s) => m.set(k, b, s) }
@@ -577,6 +591,7 @@ trait FlatLambdaLift { self: LambdaLift =>
         llStats.liftedClasses += liftedCls; llStats.retypedRows += retyped
         llStats.methodRefs += mrefs; llStats.proxyRefs += prefs; llStats.freeArgs += fargs; llStats.freeParams += fparams; llStats.unwraps += unwrapsJob
         llStats.outerPaths += outerPaths; llStats.capturedVars += capturedVars
+        llStats.inPlaceMembers += inPlace1; llStats.inPlaceRows += inPlaceRows1; llStats.inPlaceWritten += inPlaceWritten1; llStats.liftEdited += liftEdited
       }
 
       private[this] var clazz: Symbol = NoSymbol
@@ -600,6 +615,15 @@ trait FlatLambdaLift { self: LambdaLift =>
           val mb = m.buf(k); val s = m.start(k)
           if (Driver.isStructural(mb, s)) { if ((need(s) & DEEP) != 0) cls(mb, s) }
           else if (verifyRetype && (need(s) & DEEP) == 0 && retypes(mb, s, s + mb.size(s))) llStats.retypeBugs += 1
+          else if ((need(s) & DEEP) != 0 && inPlaceOn && (mb eq in) && inPlaceable(mb, s)) {
+            val t = mb.tag(s)
+            val owner = if (t == VALDEF || t == DEFDEF) clazz else localDummy
+            val n0 = mb.n
+            val savedOut = out
+            out = mb; root = s
+            try ip(mb, s, owner) finally out = savedOut
+            inPlace1 += 1; inPlaceRows1 += mb.size(s); inPlaceWritten1 += mb.n - n0
+          }
           else if ((need(s) & DEEP) != 0) {
             val at = store.n
             val t = mb.tag(s)
@@ -615,6 +639,155 @@ trait FlatLambdaLift { self: LambdaLift =>
         }
         lifts.foreach { case (lb, ls) => adds += ((m, lb, ls)) }
         clazz = saved._1; lifts = saved._2; outerParamSym = saved._3
+      }
+
+      /**
+       * Whether the member at row `s` of `b` can be rewritten in place: it defines no local class, and every node it
+       * rewrites is a reference (to a method, a proxy or a captured variable), an application that gains free
+       * arguments, a local method, which is lifted where it is, or a block, which loses its local methods; each
+       * becomes a reference row to its rewrite. The definition and assignment of a captured variable are not.
+       */
+      private def inPlaceable(b: FlatBuf, s: Int): Boolean = {
+        if ((need(s) & LOCAL_CLASS) != 0) return false
+        if ((need(s) & SELF) != 0 && (b.tag(s) != DEFDEF || lifter.proxies.contains(sym(b, s)))) return false
+        val e = s + b.size(s)
+        var r = s
+        while (r < e) {
+          val t = b.tag(r)
+          if ((need(r) & SELF) != 0) { if (t != IDENT && t != APPLY && t != DEFDEF && t != BLOCK) return false }
+          else if (t == ASSIGN && (need(r) & DEEP) != 0) {
+            val lhs = b.deref(r + 1)
+            if (b.tag(lhs) == IDENT && (b.sym(lhs) match { case v: Symbol => v.isCapturedVariable case _ => false })) return false
+          }
+          r += 1
+        }
+        true
+      }
+
+      /**
+       * As `rw`, for a member `inPlaceable` accepts, whose root is `root`: a node it rewrites becomes a reference row
+       * to its rewrite, written at the end of `b`, which takes its unchanged children in place through references.
+       */
+      private def ip(b: FlatBuf, i: Int, owner: Symbol): Unit = {
+        if ((need(i) & DEEP) == 0) return
+        if (b.tag(i) == REF) { ip(b, b.deref(i), owner); return }
+        val uc = isSelfOrSuperCall(b, i)
+        val savedConstructing = constructing
+        if (uc) constructing = owner.owner :: constructing
+        val end = i + b.size(i)
+        def kids(o: Symbol): Unit = { var c = i + 1; while (c < end) { ip(b, c, o); c += b.size(c) } }
+        (b.tag(i): @annotation.switch) match {
+          case IDENT =>
+            val s = sym(b, i); val p = pos(b, i)
+            val at = b.n
+            if (s.isMethod) memberRef(s, owner, p)
+            else if (s.isCapturedVariable) capturedRef(b, i, owner, lhs = false)
+            else if (s.isLocalToBlock && !sameEnclosure(s, owner)) proxyRef(s, owner, p)
+            if (b.n > at) b.refer(root, i, at)
+          case DEFDEF => ipDefDef(b, i)
+          case BLOCK =>
+            val l = lastChild(b, i)
+            def holder(c: Int) = { val d = b.deref(c); b.tag(d) == VALDEF && isHolder(sym(b, d)) }
+            def localDef(c: Int) = { val d = b.deref(c); b.tag(d) == DEFDEF && sym(b, d).isLocalToBlock }
+            var c = i + 1; var rebuild = localDef(l)
+            while (c < l && !rebuild) { rebuild = holder(c) || localDef(c); c += b.size(c) }
+            if (!rebuild) kids(owner)
+            else {
+              // As `block`: the holders first, then the other statements, whose local methods are lifted out.
+              val stats = { val l1 = mutable.ArrayBuffer.empty[Int]; var c = i + 1; while (c < l) { l1 += c; c += b.size(c) }; l1 }
+              val holders = stats.filter(holder); val others = stats.filterNot(holder)
+              val lifted = stats.filter(localDef).toSet; val exprLifted = localDef(l)
+              holders.foreach(ip(b, _, owner)); others.foreach(ip(b, _, owner)); ip(b, l, owner)
+              val at = b.n
+              b.reopen(b, i)
+              holders.foreach(b.refLeaf(_)); others.foreach(c => if (!lifted(c)) b.refLeaf(c))
+              if (exprLifted) b.leaf(EMPTY, null, null, null, EmptyTree) else b.refLeaf(l)
+              b.close()
+              b.refer(root, i, at)
+            }
+          case APPLY =>
+            val s = sym(b, i)
+            val fvs = if (s eq null) Nil else lifter.freeArgsOrNil(s)
+            kids(owner)
+            if (fvs.nonEmpty) {
+              // The arguments are rewritten first; their rewrites build no symbols, so the order does not show.
+              val p = pos(b, i)
+              val pre = prepends(s)
+              val at = b.n
+              b.reopen(b, i)
+              val fun = i + 1
+              b.refLeaf(fun)
+              if (pre) fvs.foreach(fv => proxyRef(fv, owner, p))
+              var c = fun + b.size(fun)
+              while (c < end) { b.refLeaf(c); c += b.size(c) }
+              if (!pre) fvs.foreach(fv => proxyRef(fv, owner, p))
+              b.close()
+              b.refer(root, i, at)
+              fargs += fvs.length
+            }
+          case VALDEF | FUNCTION => kids(sym(b, i))
+          case CLASSDEF => throw new ClassFallback("member class in a block")
+          case TEMPLATE | PACKAGEDEF => throw new ClassFallback("template in a rewritten subtree")
+          case _ => kids(owner)
+        }
+        constructing = savedConstructing
+      }
+
+      /**
+       * As `defDef`, in place: a local method is lifted where it is, and a method that gains proxy parameters becomes a
+       * reference to a definition at the end of `b` that takes its other children in place.
+       */
+      private def ipDefDef(b: FlatBuf, i: Int): Unit = {
+        val s = sym(b, i)
+        val local = s.isLocalToBlock
+        val ps = lifter.proxiesOrNil(s)
+        val rhs = lastChild(b, i)
+        val unwrap = !s.isConstructor && b.tag(b.deref(rhs)) == BLOCK && liftsAllStats(b, b.deref(rhs))
+        if (local && constructing.nonEmpty) throw new ClassFallback("lifted from a constructor call")
+        if (local && (need(rhs) & DEEP) == 0 && ps.isEmpty && !unwrap && !subtreeNeeds(b, i)) {
+          lift(s, b, i)
+          inPlace += 1
+          return
+        }
+        val savedParam = outerParamSym
+        if (s.isClassConstructor && !s.owner.isPackageClass && !s.owner.outerClass.isStaticOwner) {
+          val p = i + 1 + b.size(i + 1)
+          if (p < rhs) outerParamSym = sym(b, p)
+        }
+        var c = i + 1
+        while (c < rhs) { ip(b, c, s); c += b.size(c) }
+        ip(b, rhs, s)
+        outerParamSym = savedParam
+        // The rewritten right-hand side, a block left without statements, is unwrapped as `defDef` does.
+        def unwrapped(r: Int): Int = { val d = b.deref(r); if (!s.isConstructor && b.tag(d) == BLOCK && b.size(d) == 1 + b.size(d + 1)) { unwrapsJob += 1; d + 1 } else r }
+        if (ps.nonEmpty) {
+          val pre = prepends(s)
+          val dpos = pos(b, i)
+          val at = b.n
+          b.reopen(b, i)
+          b.refLeaf(i + 1)
+          def proxyParams(): Unit = ps.foreach(p => exportNew(ValDef(p).setPos(dpos).setType(NoType), b))
+          if (pre) proxyParams()
+          c = i + 1 + b.size(i + 1)
+          while (c < rhs) { b.refLeaf(c); c += b.size(c) }
+          if (!pre) proxyParams()
+          b.refLeaf(unwrapped(rhs))
+          b.close()
+          b.refer(root, i, at)
+          val paramSyms = cloneSymbols(ps).map(_.setFlag(symtab.Flags.PARAM))
+          val info = lifted(MethodType(addFree(s, free = paramSyms, original = s.info.params), s.info.resultType))
+          infoNow(s) = info
+          jobInfos += ((s, info))
+          jobWrites += (() => s.updateInfo(info))
+          fparams += ps.length
+        } else {
+          val u = unwrapped(rhs)
+          if (u != rhs) b.refer(root, b.deref(rhs), u)
+        }
+        if (local) {
+          lift(s, b, b.deref(i))
+          liftEdited += 1
+        }
       }
 
       private def isSelfOrSuperCall(b: FlatBuf, i: Int): Boolean = (b.tag(i): @annotation.switch) match {
