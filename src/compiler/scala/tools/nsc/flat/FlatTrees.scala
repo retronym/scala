@@ -98,6 +98,7 @@ abstract class FlatTrees {
   def importTree(b: FlatBuf, i: Int): Tree = {
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
+    if (!o.isInstanceOf[Tree]) { val t = importNew(b, i); if (t ne null) return t }
     val end = i + b.size(i)
     def kids(from: Int, to: Int): List[Tree] = {
       val lb = new ListBuffer[Tree]; var c = from
@@ -173,6 +174,33 @@ abstract class FlatTrees {
       case PACKAGEDEF => val t = o.asInstanceOf[PackageDef]; copier.PackageDef(t, child1.asInstanceOf[RefTree], kids(after1, end))
       case _          => unsupported
     }
+  }
+
+  /**
+   * The tree for a row with no original tree (a new row, whose `orig` is null or a position), for the kinds that
+   * `importTree` does not build itself; null for those. The symbol, type, name or constant and position come from the
+   * row; a position applies to the new tree and to its children that have none.
+   */
+  def importNew(b: FlatBuf, i: Int): Tree = {
+    def next(c: Int) = c + b.size(c)
+    def sym = b.sym(i).asInstanceOf[Symbol]
+    def name = b.aux(i) match { case n: Name => n case _ => sym.name }
+    val t: Tree = (b.tag(i): @annotation.switch) match {
+      case EMPTY   => return EmptyTree
+      case IDENT   => Ident(name).setSymbol(sym)
+      case THIS    => This(sym.name.toTypeName).setSymbol(sym)
+      case LITERAL => Literal(b.aux(i).asInstanceOf[Constant])
+      case ASSIGN  => val l = i + 1; Assign(importTree(b, l), importTree(b, next(l)))
+      case IF      => val c = i + 1; val t = next(c); If(importTree(b, c), importTree(b, t), importTree(b, next(t)))
+      case THROW   => Throw(importTree(b, i + 1))
+      case BLOCK   =>
+        val end = next(i); val lb = new ListBuffer[Tree]; var c = i + 1
+        while (next(c) < end) { lb += importTree(b, c); c = next(c) }
+        Block(lb.toList, importTree(b, c))
+      case _       => return null
+    }
+    if (b.tpe(i) != null) t.setType(b.tpe(i).asInstanceOf[Type])
+    b.orig(i) match { case pos: Position => atPos(pos)(t) case _ => t }
   }
 
   /** Null when `a` and `b` are the same tree up to object identity of the nodes, or a description of the first difference. */
