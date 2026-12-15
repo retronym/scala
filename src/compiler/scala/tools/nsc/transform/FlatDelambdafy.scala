@@ -56,6 +56,8 @@ trait FlatDelambdafy { self: Delambdafy =>
   private[this] val in = new FlatBuf(1 << 14)
   /** Chunks of the members a hook rewrote, for the current unit. */
   private[this] val store = new FlatBuf(1 << 12)
+  /** The abstract method of each built-in function interface, for the run. */
+  private[this] val sams = new java.util.IdentityHashMap[Symbol, Symbol]
   /** A lambda body made static, as the mini-phase's hooks redo it. */
   private[this] val redoBuf = new FlatBuf(1 << 10)
   /** Chunks of the boxing bridges, for the current unit. */
@@ -89,7 +91,9 @@ trait FlatDelambdafy { self: Delambdafy =>
     }
     override def run(): Unit = {
       dlStats.reset()
+      sams.clear()
       super.run()
+      sams.clear()
       import dlStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = new mutable.ListBuffer[String]
@@ -509,8 +513,6 @@ trait FlatDelambdafy { self: Delambdafy =>
 
     /** The rows of a lambda factory call written by `buildLambda`, rather than built as a tree by scalac. */
     private[this] val lambdaBuf = new FlatBuf(64)
-    /** The abstract method of each built-in function interface. */
-    private[this] val sams = new java.util.IdentityHashMap[Symbol, Symbol]
 
     /** Appends the lambda factory call for the `FUNCTION` at row `i` of `src` to `out`. */
     private def writeLambda(src: FlatBuf, i: Int, owner: Symbol, out: FlatBuf): Unit = {
