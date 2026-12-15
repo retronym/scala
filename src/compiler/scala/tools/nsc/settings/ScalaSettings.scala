@@ -299,6 +299,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YflattenSkipTypes = BooleanSetting  ("-Yflatten-skip-types", "Measurement only: flatten keeps the prefixes of nested class types, and does not walk member bodies.")
   val YflatConstructors = BooleanSetting  ("-Yflat-constructors", "Measurement only: run constructors over flat trees where it can; with -Yflat-check, also run the tree constructors and compare.")
   val YflatLambdalift = BooleanSetting   ("-Yflat-lambdalift", "Measurement only: run lambdalift's rewrite over flat trees where it can, after scalac's own analysis; with -Yflat-check, also run the tree rewrite and compare.")
+  val YflatDelambdafy = BooleanSetting   ("-Yflat-delambdafy", "Measurement only: run delambdafy over flat trees where it can; with -Yflat-check, also run the tree delambdafy and compare.")
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")
                          .withPostSetHook { s => if (s.value) {
