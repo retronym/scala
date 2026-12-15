@@ -1,0 +1,68 @@
+# Posterasure over flat rows
+
+Status: `-Yflat-posterasure` runs posterasure as a flat pass, and `-Yflat-window7` (system property `scalac.flat.window7`; `scalac.flat.posterasure` for the pass alone) makes it the first phase of the window, so the window's one export moves from lambdalift's slot to posterasure's. Both are byte-identical on Pekko and on the library, reflect and compiler sources, with 0 mismatches under `-Yflat-check`. Read `../DESIGN.md` and `../WINDOW.md` first.
+
+## What the tree phase does
+
+Posterasure removes `ErasedValueType` from every tree's type, and makes three peephole rewrites: a cast of an expression to a type it already conforms to becomes the expression, `new B(v).underlying` becomes `v`, and `new B(a) == new B(b)` (or `!=`) on a value class becomes the comparison of `a` and `b`. The info transform on symbols is lazy and unchanged by the port.
+
+Counted with the system property `scalac.flat.pe.census` on the tree phase:
+
+| | Pekko | library | reflect | compiler |
+|---|---|---|---|---|
+| trees | 887,800 | 569,859 | 498,078 | 1,297,611 |
+| types changed | 10,849 | 9,067 | 4,812 | 15,687 |
+| distinct types (by identity) | 51,757 | 35,725 | 34,799 | 83,682 |
+| of which changed | 1,586 | 2,264 | 579 | 1,359 |
+| units with a changed type | 187 of 423 | 100 | 73 | 207 |
+| casts removed | 2,617 | 4,000 | 743 | 1,802 |
+| unboxes of a box | 855 | 1,294 | 83 | 376 |
+| comparisons of boxes | 48 | 89 | 18 | 93 |
+| units with a rewrite | 223 | 167 | 73 | 166 |
+
+So 1.2% of Pekko's trees change type, and the rewrites are not rare: half of Pekko's units have one, nearly all of them casts left by erasure. A walk of the trees costs 19 ms and the type map over every tree's type, uncached, 20 ms, of a phase that takes 40 to 70 ms on the loaded laptop.
+
+## The pass
+
+- **Types in place.** One linear scan over the export's rows maps each row's type through a per-run cache keyed by type identity, and writes a changed type to the type column and to the tree the row was exported from, as the tree phase sets it on its trees. The rows then still read as an export, with no row marked changed. A reference without arguments whose prefix is a `this` type, none, or again such a reference is its own result without a lookup; after erasure `this` types are references, so the chain matters.
+- **Rewrites on the members that need them.** The scan notes applications whose shape a rewrite may match; after it, the full conditions are evaluated on the retyped rows. Only members holding a match are copied, through the mini-phase's copying walk, which removes casts and unboxes by keeping the subtree they wrap. A comparison of boxes needs the typer to pick the primitive operator, so its member takes the tree phase and is exported into the store: 36 members on Pekko.
+- **The window's first phase.** Lambdalift reads its input as a fresh export, by row position (its free-variable analysis and its bits per row), so posterasure must leave one. A unit with a rewrite adopts the rewritten chunks and the classes and packages around them, and its rows are copied in pre-order into a new buffer with new member tables. `-Dscalac.flat.pe.reexport=true` instead imports such a unit and exports it again, which was 11 ms against 4 to 8 for the copy on Pekko.
+- **The check.** The tree phase sets types in place, so `-Yflat-check` runs it over a copy of the unit made before the flat pass, keeping positions, and compares node by node. Posterasure writes no symbols.
+
+## What later phases assume
+
+Every later port reads rows and their trees as an export of its own phase's input. Types are posterasure's because rows and trees are retyped in place, and the structure is posterasure's because a rewritten unit is compacted. Nothing in lambdalift or after changed.
+
+## Correctness
+
+- Pekko: `-Yflat-posterasure` and `-Yflat-window7`, each alone and with `-Yflat-check`, byte-identical to the base build; 0 mismatches in all seven phases and 0 symbol writes that differ. `-Yflat-window6` unchanged. With `-no-specialization`, `-Yflat-window7 -Yflat-check` is identical to the tree compile with `-no-specialization`, 0 mismatches.
+- Library, reflect and compiler, compiled by the quick compiler: identical classfiles with no flags, `-Yflat-posterasure`, `-Yflat-window7`, and each with `-Yflat-check`; 0 mismatches. No unit falls back; 40, 16 and 41 members take the tree phase for a comparison of boxes.
+- `FlatPostErasureTest` compiles each rewrite, nested, in a lambda, a nested and a local class, under the four settings.
+
+## Timing
+
+One JVM, Pekko 12 times per setting, settings alternating, medians of compiles 4 to 12, all with `-no-specialization`. The laptop was loaded (load average 6 to 16 in the run below, 15 to 20 in an earlier run whose medians were noisier but in the same order): indicative only.
+
+Settings: (a) tree phases with `-Yflatten-skip-types`; (b) the same with `-Yflat-posterasure`; (c) `-Yflat-window6`, tree posterasure; (d) `-Yflat-window7`.
+
+| ms | (a) | (b) | (c) | (d) |
+|---|---|---|---|---|
+| posterasure | 41.5 | 37.9 | 42.1 | 40.9 |
+| lambdalift | 78.2 | 78.9 | 56.8 | 40.4 |
+| sum of the seven phases | 312.4 | 299.1 | 220.0 | 204.1 |
+
+| Part of flat posterasure, ms | (b) alone | (d) in the window |
+|---|---|---|
+| export | 18.3 | 17.4 |
+| retyping scan | 12.8 | 13.2 |
+| rewrites | 4.9 | 5.1 |
+| import, or adoption and compaction | 1.3 | 4.5 |
+
+- The pass without its export takes about 19 ms alone and 23 in the window against 42 for the tree phase: about twice as fast, not the several times a masked scan suggested, because every row has a type and so every row is read.
+- In the window posterasure's slot is level with the tree phase while carrying the export, and lambdalift's slot drops by the export (57 to 40 ms). The seven-phase window is 16 ms faster than window6 with tree posterasure, and 108 ms faster than the tree phases.
+- The window allocates about 26 MB more than window6: the compacted buffers of rewritten units.
+
+## What would move it
+
+- **Retyping during the export.** The scan reads each row's type a second time just after the export read it from its tree; mapping the type as the exporter writes the column would remove most of the scan's 13 ms. It needs a hook in the shared exporter.
+- **Lambdalift reading tables, not positions.** The compaction (4 to 8 ms, and the extra allocation) exists because lambdalift's analysis indexes rows of one buffer; following member tables, it could read rewritten chunks where they are.
