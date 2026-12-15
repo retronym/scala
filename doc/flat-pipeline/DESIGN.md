@@ -174,23 +174,31 @@ On Pekko (423 Scala units, about 1.0M tree nodes):
 - Extractor patterns over value-class node indices compile to integer code with no allocation, as intended.
 - 298 of the 386 units need no rewrite at all, and there are 294 rewrites in the rest.
 
-Timing, in one JVM after ten compiles, on the laptop (indicative only; not a perflab measurement):
+Timing, in one JVM after ten compiles, on the laptop (indicative only: not a perflab measurement, and the second table was taken with other builds running):
 
 | | ms per compile |
 |---|---|
-| Tree cleanup, whole phase | 22 to 30 |
-| Flat cleanup, whole phase | 36 to 49 |
-| of which export from trees | 11 to 21 |
-| of which the scan with cleanup's hooks | 14 |
-| of which import to trees | 0.3 |
+| Tree cleanup, whole phase, all 423 units | 22 to 30 |
+| Flat cleanup, whole phase | 38 to 62 |
 
-So one flat phase between two tree phases costs more than the phase it replaces, as the non-goals predicted, and the scan alone (about 17 ns per node) is not yet cheaper than the tree walk (about 27 ns per node over cold trees) by the model's factor. What the numbers say about the design:
+| Part of the flat phase | ms | rows | ns per row |
+|---|---|---|---|
+| Export from trees | 13 to 25 | 1.0M | 13 to 25 |
+| Scan in place with cleanup's hooks, all flat units | 6 to 8 | 834k | 7 to 10 |
+| Copying scan, repeated for the 88 units with a rewrite | 8 to 11 | 344k | 22 to 31 |
+| Import to trees | 0.5 | | |
+| Tree cleanup of the 37 fallback units | 7 to 10 | 169k | 39 to 62 |
 
+A CPU profile of the phase splits the in-place scan into 4.5 parts driver to 7.2 parts hooks, with another 1.6 for the Java entry-point check on each class.
+
+What the numbers say about the design:
+
+- A scan with a real phase's hooks costs 7 to 10 ns per row where the tree walk costs about 27 ns per node. That is the model's factor, on real code, with patterns written as extractors.
+- The hooks are cheap. Each `Apply` is matched on entry and again on leaving, against about ten cases in sequence, and that is 4 to 6 ns per row. The pattern-compiling macro is not needed yet.
+- Copying is what costs. Copying every row to an output buffer, with four reference columns each paying a GC write barrier, takes as long as the tree walk it replaces. A unit is therefore scanned in place first and copied only when a hook replaces a node, but that repeats the scan for 41% of the rows to apply 294 rewrites. Copying at the granularity of a method, as the design's chunks intend, and integer columns are the next steps.
 - Export costs about one tree walk. It is paid once per window, so a window pays for itself only when it replaces several walks.
 - Import is free when it reuses the trees of unchanged subtrees.
-- Scanning a unit in place and copying it only when a hook replaces a node took the scan from 18 to 14 ms. Copying every row was a quarter of the scan; the rest is the hooks.
-- The hooks' cost is not yet attributed. Candidates: each `Apply` is matched twice (once on entry for the List literal's nesting limit, once on leaving, where the cases run their extractors one after another with no shared prefix), the hooks dereference scattered objects (`Constant.tag` for every literal, `Symbol.owner`), and reference columns put a GC write barrier on every row copied. The first is the argument for the pattern-compiling macro; the second and third for integer columns with flags and tags held in the rows.
-- A guard that reads a `def` in `Definitions` (`ArrayModule_genericApply`, `Symbol_apply`) once per node cost 80 ms before it was cached. The tree version hides this behind patterns that rarely match; flat guards run far more often and need their constants resolved once per run.
+- A guard that reads a `def` in `Definitions` (`ArrayModule_genericApply`, `Symbol_apply`) once per node cost 80 ms before it was resolved once per run. The tree version hides this behind patterns that rarely match; flat guards run far more often.
 
 The prototype deviates from the design above in three ways: the unit of work is the compilation unit, not the class; columns hold object references, not indices into per-class tables; and rewrites go through one output buffer per unit, not a per-method scratch buffer.
 
@@ -221,7 +229,8 @@ Each step ends byte-identical on Pekko and committed.
 
 - TODO Census of cross-class symbol reads and of symbol-table writes in lambdalift..delambdafy on Pekko.
 - DONE Flat storage, exporter and importer, and cleanup's symbol-free cases as a mini-phase, byte-identical on Pekko (`-Yflat-cleanup`, `-Yflat-check`).
-- TODO Attribute the scan's hook cost with a profile; integer columns; one decision tree per tag.
+- DONE Attribute the scan's cost: hooks 4 to 6 ns per row, copying 22 to 31.
+- TODO Copy at method granularity, with mini-phase state that can restart a method; integer columns.
 - TODO The rest of cleanup's cases, which need the symbol overlay and typed fragments.
 - TODO Replayable dump and the JMH harness in perflab.
 - TODO Window widens to delambdafy, then mixin, flatten, constructors, lambdalift, with the overlay growing as each phase's writes move into it.

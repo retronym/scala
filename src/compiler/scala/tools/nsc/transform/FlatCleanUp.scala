@@ -30,9 +30,14 @@ trait FlatCleanUp { self: CleanUp =>
   private object flatStats {
     var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites = 0
     var flatRows, fallbackRows = 0L
-    var exportNs, scanNs, importNs, treeNs, phaseNs = 0L
+    var exportNs, scanNs, copyNs, importNs, treeNs, fallbackNs, phaseNs = 0L
+    var copiedRows = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
   }
+
+  // Member lookups in Definitions, made once: the mini-phase's guards run for every Apply.
+  private lazy val flatGenericArrayApply = ArrayModule_genericApply
+  private lazy val flatSymbolApply = Symbol_apply
 
   // Typed once: the new trees the flat cases stamp out.
   private lazy val nilRef: Tree = gen.mkNil
@@ -53,7 +58,7 @@ trait FlatCleanUp { self: CleanUp =>
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"cleanup phase ${ms(phaseNs)}")
       if (settings.YflatCleanup.value) reporter.echo(s"flat cleanup: $flatUnits units ($flatRows rows, $rewrites rewrites, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
-        s"export ${ms(exportNs)}, scan ${ms(scanNs)}, import ${ms(importNs)}" +
+        s"export ${ms(exportNs)}, scan in place ${ms(scanNs)}, copying scan of $copiedRows rows ${ms(copyNs)}, import ${ms(importNs)}, tree cleanup of fallback units ${ms(fallbackNs)}" +
         (if (settings.YflatCheck.value) s"; tree cleanup of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
     }
@@ -61,7 +66,7 @@ trait FlatCleanUp { self: CleanUp =>
 
   private def flatApply(unit: CompilationUnit): Unit = {
     import flatStats._
-    in.clear(); out.clear()
+    in.n = 0; out.n = 0; out.edits = 0
     val t0 = System.nanoTime
     try {
       flatTrees.exportTree(unit.body, in)
@@ -72,9 +77,10 @@ trait FlatCleanUp { self: CleanUp =>
         catch {
           case FlatBuf.NEEDS_COPY =>
             val t2 = System.nanoTime
+            scanNs += t2 - t1
             new Driver(new CleanUpMini(unit)).run(in, out)
             val t2b = System.nanoTime
-            scanNs += t2b - t1
+            copyNs += t2b - t2; copiedRows += in.n
             val r = flatTrees.importTree(out, 0)
             importNs += System.nanoTime - t2b
             r
@@ -92,7 +98,9 @@ trait FlatCleanUp { self: CleanUp =>
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
+        val t = System.nanoTime
         newTransformer(unit).transformUnit(unit)
+        fallbackNs += System.nanoTime - t
     }
   }
 
@@ -103,9 +111,8 @@ trait FlatCleanUp { self: CleanUp =>
     private[this] val rd = currentRun.runDefinitions
     private[this] val mainClass = settings.mainClass.valueSetByUser.map(_.toString)
     private[this] val arrayModuleClass = ArrayModule.moduleClass
-    // Member lookups in Definitions, made once here: the guards below run for every Apply.
-    private[this] val genericArrayApply = ArrayModule_genericApply
-    private[this] val symbolApply = Symbol_apply
+    private[this] val genericArrayApply = flatGenericArrayApply
+    private[this] val symbolApply = flatSymbolApply
 
     // What `enter` decided for each open Apply: the length of the List literal to rewrite, or -1.
     private[this] var marks = new Array[Int](64)
