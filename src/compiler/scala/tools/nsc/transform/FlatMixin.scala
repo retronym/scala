@@ -1,0 +1,193 @@
+/*
+ * Scala (https://www.scala-lang.org)
+ *
+ * Copyright EPFL and Lightbend, Inc. dba Akka
+ *
+ * Licensed under Apache License 2.0
+ * (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package scala.tools.nsc
+package transform
+
+import scala.collection.mutable
+import scala.tools.nsc.flat._
+import symtab.Flags._
+
+/**
+ * Measurement only: mixin's tree stage as edits of flat member tables (`-Yflat-mixin`). The member stage stays on
+ * symbols, and the new definitions are built by the tree phase's own code; each becomes a new chunk of its class's
+ * table. A unit whose classes may refer to a field of a trait (early definitions, local traits) takes the tree phase.
+ */
+trait FlatMixin { self: Mixin =>
+  import global._
+
+  private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
+
+  private[this] val in = new FlatBuf(1 << 14)
+
+  private object flatStats {
+    var flatUnits, fallbackUnits, mismatches, classes = 0
+    var inserted, removed, replaced, lazyRedone, parentsSet, entriesRead = 0
+    var flatRows, fallbackRows, newRows = 0L
+    var exportNs, memberStageNs, buildNs, editNs, importNs, treeNs, fallbackNs, phaseNs = 0L
+    val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+  }
+
+  /** Per run: whether a trait declares a parameter accessor or an early definition, which the tree phase rewrites references to. */
+  private[this] val traitHasFieldLike = perRunCaches.newMap[Symbol, Boolean]()
+
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+    override def apply(unit: CompilationUnit): Unit = {
+      val t0 = System.nanoTime
+      flatApply(unit)
+      flatStats.phaseNs += System.nanoTime - t0
+    }
+    override def run(): Unit = {
+      super.run()
+      import flatStats._
+      def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
+      reporter.echo(s"mixin phase ${ms(phaseNs)}")
+      reporter.echo(s"flat mixin: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+        s"$inserted definitions inserted ($newRows rows), $replaced replaced ($lazyRedone $$lzycompute), $removed removed, $parentsSet parent rows set, $entriesRead table entries read; " +
+        s"export ${ms(exportNs)}, member stage ${ms(memberStageNs)}, definitions built ${ms(buildNs)}, table edits and chunk export ${ms(editNs)}, import ${ms(importNs)}, tree mixin of fallback units ${ms(fallbackNs)}" +
+        (if (settings.YflatCheck.value) s"; tree mixin of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
+      reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
+    }
+  }
+
+  private def flatApply(unit: CompilationUnit): Unit = {
+    import flatStats._
+    in.n = 0
+    val t0 = System.nanoTime
+    try {
+      flatTrees.exportTree(unit.body, in)
+      if (Members.of(in, 0) == null || in.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
+      if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member body")
+      exportNs += System.nanoTime - t0
+      val exported = in.n
+      val classRows = mutable.ArrayBuffer.empty[(Members, Int)]
+      collectClasses(in, 0, classRows)
+      classRows.foreach { case (pkg, k) => guard(pkg.buf(k), pkg.start(k)) }
+      val tr = new MixinTransformer(unit)
+      classRows.foreach { case (pkg, k) => flatClass(tr, pkg.buf(k), pkg.start(k)) }
+      classes += classRows.length
+      val t2 = System.nanoTime
+      val result = flatTrees.importTree(in, 0)
+      importNs += System.nanoTime - t2
+      flatUnits += 1; flatRows += exported; newRows += in.n - exported
+      if (settings.YflatCheck.value) {
+        val t4 = System.nanoTime
+        val expected = newTransformer(unit).transform(unit.body)
+        treeNs += System.nanoTime - t4
+        val d = flatTrees.diff(result, expected)
+        if (d != null) { mismatches += 1; reporter.echo(s"flat mixin mismatch in ${unit.source}: $d") }
+      }
+      unit.body = result
+    } catch {
+      case u: Unsupported =>
+        fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
+        val t = System.nanoTime
+        newTransformer(unit).transformUnit(unit)
+        fallbackNs += System.nanoTime - t
+    }
+  }
+
+  /** The classes of the package at row `i` of `b` and of the packages in it, in tree order, as (table, index). */
+  private def collectClasses(b: FlatBuf, i: Int, acc: mutable.ArrayBuffer[(Members, Int)]): Unit = {
+    val pkg = Members.of(b, i)
+    var k = 0
+    while (k < pkg.count) {
+      val mb = pkg.buf(k); val s = pkg.start(k)
+      flatStats.entriesRead += 1
+      mb.tag(s) match {
+        case Tags.PACKAGEDEF => collectClasses(mb, s, acc)
+        case Tags.CLASSDEF   => acc += ((pkg, k))
+        case _               =>
+      }
+      k += 1
+    }
+  }
+
+  /** Leaves the unit to the tree phase if a class in it, or a base class, may refer to a field of a trait. */
+  private def guard(b: FlatBuf, s: Int): Unit = {
+    val clazz = b.sym(s).asInstanceOf[Symbol]
+    val m = Members.of(b, s)
+    if (m == null) throw new Unsupported("class without a member table")
+    var k = 0
+    while (k < m.count) {
+      val t = m.buf(k).tag(m.start(k))
+      if (t == Tags.CLASSDEF) throw new Unsupported("nested class")
+      if (t == Tags.VALDEF && clazz.isTrait) throw new Unsupported("field in a trait")
+      k += 1
+    }
+    def fieldLike(c: Symbol): Boolean =
+      c.isTrait && traitHasFieldLike.getOrElseUpdate(c, c.info.decls.exists(_.hasFlag(PARAMACCESSOR | PRESUPER)))
+    if (clazz.baseClasses.exists(fieldLike)) throw new Unsupported("inherits a trait with a parameter accessor or early definition")
+  }
+
+  /** The class at row `s` of `b`: the tree phase's work on its template, as edits of its member table. */
+  private def flatClass(tr: MixinTransformer, b: FlatBuf, s: Int): Unit = {
+    import flatStats._
+    val clazz = b.sym(s).asInstanceOf[Symbol]
+    val tmpl = s + 1
+    val templ = b.orig(tmpl).asInstanceOf[Template]
+    val m = Members.of(b, s)
+    def current(k: Int): Tree = { entriesRead += 1; m.buf(k).orig(m.start(k)).asInstanceOf[Tree] }
+    def stats: List[Tree] = List.tabulate(m.count)(current)
+    def exportChunk(t: Tree): Int = { val at = in.n; flatTrees.exportTree(t, in); at }
+    tr.atOwner(clazz) {
+      val depth = tr.typersDepth
+      try {
+        val t0 = System.nanoTime
+        tr.enterTemplate(templ, stats)
+        val t1 = System.nanoTime
+        memberStageNs += t1 - t0
+        if (tr.nullsFields(clazz)) {
+          var k = 0
+          while (k < m.count) {
+            current(k) match {
+              case dd: DefDef if dd.symbol.name.endsWith(nme.LAZY_SLOW_SUFFIX) =>
+                val r = tr.nullLazyFields(dd)
+                if (r ne dd) { m.set(k, in, exportChunk(r)); lazyRedone += 1; replaced += 1 }
+              case _ =>
+            }
+            k += 1
+          }
+        }
+        exitingMixin {
+          val t2 = System.nanoTime
+          val ps = clazz.info.parents
+          if (ps.length != b.n1(tmpl)) throw new Unsupported("parents change in number")
+          var c = tmpl + 1
+          ps.foreach { p =>
+            if (b.tag(c) != Tags.TYPETREE) throw new Unsupported("parent is not a TypeTree")
+            b.tpe(c) = p; b.orig(c) = templ.pos; b.flags(c) = (b.flags(c) | FlatBuf.DIRTY).toByte
+            parentsSet += 1
+            c += 1
+          }
+          val old = stats
+          val (newDefs, aligned) = tr.templateEdits(clazz, old)
+          val t3 = System.nanoTime
+          buildNs += t3 - t2
+          var k = m.count - 1
+          var as = aligned.reverse; var os = old.reverse
+          while (k >= 0) {
+            val a = as.head; val o = os.head
+            if (a eq null) { m.remove(k); removed += 1 }
+            else if (a ne o) { m.set(k, in, exportChunk(a)); replaced += 1 }
+            as = as.tail; os = os.tail; k -= 1
+          }
+          var j = 0
+          newDefs.foreach { d => m.insert(j, in, exportChunk(d)); j += 1 }
+          inserted += j
+          if (clazz.isTrait) markStaticImpls(newDefs ::: aligned.filter(_ ne null))
+          editNs += System.nanoTime - t3
+        }
+      } finally tr.typersDepth = depth
+    }
+  }
+}
