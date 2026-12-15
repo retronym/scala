@@ -39,17 +39,21 @@ trait FlatDelambdafy { self: Delambdafy =>
   private[this] val in = new FlatBuf(1 << 14)
   /** Chunks of the members a hook rewrote, for the current unit. */
   private[this] val store = new FlatBuf(1 << 12)
+  /** A lambda body made static, as the mini-phase's hooks redo it. */
+  private[this] val redoBuf = new FlatBuf(1 << 10)
   /** Chunks of the boxing bridges, for the current unit. */
   private[this] val chunks = new FlatBuf(1 << 10)
 
   private object dlStats {
     var flatUnits, fallbackUnits, classes, renamed, lambdas, bridges, targetsStatic, targetsSelf, liftedStatic, elided, retyped, copiedMembers, mismatches, writeMismatches = 0
-    var flatRows, copiedRows, fallbackRows = 0L
+    var members, membersWithSites = 0
+    var flatRows, copiedRows, fallbackRows, visitedRows, blockRows, pathRows = 0L
     var exportNs, thisRefsNs, passNs, copyNs, lambdaNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; fallbackUnits = 0; classes = 0; renamed = 0; lambdas = 0; bridges = 0; targetsStatic = 0; targetsSelf = 0; liftedStatic = 0; elided = 0; retyped = 0; copiedMembers = 0; mismatches = 0; writeMismatches = 0
-      flatRows = 0; copiedRows = 0; fallbackRows = 0
+      members = 0; membersWithSites = 0
+      flatRows = 0; copiedRows = 0; fallbackRows = 0; visitedRows = 0; blockRows = 0; pathRows = 0
       exportNs = 0; thisRefsNs = 0; passNs = 0; copyNs = 0; lambdaNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
       reasons.clear()
     }
@@ -69,7 +73,8 @@ trait FlatDelambdafy { self: Delambdafy =>
       reporter.echo(s"delambdafy phase ${ms(phaseNs)}")
       reporter.echo(s"flat delambdafy: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"$lambdas lambdas, $bridges bridges appended, $targetsStatic lambda bodies made static ($targetsSelf with a $$this parameter, $retyped rows retyped, $renamed references renamed), $liftedStatic lifted methods made static, $elided outer arguments elided; " +
-        s"$copiedMembers members copied ($copiedRows rows); export ${ms(exportNs)}, this-reference analysis ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which scan in place ${ms(passNs - copyNs)}, copying scan ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
+        s"pre-scan visited $visitedRows rows of $members members, $membersWithSites with a rewrite; $copiedMembers members copied ($copiedRows rows: $blockRows copied in blocks, $pathRows one by one); " +
+        s"export ${ms(exportNs)}, pre-scan (this-reference analysis and sites) ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which per class ${ms(passNs - copyNs)}, copying ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
         (if (settings.YflatCheck.value) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
     }
@@ -104,11 +109,20 @@ trait FlatDelambdafy { self: Delambdafy =>
     val check = settings.YflatCheck.value
     val firstId = global.getCurrentSymbolIdCount + 1
     val pass = new UnitPass(unit, check)
-    pass.snapshot(classRows)
+    try pass.prescan(classRows)
+    catch {
+      case u: Unsupported =>
+        fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
+        val t = System.nanoTime
+        newTransformer(unit).transformUnit(unit)
+        fallbackNs += System.nanoTime - t
+        return
+    }
+    val t1a = System.nanoTime
+    thisRefsNs += t1a - t1
     val expected = if (check) newTransformer(unit).transform(unit.body) else null
     val t2 = System.nanoTime
-    treeNs += t2 - t1
-    pass.thisRefsIfNeeded()
+    treeNs += t2 - t1a
     classRows.foreach { case (pkg, k) => pass.cls(pkg.buf(k), pkg.start(k)) }
     val t3 = System.nanoTime
     passNs += t3 - t2
@@ -154,14 +168,107 @@ trait FlatDelambdafy { self: Delambdafy =>
     private[this] val wasStaticAtStart = mutable.HashMap.empty[Symbol, Boolean]
     private def wasStatic(d: Symbol): Boolean = wasStaticAtStart.getOrElse(d, d.hasFlag(STATIC))
 
-    def snapshot(classRows: mutable.ArrayBuffer[(Members, Int)]): Unit = classRows.foreach { case (pkg, k) =>
+    // ---- Pre-scan: which methods refer to `this`, and the rows each member rewrites ----
+
+    /**
+     * The rows of each member's rewrites (a `FUNCTION`, or an `APPLY` whose outer argument is elided), in class,
+     * member and row order. Member `k` of table `m` has `sites(siteIndex(m)(k))` until `sites(siteIndex(m)(k + 1))`.
+     */
+    private[this] var sites = new Array[Int](256)
+    private[this] var nSites = 0
+    private[this] val siteIndex = new java.util.IdentityHashMap[Members, Array[Int]]
+
+    /**
+     * One scan of every member, before any class is transformed: the snapshot of `STATIC` flags, the facts of
+     * `ThisReferringMethodsTraverser` (from lambda bodies and lifted methods only, the members where it notes any) and
+     * the rewrite sites. Only rows of the tags these need are visited.
+     */
+    def prescan(classRows: mutable.ArrayBuffer[(Members, Int)]): Unit = classRows.foreach { case (pkg, k) =>
       val m = Members.of(pkg.buf(k), pkg.start(k))
+      val idx = new Array[Int](m.count + 1)
       var j = 0
       while (j < m.count) {
+        idx(j) = nSites
         val mb = m.buf(j); val s = m.start(j)
-        if (mb.tag(s) == DEFDEF) { val d = sym(mb, s); if (d.isDelambdafyTarget || d.isLiftedMethod) wasStaticAtStart(d) = d.hasFlag(STATIC) }
+        var cur: Symbol = null
+        if (mb.tag(s) == DEFDEF) {
+          val d = sym(mb, s)
+          val targetOrLifted = d.isDelambdafyTarget || d.isLiftedMethod
+          if (targetOrLifted) wasStaticAtStart(d) = d.hasFlag(STATIC)
+          if (d.hasFlag(SYNCHRONIZED)) refs += d
+          else if (targetOrLifted) cur = d
+        }
+        scanMember(mb, s, cur)
+        members += 1
+        if (idx(j) != nSites) membersWithSites += 1
         j += 1
       }
+      idx(m.count) = nSites
+      siteIndex.put(m, idx)
+    }
+
+    private[this] final val SitesMask = 1 << FUNCTION | 1 << APPLY | 1 << DEFDEF
+    private[this] final val SitesAndThisMask = SitesMask | 1 << THIS
+
+    /** Records the sites of the member at row `s` of `b`, and if `cur` is not null, the analysis facts of the method `cur`. */
+    private def scanMember(b: FlatBuf, s: Int, cur: Symbol): Unit = {
+      val end = s + b.size(s)
+      val tag = b.tag
+      val mask = if (cur ne null) SitesAndThisMask else SitesMask
+      val encl = if (cur ne null) cur.enclClass else null
+      var base = s; var skipTo = s
+      while (base < end) {
+        val lim = Math.min(end, base + 64)
+        var bits = Driver.rowsIn(tag, mask, base, lim)
+        while (bits != 0) {
+          val i = base + java.lang.Long.numberOfTrailingZeros(bits)
+          bits &= bits - 1
+          if (i >= skipTo) {
+            visitedRows += 1
+            (tag(i): @switch) match {
+              case FUNCTION =>
+                // Not drilled into: its body is a call of the lambda body, and the tree phase replaces it whole.
+                addSite(i)
+                if (cur ne null) note(cur, sym(b, funBody(b, i) + 1))
+                skipTo = i + b.size(i)
+              case APPLY =>
+                val f = i + 1
+                if (tag(f) == SELECT) {
+                  if (b.aux(f) eq nme.CONSTRUCTOR) {
+                    // The function and the elided outer argument are neither analysed nor rewritten.
+                    if (elidable(b, i)) { addSite(i); val a = f + b.size(f); skipTo = a + b.size(a) }
+                  } else if ((cur ne null) && tag(f + 1) == THIS && sym(b, f).isLiftedMethod) {
+                    note(cur, sym(b, f)); skipTo = f + b.size(f)
+                  }
+                }
+              case THIS => if (sym(b, i) eq encl) refs += cur
+              case DEFDEF => if (i != s) throw new Unsupported("method inside a member")
+              case _ =>
+            }
+          }
+        }
+        base = if (skipTo > lim) skipTo else lim
+      }
+    }
+
+    private def addSite(i: Int): Unit = {
+      if (nSites == sites.length) sites = java.util.Arrays.copyOf(sites, nSites * 2)
+      sites(nSites) = i; nSites += 1
+    }
+
+    /** Whether the `APPLY` at row `i` is a constructor call whose outer argument the tree phase replaces by null. */
+    private def elidable(b: FlatBuf, i: Int): Boolean = {
+      val f = i + 1
+      b.sym(f) match {
+        case fs: Symbol if fs.isConstructor && fs.hasAttachment[OuterArgCanBeElided.type] =>
+          val a = f + b.size(f)
+          a < i + b.size(i) && shouldElideOuterArg(fs, outerTree(b, a))
+        case _ => false
+      }
+    }
+    private def outerTree(b: FlatBuf, a: Int): Tree = b.orig(a) match {
+      case t: Tree if (b.flags(a) & FlatBuf.DIRTY) == 0 => t
+      case _ => flatTrees.importTree(b, a)
     }
 
     // ---- Symbol writes, made in the tree phase's order, or under the check recorded and compared ----
@@ -208,67 +315,31 @@ trait FlatDelambdafy { self: Delambdafy =>
       bridgeSyms.foreach(b => if (b.owner.info.decls.lookup(b.name) == NoSymbol) bad(s"bridge $b not entered"))
     }
 
-    // ---- Which methods refer to `this`: `ThisReferringMethodsTraverser` over the rows ----
+    // ---- Which methods refer to `this`: `ThisReferringMethodsTraverser`'s facts, from the pre-scan ----
 
-    private[this] var thisRefs: mutable.Set[Symbol] = null
-    def refsThis(d: Symbol): Boolean = { if (thisRefs eq null) computeThisRefs(); thisRefs(d) }
-    /** The tree phase computes the set when a member needs it; that is when a lambda body or lifted method is not yet static. */
-    def thisRefsIfNeeded(): Unit = if (wasStaticAtStart.valuesIterator.exists(!_)) computeThisRefs()
+    /** Methods that refer to `this` directly, and once closed, through the lambda bodies and lifted methods they call. */
+    private[this] val refs = mutable.Set.empty[Symbol]
+    /** The lambda bodies and lifted methods each lambda body or lifted method calls. */
+    private[this] val liftedRefs = mutable.Map.empty[Symbol, mutable.Set[Symbol]]
+    private[this] var closed = false
+    private def note(cur: Symbol, callee: Symbol): Unit = liftedRefs.getOrElseUpdate(cur, mutable.Set()) += callee
 
-    private def computeThisRefs(): Unit = {
-      val t0 = System.nanoTime
-      val refs = mutable.Set.empty[Symbol]
-      val liftedRefs = mutable.Map.empty[Symbol, mutable.Set[Symbol]]
-      var cur: Symbol = NoSymbol
-      def note(callee: Symbol): Unit = if (cur.exists) liftedRefs.getOrElseUpdate(cur, mutable.Set()) += callee
-      def table(m: Members): Unit = { var k = 0; while (k < m.count) { trav(m.buf(k), m.start(k)); k += 1 } }
-      def kids(b: FlatBuf, from: Int, end: Int): Unit = { var c = from; while (c < end) { trav(b, c); c += b.size(c) } }
-      def trav(b: FlatBuf, i: Int): Unit = {
-        val end = i + b.size(i)
-        (b.tag(i): @switch) match {
-          case PACKAGEDEF => table(Members.of(b, i))
-          case CLASSDEF =>
-            if (sym(b, i).isTopLevel) {
-              // Parents and self, then the statements from the member table.
-              val t = i + 1; var c = t + 1; var k = b.n1(t)
-              while (k >= 0) { trav(b, c); c += b.size(c); k -= 1 }
-              table(Members.of(b, i))
+    def refsThis(d: Symbol): Boolean = {
+      if (!closed) {
+        def refersToThis(symbol: Symbol): Boolean = {
+          val seen = mutable.Set[Symbol]()
+          def loop(symbol: Symbol): Boolean =
+            if (seen(symbol)) false
+            else {
+              seen += symbol
+              refs(symbol) || (liftedRefs.contains(symbol) && liftedRefs(symbol).exists(loop)) && { refs += symbol; true }
             }
-          case DEFDEF =>
-            val d = sym(b, i)
-            if (d.hasFlag(SYNCHRONIZED)) refs += d
-            else if (d.isDelambdafyTarget || d.isLiftedMethod) {
-              if (cur.exists) devWarning("Found a def within a def at a phase where defs are expected to be flattened out.")
-              cur = d; kids(b, i + 1, end); cur = NoSymbol
-            }
-          case FUNCTION =>
-            if (cur.exists) note(sym(b, funBody(b, i) + 1))
-          case APPLY =>
-            val f = i + 1; val args = f + b.size(f); val fs = sym(b, f)
-            if (b.tag(f) == SELECT && b.tag(f + 1) == THIS && fs.isLiftedMethod) { note(fs); kids(b, args, end) }
-            else if (args < end && (fs ne null) && b.orig(args).isInstanceOf[Tree] && shouldElideOuterArg(fs, b.orig(args).asInstanceOf[Tree])) {
-              trav(b, f); kids(b, args + b.size(args), end)
-            }
-            else kids(b, f, end)
-          case THIS =>
-            if (cur.exists && (sym(b, i) eq cur.enclClass)) refs += cur
-          case _ => kids(b, i + 1, end)
+          loop(symbol)
         }
+        liftedRefs.keys.foreach(refersToThis)
+        closed = true
       }
-      trav(in, 0)
-      def refersToThis(symbol: Symbol): Boolean = {
-        val seen = mutable.Set[Symbol]()
-        def loop(symbol: Symbol): Boolean =
-          if (seen(symbol)) false
-          else {
-            seen += symbol
-            refs(symbol) || (liftedRefs.contains(symbol) && liftedRefs(symbol).exists(loop)) && { refs += symbol; true }
-          }
-        loop(symbol)
-      }
-      liftedRefs.keys.foreach(refersToThis)
-      thisRefs = refs
-      thisRefsNs += System.nanoTime - t0
+      refs(d)
     }
 
     // ---- Per class ----
@@ -287,9 +358,18 @@ trait FlatDelambdafy { self: Delambdafy =>
         k += 1
       }
       mini.startClass(clazz, sym(b, s + 1))
-      val redoNs0 = driver.redoNs; val redone0 = driver.redoneMembers; val redoneRows0 = driver.redoneRows
-      driver.scanUnit(b, s, store)
-      copyNs += driver.redoNs - redoNs0; copiedMembers += driver.redoneMembers - redone0; copiedRows += driver.redoneRows - redoneRows0
+      localDummy = sym(b, s + 1)
+      val idx = siteIndex.get(m)
+      val count = m.count
+      k = 0
+      while (k < count) {
+        val mb = m.buf(k); val ms = m.start(k)
+        val d = if (mb.tag(ms) == DEFDEF) sym(mb, ms) else null
+        if (d ne null) lifted(d)
+        if ((d ne null) && staticized.containsKey(d)) redoWithHooks(m, k, mb, ms)
+        else if (idx(k) < idx(k + 1)) copyMember(m, k, mb, ms, idx(k), idx(k + 1))
+        k += 1
+      }
       if (tr.boxingBridgeMethods.nonEmpty) {
         tr.boxingBridgeMethods.foreach { t =>
           val at = chunks.n; flatTrees.exportTree(t, chunks); m.add(chunks, at)
@@ -300,10 +380,82 @@ trait FlatDelambdafy { self: Delambdafy =>
       classes += 1
     }
 
-    // ---- Rewrites, called by the mini-phase on complete subtrees of the output ----
+    // ---- Copying a member around its sites ----
 
-    /** `(args) => target(...)`  ~>  the lambda factory call scalac builds, with free variables read from the rows. */
-    def lambda(o: FlatBuf, i: Int, owner: Symbol): Unit = {
+    /** The owner of a template statement that is not a definition: the template's local dummy. */
+    private[this] var localDummy: Symbol = NoSymbol
+    private[this] var owners = new Array[Symbol](16)
+    private[this] var depth = 0
+    private def owner: Symbol = if (depth == 0) localDummy else owners(depth - 1)
+    private[this] var siteAt, siteEnd = 0
+
+    /** Member `k` of `m`, at row `s` of `b`, with its sites `sites(from until to)` rewritten, appended to the store. */
+    private def copyMember(m: Members, k: Int, b: FlatBuf, s: Int, from: Int, to: Int): Unit = {
+      val t0 = System.nanoTime
+      siteAt = from; siteEnd = to; depth = 0
+      val at = store.n
+      copyRewriting(b, s)
+      m.set(k, store, at)
+      copiedMembers += 1; copiedRows += b.size(s)
+      copyNs += System.nanoTime - t0
+    }
+
+    /**
+     * Appends the subtree at row `c` of `b` with the sites in it rewritten. A subtree without a site is copied as a
+     * block; the rows above a site are copied one by one and marked changed, and enter the owners the tree phase's
+     * `OwnerStackTransformer` would.
+     */
+    private def copyRewriting(b: FlatBuf, c: Int): Unit = {
+      val end = c + b.size(c)
+      if (siteAt == siteEnd || sites(siteAt) >= end) { store.copy(b, c, end); blockRows += end - c }
+      else if (sites(siteAt) == c) {
+        siteAt += 1
+        if (b.tag(c) == FUNCTION) flatTrees.exportTree(buildLambda(b, c, owner), store)
+        else {
+          // `new C(outer, ...)`  ~>  `new C(null, ...)`, the function and the other arguments as rewritten.
+          store.reopen(b, c); pathRows += 1
+          val f = c + 1; val a = f + b.size(f)
+          store.copy(b, f, a)
+          flatTrees.exportTree(gen.mkZero(outerTree(b, a).tpe), store)
+          var ch = a + b.size(a)
+          while (ch < end) { copyRewriting(b, ch); ch += b.size(ch) }
+          store.close()
+          elided += 1
+        }
+      } else {
+        store.reopen(b, c); pathRows += 1
+        val t = b.tag(c)
+        val enters = t == DEFDEF || t == VALDEF
+        if (enters) {
+          if (depth == owners.length) owners = java.util.Arrays.copyOf(owners, depth * 2)
+          owners(depth) = sym(b, c); depth += 1
+        }
+        var ch = c + 1
+        while (ch < end) { copyRewriting(b, ch); ch += b.size(ch) }
+        if (enters) depth -= 1
+        store.close()
+      }
+    }
+
+    /** A lambda body made static with a `$this` parameter: every row may change, so the mini-phase's hooks redo it. */
+    private def redoWithHooks(m: Members, k: Int, b: FlatBuf, s: Int): Unit = {
+      val t0 = System.nanoTime
+      val out = redoBuf
+      out.n = 0; out.edits = 0
+      mini.startMember()
+      driver.run(b, s, s + b.size(s), out)
+      if (out.n == 0 || out.size(0) != out.n) abort(s"flat delambdafy: lambda body ${sym(b, s)} became other than one tree")
+      val at = store.n
+      store.copy(out, 0, out.n)
+      m.set(k, store, at)
+      copiedMembers += 1; copiedRows += b.size(s); pathRows += b.size(s)
+      copyNs += System.nanoTime - t0
+    }
+
+    // ---- Rewrites ----
+
+    /** `(args) => target(...)` at row `i` of `o`  ~>  the lambda factory call scalac builds, with free variables read from the rows. */
+    private def buildLambda(o: FlatBuf, i: Int, owner: Symbol): Tree = {
       val t0 = System.nanoTime
       val fun = o.orig(i).asInstanceOf[Function]
       val end = i + o.size(i)
@@ -324,10 +476,16 @@ trait FlatDelambdafy { self: Delambdafy =>
         r += 1
       }
       val res = tr.atOwner(owner)(tr.transformFunction(fun, target, free))
-      o.detach(i)
-      flatTrees.exportTree(res, o)
       lambdas += 1
       lambdaNs += System.nanoTime - t0
+      res
+    }
+
+    /** The mini-phase's rewrite of the `FUNCTION` at row `i` of the output, the last subtree there. */
+    def lambda(o: FlatBuf, i: Int, owner: Symbol): Unit = {
+      val res = buildLambda(o, i, owner)
+      o.detach(i)
+      flatTrees.exportTree(res, o)
     }
 
     /** The lambda body at row `i` made static: `$this` first among its parameters. */

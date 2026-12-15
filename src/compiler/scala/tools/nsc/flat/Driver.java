@@ -250,7 +250,7 @@ public final class Driver {
   }
 
   /** Bit `k` set when row `from + k` has a tag in `mask`, for rows `[from, to)`, at most 64 of them. */
-  private static long rowsIn(byte[] tag, int mask, int from, int to) {
+  public static long rowsIn(byte[] tag, int mask, int from, int to) {
     long bits = 0;
     for (int k = from; k < to; k++) bits |= (long) (mask >>> tag[k] & 1) << (k - from);
     return bits;
