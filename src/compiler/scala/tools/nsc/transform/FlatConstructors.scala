@@ -65,7 +65,7 @@ trait FlatConstructors { self: Constructors =>
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
       if (settings.YflatConstructors.value) {
         reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
-          s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
+          s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import with symbol-table writes ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
           (if (settings.YflatCheck.value) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
         classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
         unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  unit fallback: $n x $r") }
@@ -112,10 +112,10 @@ trait FlatConstructors { self: Constructors =>
       }
     }
     if (!check) pass.checkReads()
-    pass.applySymbolWrites()
     val t4 = System.nanoTime
     fallbackNs += t4 - t3 - pass.readsNs; readsNs += pass.readsNs
 
+    pass.applySymbolWrites()
     val result = pass.importPackage(in, 0)
     importNs += System.nanoTime - t4
 
@@ -380,8 +380,21 @@ trait FlatConstructors { self: Constructors =>
                   c += b.size(c)
                 }
               }
-            } else if (movesTraitAccessor(b, s))
-              reasons += "trait accessor"
+            } else if (movesTraitAccessor(b, s)) {
+              // A trait's getter: its body moves into the constructor as a call of the setter; a setter loses its body.
+              empties += k
+              if (ms.isGetter) {
+                val assignSym = ms.asTerm.referenced.orElse(ms.setterIn(clazz))
+                if (assignSym ne NoSymbol) {
+                  if (ms.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reasons += "early definitions"
+                  val rhs = lastChild(b, s)
+                  val pt = if (assignSym.isSetter) clazz.thisType.memberType(assignSym).params.head.tpe else clazz.thisType.memberType(assignSym)
+                  if (!conforms(b.tpe(rhs).asInstanceOf[Type], pt)) reasons += "initialiser needs adaptation"
+                  checkMoved(b, rhs, ms, reasons)
+                  moves += k; traitAssigns(k) = assignSym
+                }
+              }
+            }
           case VALDEF =>
             val vs = sym(b, s)
             if (b.tag(lastChild(b, s)) != EMPTY) {
@@ -390,6 +403,7 @@ trait FlatConstructors { self: Constructors =>
               else if (vs.hasFlag(symtab.Flags.STATIC)) reasons += "static initialiser"
               else if (vs.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reasons += "early definitions"
               else {
+                empties += k
                 val rhs = lastChild(b, s)
                 val rhsTpe = rewrittenParam(b, rhs) match { case NoSymbol => b.tpe(rhs).asInstanceOf[Type] case p => p.tpeHK }
                 if (!conforms(rhsTpe, clazz.thisType.memberType(vs))) reasons += "initialiser needs adaptation"
@@ -430,6 +444,10 @@ trait FlatConstructors { self: Constructors =>
     /** Members whose initialiser or whole statement moves into the constructor, in template order. */
     private[this] val moves = mutable.ArrayBuilder.make[Int]
     private[this] var fence = false
+    /** Members that keep their definition without initialiser or body: moved vals, trait getters and setters. */
+    private[this] val empties = mutable.ArrayBuilder.make[Int]
+    /** For a trait getter whose body moves: the setter or field it assigns. */
+    private[this] val traitAssigns = mutable.HashMap.empty[Int, Symbol]
 
     /**
      * Notes what the tree at row `i` of `b` needs on its way into the constructor that is not ported: the references
@@ -568,6 +586,7 @@ trait FlatConstructors { self: Constructors =>
       val ctor = clazz.primaryConstructor
       if (copies.nonEmpty || moved.length > 0 || fence) rebuildPrimary(moved)
       else { val pb = m.buf(primary); val blk = lastChild(pb, m.start(primary)); statsBuf = pb; statsFrom = blk + 1; statsTo = lastChild(pb, blk) }
+      for (e <- empties.result()) emptyMember(e)
       if (omittable.nonEmpty) {
         pass.unlink(clazz, omittable)
         ctorStats.omitted += omittable.size
@@ -600,6 +619,18 @@ trait FlatConstructors { self: Constructors =>
           val from = store.n
           assign(field, field.pos)(intoConstructor(b, rhs))
           pass.changeOwner(store, from, store.n, field, ctor)
+        } else if (b.tag(s) == DEFDEF) {
+          val getter = sym(b, s); val rhs = lastChild(b, s); val to = traitAssigns(moved(j))
+          val from = store.n
+          if (to.isSetter) {
+            store.open(APPLY, null, clazz.thisType.memberType(to).resultType, null, to.pos)
+            store.open(SELECT, to, clazz.thisType.memberType(to), to.name, null)
+            store.leaf(THIS, clazz, clazz.thisType, null, null)
+            store.close()
+            intoConstructor(b, rhs)
+            store.close()
+          } else assign(to, to.pos)(intoConstructor(b, rhs))
+          pass.changeOwner(store, from, store.n, getter, ctor)
         } else {
           val from = store.n
           intoConstructor(b, s)
@@ -613,18 +644,15 @@ trait FlatConstructors { self: Constructors =>
       store.close()
       store.close()
       m.set(primary, store, at)
-      // The fields keep their definitions without initialisers.
-      j = 0
-      while (j < moved.length) {
-        val b = m.buf(moved(j)); val s = m.start(moved(j))
-        if (b.tag(s) == VALDEF) {
-          val v = store.n
-          store.reopen(b, s); store.copySubtree(b, s + 1); store.leaf(EMPTY, null, null, null, null); store.close()
-          m.set(moved(j), store, v)
-        }
-        j += 1
-      }
       ctorStats.paramCopies += copies.length; ctorStats.moved += moved.length
+    }
+
+    /** Member `k`, a val or a method, without its initialiser or body. */
+    private def emptyMember(k: Int): Unit = {
+      val b = m.buf(k); val s = m.start(k)
+      val at = store.n
+      store.reopen(b, s); store.copy(b, s + 1, lastChild(b, s)); store.leaf(EMPTY, null, null, null, null); store.close()
+      m.set(k, store, at)
     }
 
     // The constructor's statements other than the parameter copies and the fence: rows `[statsFrom, statsTo)` of `statsBuf`.
