@@ -434,7 +434,10 @@ trait FlatLambdaLift { self: LambdaLift =>
         while (c < l) { if (b.tag(c) == VALDEF && isHolder(sym(b, c))) rw(b, c, owner); c += b.size(c) }
         c = i + 1
         while (c < l) { if (!(b.tag(c) == VALDEF && isHolder(sym(b, c)))) rw(b, c, owner); c += b.size(c) }
+        // A lifted definition as the block's expression, as specialization leaves local methods, becomes EmptyTree.
+        val e = store.n
         rw(b, l, owner)
+        if (store.n == e) store.leaf(EMPTY, null, null, null, EmptyTree)
         store.close()
       }
 
