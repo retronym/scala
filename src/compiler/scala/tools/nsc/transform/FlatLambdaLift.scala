@@ -126,7 +126,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     import llStats._
     val lifter = new LambdaLifter(unit)
     val t0 = System.nanoTime
-    lifter.computeFreeVars()
+    window.census.measure("lambdalift: analysis")(lifter.computeFreeVars())
     val t1 = System.nanoTime
     analysisNs += t1 - t0
     var form: UnitForm = null
@@ -153,7 +153,7 @@ trait FlatLambdaLift { self: LambdaLift =>
 
     bufs.foreach(_.reset())
     val pass = new UnitPass(lifter)
-    afterOwnPhase(pass.pkg(in, 0, Nil))
+    window.census.measure("lambdalift: flat pass")(afterOwnPhase(pass.pkg(in, 0, Nil)))
     bufs.foreach(rowsWritten += _.n); bufs.iterator.drop(1).foreach(liftedRowsWritten += _.n)
     val t3 = System.nanoTime
     passNs += t3 - t2
@@ -174,7 +174,7 @@ trait FlatLambdaLift { self: LambdaLift =>
 
     // The tree rewrite consumes the lifted-definition buffer of each class it reaches; the flat classes' stay empty.
     if (!check) lifter.liftedDefs.filterInPlace((_, ds) => ds.nonEmpty)
-    pass.applySymbolWrites(check)
+    window.census.measure("lambdalift: symbol writes")(pass.applySymbolWrites(check))
     val result =
       if ((form ne null) && window.afterLambdaLift(form, pass.topReplaced)) window.finish(unit, form, ph)
       else { if (form ne null) window.drop(unit); pass.importPackage(in, 0) }

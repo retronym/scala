@@ -116,7 +116,10 @@ abstract class FlatWindow {
     if (f ne null) f else exportUnit(unit)
   }
 
-  private def exportUnit(unit: CompilationUnit): UnitForm = {
+  /** Counts of what the window's parts do to shared state (`scalac.flat.count`). */
+  lazy val census = new FlatCensus(global)
+
+  private def exportUnit(unit: CompilationUnit): UnitForm = census.measure("window: export") {
     val t0 = System.nanoTime
     val chars = unit.source.content.length
     val buf = new FlatBuf(math.max(256, (chars * rowsPerChar * 1.15).toInt))
@@ -182,7 +185,7 @@ abstract class FlatWindow {
   /** A converter of this window's global; a phase whose tree phase imports differently passes its own to [[finish]]. */
   type Importer = FlatTrees { val global: FlatWindow.this.global.type }
 
-  private def importForm(f: UnitForm, importer: Importer = trees): Tree = {
+  private def importForm(f: UnitForm, importer: Importer = trees): Tree = census.measure("window: import") {
     val t0 = System.nanoTime
     val t = importer.importTree(f.buf, 0)
     importer.dropTransientPositions()
@@ -214,7 +217,7 @@ abstract class FlatWindow {
    * lambdalift's result, which is what constructors and the uninitialised-read check read. Returns false, with the form's
    * rows as they were, if a replaced class cannot be exported; the unit then leaves the window.
    */
-  def afterLambdaLift(f: UnitForm, replaced: collection.Map[Int, Tree]): Boolean = {
+  def afterLambdaLift(f: UnitForm, replaced: collection.Map[Int, Tree]): Boolean = census.measure("lambdalift: adoption") {
     val t0 = System.nanoTime
     f.classesInMembers = 0
     if (replaced.nonEmpty) {

@@ -50,13 +50,13 @@ trait FlatFused { self: FlatWindow =>
   def runPhase(p: scala.tools.nsc.Phase with FusedPhase)(phaseMajor: => Unit): Unit = {
     val first = p.name == phaseNames.head
     if (first) {
-      live.reset()
+      live.reset(); census.reset()
       fusing = fusedRequested && phaseNames.init.forall(n => !endsAfter(currentRun.phaseNamed(n))) &&
         phaseNames.forall(n => currentRun.phaseNamed(n).isInstanceOf[FusedPhase])
     }
-    if (!fusing) { p.begin(); phaseMajor; sampleLive(); p.end() }
-    else if (first) runFused()
-    if (on && (if (fusing) first else p.name == phaseNames.last)) log(List(liveReport()))
+    if (!fusing) census.measure(s"${p.name}: whole phase") { p.begin(); phaseMajor; sampleLive(); p.end() }
+    else if (first) census.measure("fused: whole window")(runFused())
+    if (on && (if (fusing) first else p.name == phaseNames.last)) log(liveReport() :: census.report().toList)
   }
 
   private def runFused(): Unit = {
@@ -75,9 +75,39 @@ trait FlatFused { self: FlatWindow =>
     ps.foreach(p => at(p)(p.end()))
   }
 
+  /** `-Yflat-threads`, or the system property `scalac.flat.threads`: threads for the parts that run units in parallel; 0 for none. */
+  def flatThreads: Int = if (!on || checkOn) 0 else math.max(settings.YflatThreads.value, FlatFused.threadsProp)
+
+  /**
+   * Runs `task(0)` to `task(n - 1)` on [[flatThreads]] threads, the largest by `size` first, and returns their results in
+   * task order. The calling thread waits; an exception of a task is thrown here.
+   */
+  def inParallel[T: scala.reflect.ClassTag](n: Int, size: Int => Long)(task: Int => T): Array[T] = {
+    val pool = FlatFused.pool(flatThreads)
+    val order = (0 until n).sortBy(i => -size(i))
+    val futures = new Array[java.util.concurrent.Future[T]](n)
+    order.foreach(i => futures(i) = pool.submit(new java.util.concurrent.Callable[T] { def call(): T = task(i) }))
+    val result = new Array[T](n)
+    var i = 0
+    while (i < n) {
+      try result(i) = futures(i).get()
+      catch { case e: java.util.concurrent.ExecutionException => throw e.getCause }
+      i += 1
+    }
+    result
+  }
+
   def liveReport(): String = s"flat live: ${if (fusing) "unit-major" else "phase-major"}, peak ${live.peakCapacity} rows allocated, ${live.peakRows} written in kept forms"
 }
 
 object FlatFused {
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.fused")
+  private val threadsProp = Integer.getInteger("scalac.flat.threads", 0)
+
+  private[this] val pools = new java.util.concurrent.ConcurrentHashMap[Integer, java.util.concurrent.ExecutorService]
+  /** A pool of `n` daemon threads, kept for the JVM's life, so that a warm measurement does not start threads. */
+  def pool(n: Int): java.util.concurrent.ExecutorService = pools.computeIfAbsent(n, _ =>
+    java.util.concurrent.Executors.newFixedThreadPool(n, { (r: Runnable) =>
+      val t = new Thread(r, "scalac-flat-worker"); t.setDaemon(true); t
+    }))
 }

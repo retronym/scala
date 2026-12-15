@@ -168,6 +168,7 @@ trait Scopes extends api.Scopes { self: SymbolTable =>
     /** enter a scope entry
      */
     protected def enterEntry(e: ScopeEntry): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.SCOPE_ENTER)
       if (!isFindMemberScope) symbolEntered(e.sym)
       flushElemsCache()
       if (hashtable ne null)
@@ -270,6 +271,7 @@ trait Scopes extends api.Scopes { self: SymbolTable =>
     /** remove entry
      */
     def unlink(e: ScopeEntry): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.SCOPE_UNLINK)
       if (elems == e) {
         elems = e.next
       } else {

@@ -134,7 +134,7 @@ trait FlatConstructors { self: Constructors =>
     flatRows += in.n
 
     val pass = new UnitPass(unit)
-    pass.pkg(in, 0, Nil)
+    window.census.measure("constructors: flat pass")(pass.pkg(in, 0, Nil))
     val t2 = System.nanoTime
     passNs += t2 - t1
 
@@ -156,11 +156,11 @@ trait FlatConstructors { self: Constructors =>
         catch { case _: Unsupported => windowed = false; pass.fallbacks.foreach(f => f.outer.set(f.k, store, f.storeRow)) }
       if (!windowed) pass.fallbacks.lazyZip(trees).foreach((f, t) => store.orig(f.storeRow) = t)
     }
-    if (!check) pass.checkReads()
+    if (!check) window.census.measure("constructors: uninitialised-read check")(pass.checkReads())
     val t4 = System.nanoTime
     fallbackNs += t4 - t3 - pass.readsNs; readsNs += pass.readsNs
 
-    pass.applySymbolWrites()
+    window.census.measure("constructors: symbol writes")(pass.applySymbolWrites())
     writesNs += System.nanoTime - t4
     val result =
       if (windowed) window.finish(unit, form, ph)

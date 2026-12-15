@@ -85,7 +85,7 @@ trait FlatFlatten { self: Flatten =>
       val t1 = System.nanoTime
       exportNs += t1 - t0
       val lifted0 = lifts.lifted; val unlink0 = unlinkNs
-      lifts.flattenPackage(in, 0)
+      window.census.measure("flatten: table edits and unlinks")(lifts.flattenPackage(in, 0))
       val t2 = System.nanoTime
       passNs += (t2 - t1) - (unlinkNs - unlink0)
       if (lifts.lifted == lifted0) sharedUnits += 1

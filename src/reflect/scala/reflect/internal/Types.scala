@@ -749,6 +749,7 @@ trait Types
      *      = Int
      */
     def asSeenFrom(pre: Type, clazz: Symbol): Type = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.AS_SEEN_FROM)
       val start = if (settings.areStatisticsEnabled) statistics.pushTimer(typeOpsStack, asSeenFromNanos)  else null
       try {
         val trivial = (
@@ -1101,6 +1102,7 @@ trait Types
      *  @param stableOnly     If set, return only members that are types or stable values
      */
     def findMember(name: Name, excludedFlags: Long, requiredFlags: Long, stableOnly: Boolean): Symbol = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FIND_MEMBER)
       def findMemberInternal = findMemberInstance.using { findMember =>
         findMember.init(this, name, excludedFlags, requiredFlags, stableOnly)
         findMember()
@@ -1615,6 +1617,7 @@ trait Types
   protected def defineUnderlyingOfSingleType(tpe: SingleType): Unit = {
     val period = tpe.underlyingPeriod
     if (period != currentPeriod) {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.TYPE_CACHE)
       tpe.underlyingPeriod = currentPeriod
       if (!isValid(period)) {
         // [Eugene to Paul] needs review
@@ -1838,6 +1841,7 @@ trait Types
   protected def defineBaseTypeSeqOfCompoundType(tpe: CompoundType) = {
     val period = tpe.baseTypeSeqPeriod
     if (period != currentPeriod) {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.BASE_TYPES)
       tpe.baseTypeSeqPeriod = currentPeriod
       if (!isValidForBaseClasses(period)) {
         // If the BTS contains TypeVars, replace those with typerefs to the original type params before taking BTS,
@@ -1899,6 +1903,7 @@ trait Types
   protected def defineBaseClassesOfCompoundType(tpe: CompoundType): Unit = {
     val period = tpe.baseClassesPeriod
     if (period != currentPeriod) {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.BASE_TYPES)
       tpe.baseClassesPeriod = currentPeriod
       if (!isValidForBaseClasses(period)) {
         val start = if (settings.areStatisticsEnabled) statistics.pushTimer(typeOpsStack, baseClassesNanos) else null
@@ -2911,6 +2916,7 @@ trait Types
   protected def defineBaseTypeSeqOfTypeRef(tpe: TypeRef) = {
     val period = tpe.baseTypeSeqPeriod
     if (period != currentPeriod) {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.BASE_TYPES)
       tpe.baseTypeSeqPeriod = currentPeriod
       if (!isValidForBaseClasses(period)) {
         if (settings.areStatisticsEnabled) statistics.incCounter(typerefBaseTypeSeqCount)
@@ -4511,6 +4517,7 @@ trait Types
   private[this] var thisTypeProbe: ThisTypeProbe = _
 
   protected def unique[T <: Type](tp: T): T =  {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.UNIQUE)
     if (uniqueRunId != currentRunId) {
       if (typeRefProbe eq null) {
         typeRefProbe = new TypeRefProbe

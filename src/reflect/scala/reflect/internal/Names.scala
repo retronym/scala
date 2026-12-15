@@ -90,6 +90,7 @@ trait Names extends api.Names {
    *  @param len0 the length of the name. Negative lengths result in empty names.
    */
   final def newTermName(cs: Array[Char], offset: Int, len0: Int, cachedString: String): TermName = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.NAME_LOOKUP)
     def body = {
       require(offset >= 0, "offset must be non-negative, got " + offset)
       store.termFromChars(cs, offset, math.max(len0, 0), cachedString)
@@ -102,14 +103,18 @@ trait Names extends api.Names {
    *
    *  @param hash `String.hashCode` of the characters
    */
-  final def newTermNameHashed(cs: Array[Char], len: Int, hash: Int): TermName =
+  final def newTermNameHashed(cs: Array[Char], len: Int, hash: Int): TermName = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.NAME_LOOKUP)
     if (synchronizeNames) nameLock.synchronized(store.termFromHashed(cs, len, hash)) else store.termFromHashed(cs, len, hash)
+  }
 
   final def newTypeName(cs: Array[Char], offset: Int, len: Int, cachedString: String): TypeName =
     newTermName(cs, offset, len, cachedString).toTypeName
 
-  private def newTermNameFromString(s: String, cachedString: String): TermName =
+  private def newTermNameFromString(s: String, cachedString: String): TermName = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.NAME_LOOKUP)
     if (synchronizeNames) nameLock.synchronized(store.termFromString(s, cachedString)) else store.termFromString(s, cachedString)
+  }
 
   /** Create a term name from string. */
   @deprecatedOverriding("To synchronize, use `override def synchronizeNames = true`", "2.11.0") // overridden in https://github.com/scala-ide/scala-ide/blob/master/org.scala-ide.sdt.core/src/scala/tools/eclipse/ScalaPresentationCompiler.scala
@@ -945,6 +950,7 @@ trait Names extends api.Names {
     def isTypeName: Boolean = false
     def toTermName: TermName = this
     def toTypeName: TypeName = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.NAME_LOOKUP)
       def body = {
         // Re-computing the hash saves a field for storing it in the TermName
         val h = store.hash(this) & HASH_MASK

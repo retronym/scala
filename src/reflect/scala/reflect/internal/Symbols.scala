@@ -33,7 +33,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
   protected var ids = 0
   def getCurrentSymbolIdCount: Int = ids
 
-  protected def nextId() = { ids += 1; ids }
+  protected def nextId() = { scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.SYM_NEW); ids += 1; ids }
 
   /** Used to keep track of the recursion depth on locked symbols */
   private[this] var _recursionTable = Map.empty[Symbol, Int]
@@ -252,6 +252,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     final def rawname: NameType = _rawname.asInstanceOf[NameType]
     final def name: NameType = if (needsFlatClasses) flattenedName else _rawname.asInstanceOf[NameType]
     def name_=(n: Name): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.NAME_WRITE)
       if (shouldLogAtThisPhase) {
         def msg = s"In $owner, renaming $name -> $n"
         if (isSpecialized) debuglog(msg) else log(msg)
@@ -768,8 +769,8 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     /** Does symbol have ALL the flags in `mask` set? */
     final def hasAllFlags(mask: Long): Boolean = getFlag(mask) == mask
 
-    def setFlag(mask: Long): this.type   = { _rawflags |= mask ; this }
-    def resetFlag(mask: Long): this.type = { _rawflags &= ~mask ; this }
+    def setFlag(mask: Long): this.type   = { scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FLAG_WRITE); _rawflags |= mask ; this }
+    def resetFlag(mask: Long): this.type = { scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FLAG_WRITE); _rawflags &= ~mask ; this }
     def resetFlags(): Unit               = { rawflags = 0 }
 
     /** Default implementation calls the generic string function, which
@@ -796,8 +797,8 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
       (fs | ((fs & LateFlags) >>> LateShift)) & ~((fs & AntiFlags) >>> AntiShift)
     }
 
-    def flags_=(fs: Long) = _rawflags = fs
-    def rawflags_=(x: Long): Unit = { _rawflags = x }
+    def flags_=(fs: Long) = { scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FLAG_WRITE); _rawflags = fs }
+    def rawflags_=(x: Long): Unit = { scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FLAG_WRITE); _rawflags = x }
 
     final def hasGetter = isTerm && nme.isLocalName(name)
 
@@ -1272,6 +1273,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     // e.g. after flatten all classes are owned by package classes, there are lots and
     // lots of these to be declared (or more realistically, discovered.)
     def owner_=(owner: Symbol): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.OWNER_WRITE)
       saveOriginalOwner(this)
       assert(isCompilerUniverse, "owner_= is not thread-safe; cannot be run in reflexive code")
       if (traceSymbolActivity)
@@ -1603,6 +1605,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     }
 
     private def completeInfo(): Unit = try {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.COMPLETE)
       assert(infos ne null, this.name)
       assert(infos.prev eq null, this.name)
       val tp = infos.info
@@ -1645,6 +1648,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     }
 
     def info_=(info: Type): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.SET_INFO)
       assert(info ne null, "Can't assign a null type")
       if (infos ne null) {
         if (isClass && infos.info.isComplete) classInfoReplaced()
@@ -1777,6 +1781,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     }
 
     private def transformInfos(infos0: TypeHistory, curPhase: Phase, curPeriod: Period): TypeHistory = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.INFO_TRANSFORM)
       assertCorrectThread()
       var infos = infos0
       var itr = nextFrom(phaseId(_validTo))
@@ -3375,6 +3380,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
 
     private def tyconCacheNeedsUpdate = (tyconCache eq null) || tyconRunId != currentRunId
     private def setTyconCache(tycon: Type): Unit = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.TYPE_CACHE)
       tyconCache = tycon
       tyconRunId = currentRunId
       assert(tyconCache ne null, this)
@@ -3395,6 +3401,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
       if (isInitialized)
         tpePeriod = currentPeriod
 
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.TYPE_CACHE)
       tpeCache = NoType // cycle marker
       val noTypeParams = phase.erasedTypes && this != ArrayClass || unsafeTypeParams.isEmpty
       tpeCache = newTypeRef(
@@ -3582,6 +3589,7 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
     override def thisType: Type = {
       val period = thisTypePeriod
       if (period != currentPeriod) {
+        scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.TYPE_CACHE)
         if (!isValid(period)) thisTypeCache = ThisType(this)
         thisTypePeriod = currentPeriod
       }

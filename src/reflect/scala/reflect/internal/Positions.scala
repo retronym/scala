@@ -403,6 +403,7 @@ trait Positions extends api.Positions { self: SymbolTable =>
    *  This means: Set position of a node and position all its unpositioned children.
    */
   def atPos[T <: Tree](pos: Position)(tree: T): tree.type = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.AT_POS)
     if (useOffsetPositions || !pos.isOpaqueRange) {
       posAssigner.pos = pos
       posAssigner.traverse(tree)

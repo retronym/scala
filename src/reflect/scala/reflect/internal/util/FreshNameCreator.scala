@@ -26,6 +26,7 @@ class FreshNameCreator(creatorPrefix: String = "") {
    * call to this function (provided the prefix does not end in a digit).
    */
   def newName(prefix: String): String = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.FRESH_NAME)
     val safePrefix = NameTransformer.encode(prefix)
     val idx = allocateCounter(safePrefix).incrementAndGet()
     assemble(safePrefix, idx)

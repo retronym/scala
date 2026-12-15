@@ -281,6 +281,7 @@ abstract class SymbolTable extends macros.Universe
   }
 
   final def phase_=(p: Phase): Unit = {
+    scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.PHASE_WRITE)
     ph = p
     per = period(currentRunId, p.id)
   }

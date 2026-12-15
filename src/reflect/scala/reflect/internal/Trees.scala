@@ -113,8 +113,10 @@ trait Trees extends api.Trees {
     override def hashCode(): Int = System.identityHashCode(this)
     override def equals(that: Any) = this eq that.asInstanceOf[AnyRef]
 
-    override def duplicate: this.type =
+    override def duplicate: this.type = {
+      scala.reflect.internal.util.SharedStateCounters.inc(scala.reflect.internal.util.SharedStateCounters.DUPLICATE)
       (duplicator transform this).asInstanceOf[this.type]
+    }
   }
 
   abstract class TreeContextApiImpl extends TreeApi { this: Tree =>

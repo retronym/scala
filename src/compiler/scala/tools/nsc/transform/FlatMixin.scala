@@ -152,10 +152,10 @@ trait FlatMixin { self: Mixin =>
       val exportedRows = in.n; val exported = out.n
       val classRows = mutable.ArrayBuffer.empty[(Members, Int)]
       collectClasses(in, 0, classRows)
-      classRows.foreach { case (pkg, k) => guard(pkg.buf(k), pkg.start(k)) }
+      window.census.measure("mixin: class guards")(classRows.foreach { case (pkg, k) => guard(pkg.buf(k), pkg.start(k)) })
       if (form ne null) undo = new window.Snapshot(form)
       val tr = new MixinTransformer(unit)
-      classRows.foreach { case (pkg, k) => flatClass(tr, pkg.buf(k), pkg.start(k)) }
+      window.census.measure("mixin: classes (member stage, definitions, edits)")(classRows.foreach { case (pkg, k) => flatClass(tr, pkg.buf(k), pkg.start(k)) })
       classes += classRows.length
       val t2 = System.nanoTime
       val result = if (form ne null) window.finish(unit, form, ph) else flatTrees.importTree(in, 0)
