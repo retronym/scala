@@ -1,6 +1,6 @@
 # One flat form across the late phases
 
-Status: `-Yflat-window` runs constructors, flatten, mixin and cleanup over one export per unit; `-Yflat-window6` runs all six flat phases, lambdalift to delambdafy, over one export per unit. Both are byte-identical on Pekko, the standard library, reflect and the compiler, and partest `pos`, `run` and `jvm` pass with each, with and without `-Yflat-check`. On Pekko (laptop, indicative) the four-phase window beats scalac's four tree phases by 9 to 25 ms of about 145; the six-phase window beats scalac's six tree phases by 64 to 69 ms of 274 to 332, and neither shows in the whole compile. Read `DESIGN.md` and the `ports/` notes first.
+Status: `-Yflat-window` runs constructors, flatten, mixin and cleanup over one export per unit; `-Yflat-window6` runs all six flat phases, lambdalift to delambdafy, over one export per unit; `-Yflat-window7` adds posterasure at the front, so the export is paid in posterasure's slot (`ports/posterasure-port.md`). The first two are byte-identical on Pekko, the standard library, reflect and the compiler, and partest `pos`, `run` and `jvm` pass with each, with and without `-Yflat-check`. On Pekko (laptop, indicative) the four-phase window beats scalac's four tree phases by 9 to 25 ms of about 145; the six-phase window beats scalac's six tree phases by 64 to 69 ms of 274 to 332; the seven-phase window takes 204 ms against 220 for the six-phase window with tree posterasure and 312 for the seven tree phases (all `-no-specialization`); none shows in the whole compile. `-Yflat-window7` is byte-identical on Pekko and the library, reflect and compiler sources with 0 mismatches; the compiler's test suite has not been run with it. Read `DESIGN.md` and the `ports/` notes first.
 
 ## What the window does
 
@@ -25,6 +25,10 @@ Each flat phase alone exports `unit.body` and imports its result, and export cos
 - **A lifted block expression.** When the expression of a block is a local definition that lambdalift lifts, as specialization leaves local methods, the block keeps an `EmptyTree` row as its expression.
 - **Delambdafy reads the kept form.** A row an earlier phase built has no tree: delambdafy imports such a row where it reads one (an outer argument, a reference it renames), and retypes its type column when it makes a lambda body static. The function itself is read from its row's tree, as no earlier phase changes a function's attributes or parameters. The window's last import is delambdafy's own, which rebuilds templates without symbol, type or position, and keeps the lambda factory calls' `LambdaMetaFactoryCapable` attachments, which ride on the trees scalac built for them. Positions that cleanup makes transient are dropped after that import.
 - Statistics are reset in the window's first phase and the `flat window:` line is written by its last; the line counts the units kept from the first phase to the last.
+
+## Seven phases: `-Yflat-window7`
+
+`-Yflat-window7` (system property `scalac.flat.window7`) implies `-Yflat-posterasure` and `-Yflat-window6`, and exports each unit at the start of posterasure. Lambdalift reads its input by row position, so posterasure leaves a fresh export of its result: it retypes rows and their trees in place, and a unit with a rewrite has its rewritten chunks adopted and its rows copied into one new buffer. Under `-Xasync` the async phase sits between posterasure and lambdalift and the window ends after posterasure.
 
 ## `unit.body` between the phases
 

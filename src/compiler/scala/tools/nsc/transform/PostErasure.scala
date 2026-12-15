@@ -16,7 +16,7 @@ package transform
 /** This phase maps ErasedValueTypes to the underlying unboxed representation and
  *  performs peephole optimizations.
  */
-trait PostErasure extends InfoTransform with TypingTransformers with scala.reflect.internal.transform.PostErasure {
+trait PostErasure extends InfoTransform with TypingTransformers with scala.reflect.internal.transform.PostErasure with FlatPostErasure {
   val global: Global
 
   import global._
@@ -26,6 +26,9 @@ trait PostErasure extends InfoTransform with TypingTransformers with scala.refle
 
   def newTransformer(unit: CompilationUnit): AstTransformer = new PostErasureTransformer(unit)
   override def changesBaseClasses = false
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (flatPosterasureOn || flatPosterasureCensus) new FlatPhase(prev) else super.newPhase(prev)
 
   class PostErasureTransformer(unit: CompilationUnit) extends TypeAssigner {
     override def transform(tree: Tree) = {

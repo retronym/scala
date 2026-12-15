@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review. Six phases are ported (lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit and `-Yflat-window6` all six (`WINDOW.md`).
+Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`).
 
 ## Problem
 
@@ -287,6 +287,7 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Export buffers sized exactly.
 - DONE Mixin's forwarders written as rows rather than built, typed and exported (`ports/mixin-port.md`).
 - DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases, partest with the check; factory calls written as rows, scalac still builds each boxing bridge.
+- DONE Posterasure as the window's first phase (`-Yflat-posterasure`, `-Yflat-window7`, `ports/posterasure-port.md`): types mapped in place through a per-type cache, casts and unboxes removed in the members that have one; byte-identical on Pekko, the library and the compiler; the export moves from lambdalift's slot to posterasure's, which stays level with its tree phase.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
 
