@@ -295,6 +295,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YflatCleanup    = BooleanSetting    ("-Yflat-cleanup", "Measurement only: run cleanup over flat trees where it can.")
   val YflatCheck      = BooleanSetting    ("-Yflat-check", "Measurement only: with -Yflat-cleanup, also run the tree cleanup and compare.")
   val YflatFlatten    = BooleanSetting    ("-Yflat-flatten", "Measurement only: lift nested classes as edits of flat member tables; implies -Yflatten-skip-types.")
+  val YflatMixin      = BooleanSetting    ("-Yflat-mixin", "Measurement only: add mixin's new definitions as edits of flat member tables.")
   val YflattenSkipTypes = BooleanSetting  ("-Yflatten-skip-types", "Measurement only: flatten keeps the prefixes of nested class types, and does not walk member bodies.")
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")

@@ -21,7 +21,7 @@ import scala.reflect.NameTransformer
 import scala.reflect.internal.util.ListOfNil
 
 
-abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis with TypingTransformers {
+abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis with TypingTransformers with FlatMixin {
   import global._
   import definitions._
   import CODE._
@@ -422,6 +422,9 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
   protected def newTransformer(unit: CompilationUnit): AstTransformer =
     new MixinTransformer(unit)
 
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (settings.YflatMixin.value) new FlatPhase(prev) else super.newPhase(prev)
+
   class MixinTransformer(unit : CompilationUnit) extends TypeAssigner with AccessorTreeSynthesis {
     /** The rootContext used for typing */
     private val rootContext =
@@ -442,41 +445,55 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
      *  - For every non-trait class, assign null to singly used private fields after use in lazy initialization.
      */
     private def preTransform(tree: Tree): Tree = {
-      val sym = tree.symbol
       tree match {
-        case Template(parents, self, body) =>
-          typers.enterFromRoot(tree, currentOwner)
-          exitingMixin(currentOwner.owner.info)//todo: needed?
-
-          if (!currentOwner.isTrait && !isPrimitiveValueClass(currentOwner))
-            addMixedinMembers(currentOwner, unit)
-          else if (currentOwner.isTrait)
-            publicizeTraitMethods(currentOwner)
-
-          if (!currentOwner.isTrait)
-            nullables(currentOwner) = lazyValNullables(currentOwner, body)
-
+        case Template(_, _, body) =>
+          enterTemplate(tree, body)
           tree
         case dd: DefDef if dd.symbol.name.endsWith(nme.LAZY_SLOW_SUFFIX) =>
-          val fieldsToNull = nullables.getOrElse(sym.enclClass, Map()).getOrElse(sym, Nil)
-          if (fieldsToNull.isEmpty) dd
-          else {
-            deriveDefDef(dd) {
-              case blk@Block(stats, expr) =>
-                assert(dd.symbol.originalOwner.isClass, dd.symbol)
-                def nullify(sym: Symbol) = {
-                  sym.accessedOrSelf.setFlag(MUTABLE)
-                  Select(gen.mkAttributedThis(sym.enclClass), sym.accessedOrSelf) === NULL
-                }
-                val stats1 = stats ::: fieldsToNull.map(nullify)
-                treeCopy.Block(blk, stats1, expr)
-              case tree =>
-                devWarning("Unexpected tree shape in lazy slow path")
-                tree
-            }
-          }
-
+          nullLazyFields(dd)
         case _ => tree
+      }
+    }
+
+    /** The template's part of preTransform: the member stage, and the fields each `$lzycompute` method nulls. */
+    private[transform] def enterTemplate(tree: Tree, body: List[Tree]): Unit = {
+      typers.enterFromRoot(tree, currentOwner)
+      exitingMixin(currentOwner.owner.info)//todo: needed?
+
+      if (!currentOwner.isTrait && !isPrimitiveValueClass(currentOwner))
+        addMixedinMembers(currentOwner, unit)
+      else if (currentOwner.isTrait)
+        publicizeTraitMethods(currentOwner)
+
+      if (!currentOwner.isTrait)
+        nullables(currentOwner) = lazyValNullables(currentOwner, body)
+    }
+
+    private[transform] def typersDepth: Int = typers.depth
+    private[transform] def typersDepth_=(d: Int): Unit = typers.depth = d
+
+    /** Whether some `$lzycompute` method of `clazz` nulls a field. */
+    private[transform] def nullsFields(clazz: Symbol): Boolean = nullables.get(clazz).exists(_.nonEmpty)
+
+    /** The `$lzycompute` method `dd`, nulling the fields it alone uses after it initialises the lazy value. */
+    private[transform] def nullLazyFields(dd: DefDef): Tree = {
+      val sym = dd.symbol
+      val fieldsToNull = nullables.getOrElse(sym.enclClass, Map()).getOrElse(sym, Nil)
+      if (fieldsToNull.isEmpty) dd
+      else {
+        deriveDefDef(dd) {
+          case blk@Block(stats, expr) =>
+            assert(dd.symbol.originalOwner.isClass, dd.symbol)
+            def nullify(sym: Symbol) = {
+              sym.accessedOrSelf.setFlag(MUTABLE)
+              Select(gen.mkAttributedThis(sym.enclClass), sym.accessedOrSelf) === NULL
+            }
+            val stats1 = stats ::: fieldsToNull.map(nullify)
+            treeCopy.Block(blk, stats1, expr)
+          case tree =>
+            devWarning("Unexpected tree shape in lazy slow path")
+            tree
+        }
       }
     }
 
@@ -551,6 +568,15 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       * @param clazz The class to which definitions are added
       */
     private def addNewDefs(clazz: Symbol, stats: List[Tree]): List[Tree] = {
+      val (newDefs, stats1) = templateEdits(clazz, stats)
+      newDefs ::: stats1.filter(_ ne null)
+    }
+
+    /**
+     * The steps of `addNewDefs`, reported against `stats`: the definitions to prepend, and for each statement its
+     * replacement, the same tree when unchanged, or null when it is dropped.
+     */
+    private[transform] def templateEdits(clazz: Symbol, stats: List[Tree]): (List[Tree], List[Tree]) = {
       val accessorSynth = new UncheckedAccessorSynth(clazz)
       import accessorSynth._
 
@@ -574,13 +600,22 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
         }
       }
 
-      val implementedAccessors = implementWithNewDefs(stats)
+      val newDefs = accessorSynth.newDefs
+      val implementedAccessors = implementWithNewDefs(stats).drop(newDefs.length)
 
+      val kept =
       if (clazz.isTrait)
         implementedAccessors filter {
           case vd: ValDef => assert(vd.symbol.hasFlag(PRESUPER | PARAMACCESSOR), s"unexpected valdef $vd in trait $clazz"); false
           case _ => true
         }
+      else implementedAccessors
+      def aligned(complete: Tree => Tree): List[Tree] = {
+        var rest = kept
+        stats.map { s => if (!rest.isEmpty && (rest.head eq s)) { rest = rest.tail; complete(s) } else null }
+      }
+
+      if (clazz.isTrait) (newDefs, aligned(identity))
       else {
         /* If `stat` is a superaccessor, complete it by adding a right-hand side.
          * Note: superaccessors are always abstract until this point.
@@ -603,7 +638,8 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
             stat
         }
 
-        implementedAccessors map completeSuperAccessor
+        val newDefs1 = newDefs map completeSuperAccessor
+        (newDefs1, aligned(completeSuperAccessor))
       }
     }
 
@@ -628,11 +664,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
 
           // add all new definitions to current class or interface
           val statsWithNewDefs = addNewDefs(currentOwner, body)
-          statsWithNewDefs foreach {
-            case dd: DefDef if isTraitMethodRequiringStaticImpl(dd) =>
-              dd.symbol.updateAttachment(NeedStaticImpl)
-            case _ =>
-          }
+          markStaticImpls(statsWithNewDefs)
           treeCopy.Template(tree, parents1, self, statsWithNewDefs)
 
         case Select(qual, name) if sym.owner.isTrait && !sym.isMethod =>
@@ -669,6 +701,13 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       finally typers.depth = saved
     }
   }
+
+  private[transform] def markStaticImpls(stats: List[Tree]): Unit =
+    stats foreach {
+      case dd: DefDef if isTraitMethodRequiringStaticImpl(dd) =>
+        dd.symbol.updateAttachment(NeedStaticImpl)
+      case _ =>
+    }
 
   private def isTraitMethodRequiringStaticImpl(dd: DefDef): Boolean = {
     val sym = dd.symbol
