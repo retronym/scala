@@ -620,7 +620,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       import accessorSynth._
 
       // for all symbols `sym` in the class definition, which are mixed in by mixinTraitMembers
-      for (sym <- clazz.info.decls ; if sym hasFlag MIXEDIN) {
+      clazz.info.decls.foreach { sym => if (sym hasFlag MIXEDIN) {
         // if current class is a trait, add an abstract method for accessor `sym`
         // ditto for a super accessor (will get an RHS in completeSuperAccessor)
         if (clazz.isTrait || sym.isSuperAccessor) addDefDef(sym)
@@ -639,7 +639,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
           if (made ne null) addMade(made)
           else addDefDef(sym, Apply(SuperSelect(clazz, sym.alias), sym.paramss.head.map(Ident(_))))
         }
-      }
+      }}
 
       val newDefs = accessorSynth.newDefs
       val implementedAccessors = implementWithNewDefs(stats).drop(newDefs.length)

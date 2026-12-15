@@ -66,9 +66,11 @@ trait FlatMixin { self: Mixin =>
     val params = paramss.head
     val mods = Modifiers(sym.flags)
     if (sym.typeParams.nonEmpty) return built("type parameters")
-    val resTpe = clazz.thisType.memberType(sym).finalResultType
+    // After erasure `asSeenFrom` from a class other than `Array` is the identity, so a member type is the member's type.
+    assert(phase.erasedTypes, phase)
+    val resTpe = sym.tpeHK.finalResultType
     val superTpe = alias.owner.tpe
-    val selTpe = superTpe.memberType(alias)
+    val selTpe = alias.tpeHK
     val appTpe = selTpe match {
       case mt: MethodType if sameLength(mt.params, params) => mt.resultType
       case _ => return built("alias is not a method of that arity")
@@ -94,7 +96,7 @@ trait FlatMixin { self: Mixin =>
     o.leaf(Tags.THIS, clazz, clazz.thisType.underlying, clazz.name, null)
     o.close(); o.close()
     ps = params
-    while (!ps.isEmpty) { val p = ps.head; o.leaf(Tags.IDENT, p, NoPrefix.memberType(p), p.name, null); ps = ps.tail }
+    while (!ps.isEmpty) { val p = ps.head; o.leaf(Tags.IDENT, p, p.tpeHK, p.name, null); ps = ps.tail }
     o.close()
     o.close()
     if (madeCount == made.length) made = java.util.Arrays.copyOf(made, madeCount * 2)
