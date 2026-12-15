@@ -1,0 +1,25 @@
+loop-capture.scala:16: error: implementation restriction: function refers to local value `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the function sees the value from the latest iteration rather than its own
+      fs += (() => x)
+                   ^
+loop-capture.scala:26: error: implementation restriction: function refers to local value `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the function sees the value from the latest iteration rather than its own
+      fs += Future(x)
+                   ^
+loop-capture.scala:38: error: implementation restriction: function refers to local variable `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the function sees the value from the latest iteration rather than its own
+      fs += (() => { x += 1; x })
+                     ^
+loop-capture.scala:49: error: implementation restriction: local class refers to local value `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the local class sees the value from the latest iteration rather than its own
+      class C { override def toString = x.toString }
+                                        ^
+loop-capture.scala:61: error: implementation restriction: local object refers to local value `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the local object sees the value from the latest iteration rather than its own
+      object O { override def toString = x.toString }
+                                         ^
+loop-capture.scala:73: error: implementation restriction: local method refers to local value `x` that is defined in a loop containing `await`; all iterations of the loop share one `x`, so the local method sees the value from the latest iteration rather than its own
+      def m = x
+              ^
+loop-capture.scala:87: error: implementation restriction: function refers to lazy value `l` that is defined in a loop containing `await`; all iterations of the loop share one `l`, so the function sees the value from the latest iteration rather than its own
+      fs += (() => l)
+                   ^
+loop-capture.scala:88: error: implementation restriction: function refers to local object `O` that is defined in a loop containing `await`; all iterations of the loop share one `O`, so the function sees the value from the latest iteration rather than its own
+      fs += (() => O)
+                   ^
+8 errors
