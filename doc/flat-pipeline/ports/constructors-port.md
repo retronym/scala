@@ -15,13 +15,13 @@ The phase is a set of member-table edits per class, plus new rows where scalac b
 | Member order | `Members.select`: other members in order, then the primary constructor, then the auxiliary ones, without the moved statements and omitted accessors | 3,860 of 3,948 classes reordered |
 | Parameter copies | New rows `this.f = p`, and for `$outer` `if (p eq null) throw null else this.f = p`, at the head of the constructor | 3,661 |
 | Moves into the constructor | A new chunk for the primary constructor: copies, its own statements, then val initialisers (as `this.f = rhs` around the moved rows) and template statements in template order, then the fence as a `FRESH` row of a tree typed once per run; each moved val keeps a chunk with an `EMPTY` right-hand side | 5,014 trees, 66 fences |
-| Reference rewrite | `intoConstructor`'s rewrite as a mini-phase run by `Driver.run` while the moved rows are copied into the constructor chunk; a replaced node becomes a new `IDENT` row | 2,256 references |
-| Omittable accessors | A scan for `SELECT` rows over the members that stay, the auxiliary constructors and the nested classes' rows, following the bodies of used outer accessors; omitted members leave the table | 1,611 accessors |
+| Reference rewrite | `intoConstructor`'s rewrite while the moved rows are copied into the constructor chunk: classification notes which moved trees hold a reference to rewrite, the others are copied as blocks, and in the rest only the rows above a replaced node are copied one by one; a replaced node becomes a new `IDENT` row | 2,256 references |
+| Omittable accessors | A scan for `SELECT` rows over the members that stay, the auxiliary constructors and the nested classes' rows, following the bodies of used outer accessors, until no candidate is left; omitted members leave the table | 1,611 accessors |
 | Trait accessors | A getter's body moves as a call of its setter; the getter and setter keep chunks with empty bodies | 31 classes |
 
-The phase's symbol-table writes are collected during the pass and made on import, before the trees are rebuilt: owner changes of definitions in moved rows (`VALDEF`, `LABELDEF`, `FUNCTION`, `BIND` and the other definition tags, with `InvalidateTypeCaches` as `changeOwner` does), the unlinks of omitted accessors from the class's decls, and `OuterArgCanBeElided` on the constructor. On Pekko that is 593 owner changes and 1,611 unlinks, the survey's numbers. Without the owner changes the classfiles are still identical on Pekko (measured with the first three steps), so no later phase there turns those owners into bytes; they are made to keep the symbol table as scalac leaves it.
+The phase's symbol-table writes are collected during the pass and made on import, before the trees are rebuilt: owner changes of definitions in moved rows (`VALDEF`, `LABELDEF`, `FUNCTION`, `BIND` and the other definition tags, with `InvalidateTypeCaches` as `changeOwner` does; recorded only for moved trees that classification saw define something), the unlinks of omitted accessors from the class's decls, and `OuterArgCanBeElided` on the constructor. On Pekko that is 593 owner changes and 1,611 unlinks, the survey's numbers. Without the owner changes the classfiles are still identical on Pekko (measured with the first three steps), so no later phase there turns those owners into bytes; they are made to keep the symbol table as scalac leaves it.
 
-Types of new rows are the constants of the survey's templates (`Unit` for assignments and conditionals, `Boolean` for `eq`, the null constant type, `Nothing` for `throw`, the class's `this` type, `memberType` of the field or setter seen from it, the parameter's type). A moved initialiser or copied parameter whose type does not conform to the field's falls back, so the adaptation `adapt` would insert is never needed; on Pekko and the library none does.
+Types of new rows are the constants of the survey's templates (`Unit` for assignments and conditionals, `Boolean` for `eq`, the null constant type, `Nothing` for `throw`, the class's `this` type, the field's or setter's type seen from it, the parameter's type; after erasure a field's or parameter's type seen from the class is its info). A moved initialiser or copied parameter whose type does not conform to the field's falls back, so the adaptation `adapt` would insert is never needed; on Pekko and the library none does.
 
 ## What falls back, and why
 
@@ -41,7 +41,7 @@ On the library 2,431 classes are flat and 182 tree; 531 units are all flat, 9 mi
 
 ## What is still tree-side
 
-- Reads through scalac's symbols: `constrParamAccessors` and `decls` for the parameter copies and omission candidates, `isEffectivelyFinal`, `isOverridingSymbol` and `outerSource` for outer accessors, `specializeTypes.possiblySpecialized` (phase travel to typer), `enteringErasure` for whether a val is memoized, `exitingPickler(isAnonymousClass)` and `originalOwner` for the outer argument, `referenced` and `setterIn` for trait accessors, `memberType` and `<:<` for the types of new rows.
+- Reads through scalac's symbols: one pass over the class's scope entries for the parameter accessors, the omission candidates and `specInstance$`; DelayedInit subclassing from the parents, memoized per run by symbol id, rather than from a base type sequence built afresh at this phase; `isEffectivelyFinal`, `isOverridingSymbol` (asked only of outer accessors left unused) and `outerSource` for outer accessors, each behind a test of the name's characters; `specializeTypes.possiblySpecialized` (phase travel to typer); `enteringErasure` for whether a val is memoized, only for vals whose type erasure can have made from a constant type; `exitingPickler(isAnonymousClass)` and `originalOwner` for the outer argument; `referenced` and `setterIn` for trait accessors; the infos of fields and parameters and `<:<` for the types of new rows. Accessors are matched to parameters, and parameters checked against conflicting fields, by comparing name characters, without interning derived names; `constrParamFor` is asked only for names with a `$`.
 - The uninitialised-read warning runs `checkUninitializedReads` on each flat class's tree before the phase, as the survey suggested.
 - The fence's tree is typed once per run by a `TypeAssigner` and stamped out by the importer.
 
@@ -58,26 +58,36 @@ The tree phase is not idempotent on the symbol table: once it has unlinked the o
 
 ## Timing
 
-In one JVM, eight compiles of Pekko per run with the loop harness, two alternating rounds of each build, on the laptop with other work running: indicative only, not a perflab measurement. The ranges are over the last four compiles of both rounds.
+CPU time on Pekko, from async-profiler samples taken in one JVM after ten warm-up compiles, alternating the tree phase (with `-Yflat-check`, whose tree half is the tree phase) and the flat phase, six compiles of each, two rounds; on the laptop with other work running, so indicative only.
 
 | | ms per compile |
 |---|---|
-| Tree constructors, whole phase | 28 to 38 |
-| Flat constructors, whole phase | 38 to 52 |
+| Tree constructors, whole phase | 23 to 27 |
+| Flat constructors, whole phase | 35 to 39 |
 
 | Part of the flat phase | ms |
 |---|---|
-| Export from trees, with member tables (901k rows) | 14 to 23 |
-| Flat pass: classification, omittable scan, new and copied rows, table edits | 16 to 25 |
-| Symbol-table writes and import | 4.7 to 5.8 |
-| Uninitialised-read check on the trees | 1.8 to 2.4 |
+| Export from trees, with member tables | 17 to 20 |
+| Flat pass | 10.5 to 12.5 |
+| Import | 2.4 to 3.2 |
+| Symbol-table writes | 1.2 to 1.4 |
+| Uninitialised-read check on the trees | 1.3 to 2.1 |
+
+Where the flat pass goes, as shares of its samples:
+
+- Infos of the class and its members brought to this phase (`transformInfos`: lambdalift, erasure), about 13%. Later phases would pay it anyway, and the tree phase pays it too.
+- `primaryConstructor`'s scope lookup, about 6%; `memberType` of the members that keep a field or setter type, about 8%, mostly building `ThisType`s and `TypeRef`s.
+- Classification's own work (reading decls, the omittable scan, matching accessors to parameters, DelayedInit), about 25%, spread over many small costs.
+- New and copied rows, the member-table edits and the constructor rebuild, about 20%.
+- `isOverridingSymbol` for outer accessors left unused, about 4%.
+
+Import with the symbol-table writes is 4 to 4.5 ms, mostly rebuilding the templates and class definitions of the 3,860 reordered classes; it is the kernel's, not this port's.
 
 What the numbers say:
 
 - Alone, the flat phase costs more than the tree phase, and the export is why: it walks every method body, while the tree phase reads only templates, the moved trees and the members the omittable analysis visits. Constructors is a phase that pays for export only inside a wider window.
-- The pass is not yet the cheap scan that cleanup's is. It reads scalac's symbols for every class (decls, `isSubClass`, `memberType`, `enteringErasure` per val) and scans whole method bodies for the omittable analysis; which of these dominates has not been profiled.
-- Import is cheap, as for cleanup: unchanged members are the trees they were exported from.
+- Without the export, pass, import and writes come to 14 to 17 ms against the tree phase's 23 to 27. Getting them under 10 ms needs work outside this port: info transforms that are already due, a cheaper template rebuild in the importer, or the omittable scan folded into the export, which already visits every `SELECT`.
 
 ## Next step
 
-Profile the flat pass to find what its 16 to 25 ms go to, since it is the part a wider window keeps. Then widen the window from constructors through cleanup so that Pekko is exported once for both, with flatten and mixin still taking their tree phases between them until they are ported. That moves the per-class fallback into the kernel: a class that takes a tree phase inside the window has to be exported again for the phases after it.
+Widen the window from constructors through cleanup so that Pekko is exported once for both, with flatten and mixin still taking their tree phases between them until they are ported. That moves the per-class fallback into the kernel: a class that takes a tree phase inside the window has to be exported again for the phases after it. Within the window, the omittable scan can read the `SELECT` rows the export already lists rather than rescanning bodies.
