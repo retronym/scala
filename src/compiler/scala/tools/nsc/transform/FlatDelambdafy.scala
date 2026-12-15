@@ -67,14 +67,14 @@ trait FlatDelambdafy { self: Delambdafy =>
 
   private object dlStats {
     var flatUnits, fallbackUnits, classes, renamed, lambdas, bridges, targetsStatic, targetsSelf, liftedStatic, elided, retyped, copiedMembers, mismatches, writeMismatches = 0
-    var members, membersWithSites, rowLambdas = 0
+    var members, membersWithSites, rowLambdas, bridgedRowLambdas = 0
     val lambdaReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     var flatRows, copiedRows, fallbackRows, visitedRows, blockRows, pathRows = 0L
     var exportNs, thisRefsNs, passNs, copyNs, lambdaNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; fallbackUnits = 0; classes = 0; renamed = 0; lambdas = 0; bridges = 0; targetsStatic = 0; targetsSelf = 0; liftedStatic = 0; elided = 0; retyped = 0; copiedMembers = 0; mismatches = 0; writeMismatches = 0
-      members = 0; membersWithSites = 0; rowLambdas = 0; lambdaReasons.clear()
+      members = 0; membersWithSites = 0; rowLambdas = 0; bridgedRowLambdas = 0; lambdaReasons.clear()
       flatRows = 0; copiedRows = 0; fallbackRows = 0; visitedRows = 0; blockRows = 0; pathRows = 0
       exportNs = 0; thisRefsNs = 0; passNs = 0; copyNs = 0; lambdaNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
       reasons.clear()
@@ -100,7 +100,7 @@ trait FlatDelambdafy { self: Delambdafy =>
         s"export ${ms(exportNs)}, pre-scan (this-reference analysis and sites) ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which per class ${ms(passNs - copyNs)}, copying ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
         (if (flatCheckOn) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
-      lines += (s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
+      lines += (s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows ($bridgedRowLambdas with a boxing bridge built by scalac)" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
       scala.tools.nsc.flat.FlatWindow.log(reporter.echo(_), lines.toList, currentRun.units.map(_.source.path).take(1).mkString)
     }
   }
@@ -544,24 +544,12 @@ trait FlatDelambdafy { self: Delambdafy =>
         r += 1
       }
       val (functionalInterface, isSpecialized, samUserDefined, synthCls) = tr.lambdaInterface(fun, target)
-      val sam =
-        if (samUserDefined ne NoSymbol) NoSymbol
-        else {
-          var s = sams.get(functionalInterface)
-          if (s eq null) { s = builtinSam(functionalInterface, isSpecialized); sams.put(functionalInterface, s) }
-          s
-        }
-      val reason =
-        if (samUserDefined ne NoSymbol) "user-defined SAM type"
-        else if (!isSpecialized && needsBoxingBridge(target, sam)) "boxing bridge"
-        else if (free.exists(v => v.owner.isClass || v.owner.isStaticOwner)) "capture of a member"
-        else null
       val res =
-        if (reason ne null) {
-          lambdaReasons(reason) += 1
+        if (free.exists(v => v.owner.isClass || v.owner.isStaticOwner)) {
+          lambdaReasons("capture of a member") += 1
           tr.atOwner(owner)(tr.mkLambdaMetaFactoryCall(fun, target, functionalInterface, samUserDefined, synthCls, isSpecialized, free))
         } else {
-          stampLambda(fun, target, functionalInterface, sam, free, owner)
+          stampLambda(fun, target, functionalInterface, isSpecialized, samUserDefined, synthCls, free, owner)
           rowLambdas += 1
           null
         }
@@ -570,8 +558,13 @@ trait FlatDelambdafy { self: Delambdafy =>
       res
     }
 
-    /** `mkLambdaMetaFactoryCall` for a built-in function interface and no boxing bridge, written to `lambdaBuf`. */
-    private def stampLambda(fun: Function, target: Symbol, functionalInterface: Symbol, sam: Symbol, free: collection.Set[Symbol], owner: Symbol): Unit = {
+    /**
+     * `mkLambdaMetaFactoryCall` with the call written to `lambdaBuf` as rows, typed as `typedPos` types it. Its
+     * symbols, and the boxing bridge if the target needs one, are made in the same order.
+     */
+    private def stampLambda(fun: Function, target: Symbol, functionalInterface: Symbol, isSpecialized: Boolean,
+                            samUserDefined: Symbol, userSamCls: Symbol, free: collection.Set[Symbol], owner: Symbol): Unit = {
+      assert(definitions.isFunctionType(fun.tpe) || (samUserDefined.exists && userSamCls.isClass), s"$fun / ${fun.symbol} / ${fun.tpe}")
       val pos = fun.pos
       def isSelfParam(p: Symbol) = p.isSynthetic && p.name == nme.SELF
       val hasSelfParam = isSelfParam(target.firstParam)
@@ -583,7 +576,29 @@ trait FlatDelambdafy { self: Delambdafy =>
       val meth = owner.newMethod(nme.ANON_FUN_NAME, pos, ARTIFACT)
       val capturedParams = meth.newSyntheticValueParams(if (thisClass ne null) thisClass.thisType :: captureTypes else captureTypes)
       meth.setInfo(MethodType(capturedParams, fun.tpe))
-      val lmf = LambdaMetaFactoryCapable(target, fun.vparams.length, functionalInterface, sam, Nil, isSerializable = true)
+      val sam =
+        if (samUserDefined ne NoSymbol) samUserDefined
+        else {
+          var s = sams.get(functionalInterface)
+          if (s eq null) { s = builtinSam(functionalInterface, isSpecialized); sams.put(functionalInterface, s) }
+          s
+        }
+      val lambdaTarget =
+        if (isSpecialized) target
+        else {
+          val t = tr.atOwner(owner)(tr.createBoxingBridgeMethodIfNeeded(fun, target, functionalInterface, sam))
+          if (t ne target) bridgedRowLambdas += 1
+          t
+        }
+      val isSerializable = samUserDefined == NoSymbol || functionalInterface.isNonBottomSubClass(definitions.SerializableClass)
+      val samBridges =
+        if (userSamCls == NoSymbol) Nil
+        else userSamCls.info.findMember(sam.name, excludedFlags = 0L, requiredFlags = BRIDGE, stableOnly = false) match {
+          case NoSymbol => Nil
+          case bridges if bridges.isOverloaded => bridges.alternatives
+          case bridge => bridge :: Nil
+        }
+      val lmf = LambdaMetaFactoryCapable(lambdaTarget, fun.vparams.length, functionalInterface, sam, samBridges, isSerializable)
       val o = lambdaBuf
       o.reset()
       // The call and its function are positioned as `atPos` positions them; the captures have the position already.

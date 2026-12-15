@@ -323,14 +323,6 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
     if (isSpecialized) functionalInterface.info.decls.find(_.isDeferred).get
     else functionalInterface.info.member(nme.apply)
 
-  /** Whether `target` needs a boxing bridge to implement `sam` through `LambdaMetaFactory`. */
-  private[transform] def needsBoxingBridge(target: Symbol, sam: Symbol): Boolean = {
-    val (paramTpsOk, resTpOk) = erasure.lmfAdaptationOk(
-      exitingErasure(target.info.paramTypes), exitingErasure(target.info.resultType),
-      exitingErasure(sam.info.paramTypes), exitingErasure(sam.info.resultType))
-    !(paramTpsOk && resTpOk)
-  }
-
   private[transform] def shouldElideOuterArg(fun: Symbol, outerArg: Tree): Boolean =
     fun.isConstructor && treeInfo.isQualifierSafeToElide(outerArg) && fun.hasAttachment[OuterArgCanBeElided.type]
 
