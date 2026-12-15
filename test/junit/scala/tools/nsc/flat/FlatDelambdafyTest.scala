@@ -15,6 +15,10 @@ class FlatDelambdafyTest {
         |class O(n: Int) extends T {
         |  final class I { def x = 1 }
         |  def mk = new I
+        |  def localCls = { class K(x: Int) { def this() = this(1); def y = x }; new K().y + new K(2).y }
+        |  def anon = new Runnable { def run() = () }
+        |  def boxed: Int => Unit = (x: Int) => println(x)
+        |  def outerCall = { def g(b: Int) = { def h(c: Int) = c + n; h(b) }; () => g(1) }
         |  def captures = (x: Int) => x + n + this.hashCode
         |  def nested = (x: Int) => (y: Int) => x + y + n
         |  def free(s: String) = (x: Int) => s.length + x
