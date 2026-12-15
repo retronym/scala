@@ -34,13 +34,13 @@ trait FlatConstructors { self: Constructors =>
   private object ctorStats {
     var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges, rewrites, omitted = 0
     var flatRows = 0L
-    var exportNs, passNs, fallbackNs, importNs, readsNs, treeNs, phaseNs = 0L
+    var exportNs, passNs, fallbackNs, importNs, writesNs, readsNs, treeNs, phaseNs = 0L
     /** Classes that took the tree phase, by the parts of the phase they needed. */
     val classReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; fallbackUnits = 0; mixedUnits = 0; flatClassCount = 0; treeClassCount = 0; mismatches = 0; reordered = 0; paramCopies = 0; moved = 0; fences = 0; ownerChanges = 0; rewrites = 0; omitted = 0
-      flatRows = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; readsNs = 0; treeNs = 0; phaseNs = 0
+      flatRows = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; writesNs = 0; readsNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
     }
   }
@@ -87,7 +87,7 @@ trait FlatConstructors { self: Constructors =>
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
       if (settings.YflatConstructors.value) {
         reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
-          s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import with symbol-table writes ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
+          s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import with symbol-table writes ${ms(importNs)} (writes ${ms(writesNs)}), uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
           (if (settings.YflatCheck.value) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
         classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
         unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  unit fallback: $n x $r") }
@@ -138,6 +138,7 @@ trait FlatConstructors { self: Constructors =>
     fallbackNs += t4 - t3 - pass.readsNs; readsNs += pass.readsNs
 
     pass.applySymbolWrites()
+    writesNs += System.nanoTime - t4
     val result = pass.importPackage(in, 0)
     importNs += System.nanoTime - t4
 
@@ -462,7 +463,7 @@ trait FlatConstructors { self: Constructors =>
           while (j < nParamAccs) {
             val acc = paramAccs(j)
             if (!isOmitted(acc)) {
-              if (clazz.info.decl(localNameOf(acc.name)).filter(_ ne acc) ne NoSymbol) reason("parameter conflicts with a field")
+              if (conflictsWithField(acc)) reason("parameter conflicts with a field")
               val param = paramFor(acc)
               val paramTpe = NoPrefix.memberType(param); val accTpe = thisType.memberType(acc)
               if (!conforms(paramTpe, accTpe)) reason("parameter copy needs adaptation")
@@ -488,7 +489,12 @@ trait FlatConstructors { self: Constructors =>
       var e = decls.elems
       while ((e ne null) && (e.owner eq decls)) {
         val d = e.sym
-        if (d.name eq nme.SPECIALIZED_INSTANCE) reason("specialization guard")
+        val dn = d.name
+        if (dn eq nme.SPECIALIZED_INSTANCE) reason("specialization guard")
+        if (dn.isTermName && dn.endsWith(nme.LOCAL_SUFFIX_STRING)) {
+          if (nLocalDecls == localDecls.length) localDecls = java.util.Arrays.copyOf(localDecls, nLocalDecls * 2)
+          localDecls(nLocalDecls) = d; nLocalDecls += 1
+        }
         val isParamAcc = d.isParamAccessor
         // An outer accessor is a candidate only if it overrides nothing; `omitted` asks that of those left unused.
         if ((isParamAcc && isOmittableParamAcc(d)) || (isEffectivelyFinal && isOuterAccessor(d))) addCandidate(d)
@@ -502,11 +508,22 @@ trait FlatConstructors { self: Constructors =>
       while (i < j) { val t = paramAccs(i); paramAccs(i) = paramAccs(j); paramAccs(j) = t; i += 1; j -= 1 }
     }
 
+    /** `clazz.info.decl(name).filter(_ ne sym) ne NoSymbol`. */
+    private def declaresOther(name: Name, sym: Symbol): Boolean = {
+      val decls = clazz.info.decls
+      var e = decls.lookupEntry(name)
+      while (e ne null) { if (e.sym ne sym) return true; e = decls.lookupNextEntry(e) }
+      false
+    }
+
     private def isOmittableParamAcc(s: Symbol) = s.isParamAccessor && s.isPrivateLocal && !s.isVariable
 
     /** `s.isOuterAccessor`, whose unexpanded name, a suffix of the name, is `$outer`. */
     private def isOuterAccessor(s: Symbol): Boolean = s.name.endsWith('r') && s.name.endsWith(nme.OUTER) && s.isOuterAccessor
 
+    /** The decls with a term name with a local suffix. */
+    private[this] var localDecls = new Array[Symbol](4)
+    private[this] var nLocalDecls = 0
     private[this] var paramAccs = new Array[Symbol](4)
     private[this] var nParamAccs = 0
 
@@ -540,26 +557,31 @@ trait FlatConstructors { self: Constructors =>
     private def checkMoved(b: FlatBuf, i: Int, owner: Symbol, k: Int): Unit = {
       val e = i + b.size(i)
       val tag = b.tag
-      var rewrites = false
+      var rewrites, defines = false
       var c = i
       while (c < e) {
         (tag(c): @annotation.switch) match {
-          case SELECT if isTrait =>
-            if (tag(c + 1) == THIS) {
+          case VALDEF | DEFDEF | CLASSDEF | LABELDEF | BIND | FUNCTION => defines = true
+          case APPLY | SELECT =>
+            if (!isTrait) { if (!rewrites && (rewrittenParam(b, c) ne NoSymbol)) rewrites = true }
+            else if (tag(c) == SELECT && tag(c + 1) == THIS) {
               val s = sym(b, c)
               if (canBeSupplanted(s) || isOuterSourceOf(s)) reason("parameter reference in a trait")
             }
-          case APPLY | SELECT => if (!rewrites && (rewrittenParam(b, c) ne NoSymbol)) rewrites = true
-          case RETURN if sym(b, c) == owner => reason("return in a moved tree")
+          case RETURN => if (sym(b, c) == owner) reason("return in a moved tree")
           case _ =>
         }
         c += 1
       }
       if (rewrites) needsRewrite(k) = true
+      if (defines) hasDefinitions(k) = true
     }
 
-    /** By member: whether `intoConstructor` rewrites a reference in the rows that move. */
-    private[this] val needsRewrite = new Array[Boolean](m.count)
+    /**
+     * By member: whether `intoConstructor` rewrites a reference in the rows that move, and whether those rows define
+     * symbols, whose owner the move may change.
+     */
+    private[this] val needsRewrite, hasDefinitions = new Array[Boolean](m.count)
 
     /** `s.outerSource == clazz`; `outerSource` is NoSymbol unless the unexpanded name, a suffix of the name, ends in `$outer`. */
     private def isOuterSourceOf(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.outerSource == clazz
@@ -619,11 +641,29 @@ trait FlatConstructors { self: Constructors =>
     private[this] lazy val paramKeys: Array[Name] = paramArray.map { p => val pn = p.name; if (pn.isTermName && !pn.containsChar('$')) pn else pn.decodedName }
 
     /**
-     * `name.localName`: the name itself for a term name with a local suffix and no trait setter separator, since
-     * `getterName` then drops only the suffix.
+     * `clazz.info.decl(acc.name.localName).filter(_ ne acc) ne NoSymbol`, without making the local name: it is the
+     * getter name, the name without a setter and then a local suffix, followed by a local suffix.
      */
-    private def localNameOf(n: Name): Name =
-      if (n.isTermName && n.endsWith(nme.LOCAL_SUFFIX_STRING) && n.indexOf(nme.TRAIT_SETTER_SEPARATOR_STRING) == -1) n else n.localName
+    private def conflictsWithField(acc: Symbol): Boolean = {
+      val n = acc.name
+      if (!n.isTermName || n.indexOf(nme.TRAIT_SETTER_SEPARATOR_STRING) != -1) return declaresOther(n.localName, acc)
+      var end = n.length
+      if (n.endsWith(scala.reflect.NameTransformer.SETTER_SUFFIX_STRING, end)) end -= scala.reflect.NameTransformer.SETTER_SUFFIX_STRING.length
+      if (n.endsWith(nme.LOCAL_SUFFIX_STRING, end)) end -= nme.LOCAL_SUFFIX_STRING.length
+      var j = 0
+      while (j < nLocalDecls) {
+        val d = localDecls(j); val dn = d.name
+        if ((d ne acc) && dn.length == end + nme.LOCAL_SUFFIX_STRING.length && samePrefix(dn, n, end)) return true
+        j += 1
+      }
+      false
+    }
+
+    private def samePrefix(a: Name, b: Name, len: Int): Boolean = {
+      var i = 0
+      while (i < len) { if (a.charAt(i) != b.charAt(i)) return false; i += 1 }
+      true
+    }
 
     /** As `TypeAdapter.adaptToType`, whether a tree of type `tp` needs no adaptation to `pt`. */
     private def conforms(tp: Type, pt: Type) = (tp eq pt) || tp <:< pt
@@ -784,7 +824,7 @@ trait FlatConstructors { self: Constructors =>
           val field = sym(b, s); val rhs = lastChild(b, s)
           val from = store.n
           openAssign(field, fieldTpes(mk), field.pos); intoConstructor(b, rhs, mk); store.close()
-          pass.changeOwner(store, from, store.n, field, ctor)
+          if (hasDefinitions(mk)) pass.changeOwner(store, from, store.n, field, ctor)
         } else if (b.tag(s) == DEFDEF) {
           val getter = sym(b, s); val rhs = lastChild(b, s); val to = traitAssigns(mk)
           val from = store.n
@@ -796,11 +836,11 @@ trait FlatConstructors { self: Constructors =>
             intoConstructor(b, rhs, mk)
             store.close()
           } else { openAssign(to, thisType.memberType(to), to.pos); intoConstructor(b, rhs, mk); store.close() }
-          pass.changeOwner(store, from, store.n, getter, ctor)
+          if (hasDefinitions(mk)) pass.changeOwner(store, from, store.n, getter, ctor)
         } else {
           val from = store.n
           intoConstructor(b, s, mk)
-          pass.changeOwner(store, from, store.n, localDummy, ctor)
+          if (hasDefinitions(mk)) pass.changeOwner(store, from, store.n, localDummy, ctor)
         }
         j += 1
       }
