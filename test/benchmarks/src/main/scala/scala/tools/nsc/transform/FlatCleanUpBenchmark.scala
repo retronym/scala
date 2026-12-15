@@ -17,8 +17,8 @@ import scala.util.control.ControlThrowable
 /**
  * The flat cleanup's parts and the tree cleanup, over the units of a real compile stopped at cleanup (doc/flat-pipeline/BENCHMARK.md).
  *
- * `sources` is a file listing the sources, one per line (scalac's `@file`), and `classpath` the corpus's dependencies,
- * a directory standing for the jars in it; when empty they are read from `-Dflatbench.sources` and `-Dflatbench.classpath`.
+ * `sources` is a file listing the sources, one per line (scalac's `@file`), or a directory of them (a perflab lab corpus),
+ * and `classpath` the corpus's dependencies, a directory standing for the jars in it; when empty they are read from `-Dflatbench.sources` and `-Dflatbench.classpath`.
  */
 @BenchmarkMode(Array(Mode.AverageTime))
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -97,7 +97,11 @@ final class FlatCorpus(sourcesFile: String, classpath: String) {
   }
   import global._
 
-  private val files = Files.readAllLines(Paths.get(sourcesFile.stripPrefix("@"))).asScala.map(_.trim).filter(_.nonEmpty).toList
+  private val files = {
+    val p = Paths.get(sourcesFile.stripPrefix("@"))
+    if (Files.isDirectory(p)) Files.walk(p, java.nio.file.FileVisitOption.FOLLOW_LINKS).iterator.asScala.map(_.toString).filter(f => f.endsWith(".scala") || f.endsWith(".java")).toList.sorted
+    else Files.readAllLines(p).asScala.map(_.trim).filter(_.nonEmpty).toList
+  }
   private val run: Run = new Run {
     override def advancePhase(): Unit = { super.advancePhase(); if (globalPhase.name == "cleanup") throw Stop }
   }
