@@ -418,7 +418,7 @@ trait FlatConstructors { self: Constructors =>
                   val rhs = lastChild(b, s)
                   val pt = if (assignSym.isSetter) thisType.memberType(assignSym).params.head.tpe else thisType.memberType(assignSym)
                   if (!conforms(b.tpe(rhs).asInstanceOf[Type], pt)) reason("initialiser needs adaptation")
-                  checkMoved(b, rhs, ms)
+                  checkMoved(b, rhs, ms, k)
                   moves(nMoves) = k; nMoves += 1
                   if (traitAssigns eq null) traitAssigns = new Array[Symbol](m.count)
                   traitAssigns(k) = assignSym
@@ -438,7 +438,7 @@ trait FlatConstructors { self: Constructors =>
                 val rhsTpe = rewrittenParam(b, rhs) match { case NoSymbol => b.tpe(rhs).asInstanceOf[Type] case p => p.tpeHK }
                 val fieldTpe = thisType.memberType(vs)
                 if (!conforms(rhsTpe, fieldTpe)) reason("initialiser needs adaptation")
-                checkMoved(b, rhs, vs)
+                checkMoved(b, rhs, vs, k)
                 if (fieldTpes eq null) fieldTpes = new Array[Type](m.count)
                 fieldTpes(k) = fieldTpe
                 moves(nMoves) = k; nMoves += 1
@@ -446,7 +446,7 @@ trait FlatConstructors { self: Constructors =>
             }
           case CLASSDEF if Driver.isStructural(b, s) =>
           case _ =>
-            checkMoved(b, s, localDummy)
+            checkMoved(b, s, localDummy, k)
             moves(nMoves) = k; nMoves += 1
         }
         k += 1
@@ -482,23 +482,30 @@ trait FlatConstructors { self: Constructors =>
      * the parameter accessors (`constrParamAccessors`, or a trait's stable ones), in decls order.
      */
     private def readDecls(): Unit = {
-      var l = clazz.info.decls.toList
-      lazy val isEffectivelyFinal = clazz.isEffectivelyFinal
-      while (!l.isEmpty) {
-        val d = l.head
+      val decls = clazz.info.decls
+      val isEffectivelyFinal = clazz.isEffectivelyFinal
+      // The scope's entries, last entered first.
+      var e = decls.elems
+      while ((e ne null) && (e.owner eq decls)) {
+        val d = e.sym
         if (d.name eq nme.SPECIALIZED_INSTANCE) reason("specialization guard")
         val isParamAcc = d.isParamAccessor
-        if ((isParamAcc && d.isPrivateLocal && !d.isVariable) || (isOuterAccessor(d) && isEffectivelyFinal && !d.isOverridingSymbol)) addCandidate(d)
+        // An outer accessor is a candidate only if it overrides nothing; `omitted` asks that of those left unused.
+        if ((isParamAcc && isOmittableParamAcc(d)) || (isEffectivelyFinal && isOuterAccessor(d))) addCandidate(d)
         if (isParamAcc && (if (isTrait) d.hasAllFlags(symtab.Flags.STABLE | symtab.Flags.PARAMACCESSOR) else !d.isMethod)) {
           if (nParamAccs == paramAccs.length) paramAccs = java.util.Arrays.copyOf(paramAccs, nParamAccs * 2)
           paramAccs(nParamAccs) = d; nParamAccs += 1
         }
-        l = l.tail
+        e = e.next
       }
+      var i = 0; var j = nParamAccs - 1
+      while (i < j) { val t = paramAccs(i); paramAccs(i) = paramAccs(j); paramAccs(j) = t; i += 1; j -= 1 }
     }
 
+    private def isOmittableParamAcc(s: Symbol) = s.isParamAccessor && s.isPrivateLocal && !s.isVariable
+
     /** `s.isOuterAccessor`, whose unexpanded name, a suffix of the name, is `$outer`. */
-    private def isOuterAccessor(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.isOuterAccessor
+    private def isOuterAccessor(s: Symbol): Boolean = s.name.endsWith('r') && s.name.endsWith(nme.OUTER) && s.isOuterAccessor
 
     private[this] var paramAccs = new Array[Symbol](4)
     private[this] var nParamAccs = 0
@@ -530,21 +537,29 @@ trait FlatConstructors { self: Constructors =>
      * Notes what the tree at row `i` of `b` needs on its way into the constructor that is not ported: the references
      * to parameter accessors that `intoConstructor` rewrites, and a `return` that the owner change would retarget.
      */
-    private def checkMoved(b: FlatBuf, i: Int, owner: Symbol): Unit = {
+    private def checkMoved(b: FlatBuf, i: Int, owner: Symbol, k: Int): Unit = {
       val e = i + b.size(i)
       val tag = b.tag
+      var rewrites = false
       var c = i
       while (c < e) {
         (tag(c): @annotation.switch) match {
-          case SELECT if isTrait && tag(c + 1) == THIS =>
-            val s = sym(b, c)
-            if (canBeSupplanted(s) || isOuterSourceOf(s)) reason("parameter reference in a trait")
+          case SELECT if isTrait =>
+            if (tag(c + 1) == THIS) {
+              val s = sym(b, c)
+              if (canBeSupplanted(s) || isOuterSourceOf(s)) reason("parameter reference in a trait")
+            }
+          case APPLY | SELECT => if (!rewrites && (rewrittenParam(b, c) ne NoSymbol)) rewrites = true
           case RETURN if sym(b, c) == owner => reason("return in a moved tree")
           case _ =>
         }
         c += 1
       }
+      if (rewrites) needsRewrite(k) = true
     }
+
+    /** By member: whether `intoConstructor` rewrites a reference in the rows that move. */
+    private[this] val needsRewrite = new Array[Boolean](m.count)
 
     /** `s.outerSource == clazz`; `outerSource` is NoSymbol unless the unexpanded name, a suffix of the name, ends in `$outer`. */
     private def isOuterSourceOf(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.outerSource == clazz
@@ -667,6 +682,17 @@ trait FlatConstructors { self: Constructors =>
         }
         k += 1
       }
+      // An unused outer accessor that overrides something was never a candidate: it stays, and its body is read.
+      var j = 0
+      while (j < nCands) {
+        val c = cands(j)
+        if (!isOmittableParamAcc(c) && c.isOverridingSymbol) {
+          nCands -= 1; cands(j) = cands(nCands); cands(nCands) = null
+          val o = outerIndex(c)
+          if (o >= 0) { val ob = outerBufs(o); val r = outerRows(o); scan(ob, r, r + ob.size(r)) }
+          j = 0
+        } else j += 1
+      }
     }
 
     private def movesTraitAccessor(b: FlatBuf, s: Int): Boolean = isTrait && {
@@ -744,7 +770,7 @@ trait FlatConstructors { self: Constructors =>
         if (b.tag(s) == VALDEF) {
           val field = sym(b, s); val rhs = lastChild(b, s)
           val from = store.n
-          openAssign(field, fieldTpes(mk), field.pos); intoConstructor(b, rhs); store.close()
+          openAssign(field, fieldTpes(mk), field.pos); intoConstructor(b, rhs, mk); store.close()
           pass.changeOwner(store, from, store.n, field, ctor)
         } else if (b.tag(s) == DEFDEF) {
           val getter = sym(b, s); val rhs = lastChild(b, s); val to = traitAssigns(mk)
@@ -754,13 +780,13 @@ trait FlatConstructors { self: Constructors =>
             store.open(SELECT, to, thisType.memberType(to), to.name, null)
             store.leaf(THIS, clazz, thisType, null, null)
             store.close()
-            intoConstructor(b, rhs)
+            intoConstructor(b, rhs, mk)
             store.close()
-          } else { openAssign(to, thisType.memberType(to), to.pos); intoConstructor(b, rhs); store.close() }
+          } else { openAssign(to, thisType.memberType(to), to.pos); intoConstructor(b, rhs, mk); store.close() }
           pass.changeOwner(store, from, store.n, getter, ctor)
         } else {
           val from = store.n
-          intoConstructor(b, s)
+          intoConstructor(b, s, mk)
           pass.changeOwner(store, from, store.n, localDummy, ctor)
         }
         j += 1
@@ -797,8 +823,8 @@ trait FlatConstructors { self: Constructors =>
     }
 
     /** Copies the subtree at row `i` of `b` to the store, with `intoConstructor`'s rewrites, unless it is a trait's. */
-    private def intoConstructor(b: FlatBuf, i: Int): Unit =
-      if (isTrait) store.copySubtree(b, i)
+    private def intoConstructor(b: FlatBuf, i: Int, k: Int): Unit =
+      if (isTrait || !needsRewrite(k)) store.copySubtree(b, i)
       else {
         paramRefs.clazz = this
         paramRefs.startMember()
