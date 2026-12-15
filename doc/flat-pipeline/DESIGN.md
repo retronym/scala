@@ -174,20 +174,26 @@ On Pekko (423 Scala units, about 1.0M tree nodes):
 - Extractor patterns over value-class node indices compile to integer code with no allocation, as intended.
 - 298 of the 386 units need no rewrite at all, and there are 294 rewrites in the rest.
 
-Timing, in one JVM after ten compiles, on the laptop (indicative only: not a perflab measurement, and the second table was taken with other builds running):
+Storage follows the design's chunks. The exporter writes a unit's rows contiguously, and each template outside a method gets a member table (`Members`) with one entry per statement, pointing at the statement's subtree: a chunk is a buffer and a row, so the exported rows serve as the initial chunks without a copy. The table, not the rows after the template's header, is the class body, so members are added, removed, replaced and reordered without touching any chunk. A nested class that is a member has its own table; a class inside a method body stays in the method's chunk.
+
+The driver walks packages and class headers itself and scans each member in place. When a hook replaces a node, the member alone is redone through a scratch buffer sized for one member and reused, the result is appended to a per-unit chunk store, and the member's table entry points at it. A mini-phase resets state that spans nodes in `startMember`, which runs before each member's scan and before its redo. Class and package rows are scanned in place and may not be rewritten. The importer rebuilds packages and templates from their tables and reuses the trees of unchanged members.
+
+Timing, in one JVM after three compiles, on the laptop with other builds running (indicative only: not a perflab measurement). Each row is the range over five compiles in the quietest of three alternating rounds of the two builds:
 
 | | ms per compile |
 |---|---|
-| Tree cleanup, whole phase, all 423 units | 22 to 30 |
-| Flat cleanup, whole phase | 38 to 62 |
+| Tree cleanup, whole phase, all 423 units (an earlier session, not these rounds) | 22 to 30 |
+| Flat cleanup, whole phase | 33 to 39 |
 
 | Part of the flat phase | ms | rows | ns per row |
 |---|---|---|---|
-| Export from trees | 13 to 25 | 1.0M | 13 to 25 |
-| Scan in place with cleanup's hooks, all flat units | 6 to 8 | 834k | 7 to 10 |
-| Copying scan, repeated for the 88 units with a rewrite | 8 to 11 | 344k | 22 to 31 |
-| Import to trees | 0.5 | | |
-| Tree cleanup of the 37 fallback units | 7 to 10 | 169k | 39 to 62 |
+| Export from trees, with member tables | 20 to 24 | 1.0M | 20 to 24 |
+| Scan in place with cleanup's hooks, all flat units | 6.5 to 7.5 | 834k | 8 to 9 |
+| Copying scan of the 275 members with a rewrite | 0.6 to 0.7 | 20k | 30 to 36 |
+| Import to trees | 0.5 to 0.6 | | |
+| Tree cleanup of the 37 fallback units | 5 to 6 | 169k | 30 to 35 |
+
+Copying whole units instead of members, in the same rounds, took 6.5 to 7.5 ms for 344k rows, export without member tables 12 to 21 ms, and the whole phase 36 to 48 ms.
 
 A CPU profile of the phase splits the in-place scan into 4.5 parts driver to 7.2 parts hooks, with another 1.6 for the Java entry-point check on each class.
 
@@ -195,12 +201,12 @@ What the numbers say about the design:
 
 - A scan with a real phase's hooks costs 7 to 10 ns per row where the tree walk costs about 27 ns per node. That is the model's factor, on real code, with patterns written as extractors.
 - The hooks are cheap. Each `Apply` is matched on entry and again on leaving, against about ten cases in sequence, and that is 4 to 6 ns per row. The pattern-compiling macro is not needed yet.
-- Copying is what costs. Copying every row to an output buffer, with four reference columns each paying a GC write barrier, takes as long as the tree walk it replaces. A unit is therefore scanned in place first and copied only when a hook replaces a node, but that repeats the scan for 41% of the rows to apply 294 rewrites. Copying at the granularity of a method, as the design's chunks intend, and integer columns are the next steps.
+- Copying is what costs per row: with four reference columns each paying a GC write barrier, a copied row costs as much as a node of the tree walk it replaces. Copying only the members a hook rewrites cuts the copied rows from 344k (41% of the rows, for whole units) to 20k for the same 294 rewrites, and the copy from as much time as the scan to a tenth of it. The copy per row is dearer than a whole-unit copy because a redone member is copied twice (to the scratch buffer, then to the chunk store) and its scan up to the rewrite is thrown away.
 - Export costs about one tree walk. It is paid once per window, so a window pays for itself only when it replaces several walks.
-- Import is free when it reuses the trees of unchanged subtrees.
+- Import is free when it reuses the trees of unchanged members.
 - A guard that reads a `def` in `Definitions` (`ArrayModule_genericApply`, `Symbol_apply`) once per node cost 80 ms before it was resolved once per run. The tree version hides this behind patterns that rarely match; flat guards run far more often.
 
-The prototype deviates from the design above in three ways: the unit of work is the compilation unit, not the class; columns hold object references, not indices into per-class tables; and rewrites go through one output buffer per unit, not a per-method scratch buffer.
+The prototype deviates from the design above in two ways: the unit of work is the compilation unit, not the class; and columns hold object references, not indices into per-class tables.
 
 ## What is measured
 
@@ -230,7 +236,8 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Census of cross-class symbol reads and of symbol-table writes in lambdalift..delambdafy on Pekko.
 - DONE Flat storage, exporter and importer, and cleanup's symbol-free cases as a mini-phase, byte-identical on Pekko (`-Yflat-cleanup`, `-Yflat-check`).
 - DONE Attribute the scan's cost: hooks 4 to 6 ns per row, copying 22 to 31.
-- TODO Copy at method granularity, with mini-phase state that can restart a method; integer columns.
+- DONE Member tables and per-member chunks: only a member with a rewrite is copied, through a reused scratch buffer, and mini-phase state restarts at each member.
+- TODO Integer columns.
 - TODO The rest of cleanup's cases, which need the symbol overlay and typed fragments.
 - TODO Replayable dump and the JMH harness in perflab.
 - TODO Window widens to delambdafy, then mixin, flatten, constructors, lambdalift, with the overlay growing as each phase's writes move into it.
