@@ -742,15 +742,15 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
   } // end CleanUpTransformer
 
 
-  private val objectMethods = Map[Name, TermName](
+  private[transform] val objectMethods = Map[Name, TermName](
     nme.hashCode_ -> nme.hashCode_,
     nme.toString_ -> nme.toString_
     )
-  private val doubleAndFloatRedirectMethods = Map[Name, TermName](
+  private[transform] val doubleAndFloatRedirectMethods = Map[Name, TermName](
     nme.isNaN -> nme.isNaN,
     nme.isInfinite -> nme.isInfinite
     )
-  private val javaNumberConversions         = Map[Name, TermName](
+  private[transform] val javaNumberConversions         = Map[Name, TermName](
     nme.byteValue -> nme.toByte,
     nme.shortValue -> nme.toShort,
     nme.intValue -> nme.toInt,
@@ -758,6 +758,6 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
     nme.floatValue -> nme.toFloat,
     nme.doubleValue -> nme.toDouble
     )
-  private val allPrimitiveMethodsToRewrite  = doubleAndFloatRedirectMethods.keySet ++ javaNumberConversions.keySet
+  private[transform] val allPrimitiveMethodsToRewrite  = doubleAndFloatRedirectMethods.keySet ++ javaNumberConversions.keySet
 
 }

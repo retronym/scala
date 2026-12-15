@@ -45,7 +45,6 @@ trait FlatCleanUp { self: CleanUp =>
   // Typed once: the new trees the flat cases stamp out.
   private lazy val nilRef: Tree = gen.mkNil
   private lazy val consNew: Apply = {
-    def dummy(tp: Type) = gen.mkAttributedIdent(rootMirror.RootClass.newValue(TermName("flat$")).setInfo(tp))
     typer.typed(New(ConsClass, dummy(ObjectTpe), dummy(NilModule.moduleClass.tpe))).asInstanceOf[Apply]
   }
 
@@ -54,6 +53,12 @@ trait FlatCleanUp { self: CleanUp =>
   protected def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
   /** With a system property, statistics go to the file it names rather than the console, so test output is unchanged. */
   private val statsFile = System.getProperty("scalac.flat.log")
+
+  // Typed once per run and stamped out: calls of a static method, primitive conversions, classOf a primitive.
+  private def dummy(tp: Type) = gen.mkAttributedIdent(rootMirror.RootClass.newValue(TermName("flat$")).setInfo(tp))
+  private lazy val staticCalls = perRunCaches.newMap[(Symbol, Symbol), Apply]()
+  private lazy val conversions = perRunCaches.newMap[(Symbol, Name), Apply]()
+  private lazy val classOfs = perRunCaches.newMap[Symbol, Tree]()
 
   class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
@@ -200,6 +205,11 @@ trait FlatCleanUp { self: CleanUp =>
     private[this] var inner = -1
 
     private def sym(n: Node)(implicit b: FlatBuf): Symbol = b.sym(n.i).asInstanceOf[Symbol]
+    /** The tree a node was exported from, before this phase changed anything in it. */
+    private def origTree(n: Node)(implicit b: FlatBuf): Tree = b.orig(n.i) match {
+      case t: Tree => t
+      case _ => throw new Unsupported("helper needs the tree of a new node")
+    }
     private def tree(n: Node)(implicit b: FlatBuf): Tree = b.orig(n.i) match {
       case t: Tree if (b.flags(n.i) & FlatBuf.DIRTY) == 0 => t
       case _ => throw new Unsupported("helper needs a tree for a rewritten node")
@@ -424,7 +434,7 @@ trait FlatCleanUp { self: CleanUp =>
           if (sym(n).owner.isRefinementClass) throw new Unsupported("reflective call")
         case LITERAL =>
           val c = o.aux(i).asInstanceOf[Constant]
-          if (c.tag == ClazzTag && isPrimitiveValueClass(c.typeValue.typeSymbol)) throw new Unsupported("classOf a primitive")
+          if (c.tag == ClazzTag && isPrimitiveValueClass(c.typeValue.typeSymbol)) classOfPrimitive(o, i, c.typeValue.typeSymbol)
         case MATCH =>
           if (isStringSwitch(o, i)) stringSwitch(o, i)
         case _ =>
@@ -459,17 +469,93 @@ trait FlatCleanUp { self: CleanUp =>
         o.detach(tree0.i)
         o.leaf(FRESH, NilModule, null, nilRef, null)
 
-      // The cases below need new symbols or scalac's tree helpers: the unit takes the tree cleanup.
-      case FApply(fun @ FSelect(_), _) if sym(fun) eq genericArrayApply =>
-        throw new Unsupported("generic Array.apply")
-      case FApply(fun @ FSelect(_), Args2(_, nil)) if (sym(nil) eq NilModule) && (sym(fun).owner eq arrayModuleClass) =>
-        throw new Unsupported("Array(elem, Nil)")
-      case FApply(sel @ FSelect(FApply(box @ FSelect(_), _)), Args0())
-      if rd.PreDef_primitives2Primitives.contains(sym(box)) || ((sel.name == nme.hashCode_ || sel.name == nme.toString_) && rd.isBox(sym(box))) =>
-        throw new Unsupported("method on a boxed primitive")
+      // Array.apply[T](wrapRefArray(xs), <materialized class tag>)  ~>  xs
+      case FApply(appMeth @ FSelect(q), Args2(FApply(wrap, Args1(arg)), evidence))
+      if (sym(appMeth) eq genericArrayApply) && treeInfo.isQualifierSafeToElide(tree(q)) &&
+        ((sym(wrap) eq rd.wrapVarargsRefArrayMethod) || (sym(wrap) eq rd.genericWrapVarargsRefArrayMethod)) && (stripCast(arg) match {
+          case FArrayValue(elemtpt, _) => val ts = elemtpt.tpe.asInstanceOf[Type].typeSymbol; !ts.isBottomClass && !ts.isPrimitiveValueClass
+          case _ => false
+        }) =>
+        val materialized = origTree(evidence).attachments.get[analyzer.MacroExpansionAttachment] match {
+          case Some(att) => att.expandee.symbol.name == nme.materializeClassTag && origTree(tree0).isInstanceOf[ApplyToImplicitArgs]
+          case _ => false
+        }
+        if (!materialized) throw new Unsupported("generic Array.apply with a class tag")
+        val a = arg.i - tree0.i
+        val s = o.detach(tree0.i)
+        o.copySubtree(s, a)
+
+      // Array.apply[T](wrapIntArray(ArrayValue(...)), _)  ~>  ArrayValue(...)
+      case FApply(appMeth @ FSelect(q), Args2(FApply(wrap, Args1(arg)), _))
+      if (sym(appMeth) eq genericArrayApply) && treeInfo.isQualifierSafeToElide(tree(q)) &&
+        rd.primitiveWrapArrayMethod.contains(sym(wrap)) && stripCast(arg).tag == ARRAYVALUE =>
+        val av = stripCast(arg); val elemtpt = av.first
+        val tp = origTree(elemtpt).tpe; val pos = origTree(elemtpt).pos
+        val base = tree0.i; val es = new Rest(av.i).start - base; val ee = av.end - base
+        val s = o.detach(base)
+        o.open(ARRAYVALUE, null, arrayType(tp), null, pos); o.leaf(TYPETREE, null, tp, null, null); o.copy(s, es, ee); o.close()
+
+      // Array.apply(elem, Nil)  ~>  ArrayValue(elem)
+      case FApply(appMeth @ FSelect(q), Args2(elem, nil))
+      if (sym(nil) eq NilModule) && (sym(appMeth).owner eq arrayModuleClass) && (nil.tag == IDENT || nil.tag == SELECT) && {
+        val tp = origTree(elem).tpe
+        (sym(appMeth) eq ArrayModule_apply(tp.widen)) && treeInfo.isExprSafeToInline(tree(nil)) && treeInfo.isQualifierSafeToElide(tree(q))
+      } =>
+        val tp = origTree(elem).tpe; val pos = origTree(elem).pos
+        val e = elem.i - tree0.i
+        val s = o.detach(tree0.i)
+        o.open(ARRAYVALUE, null, arrayType(tp), null, pos); o.leaf(TYPETREE, null, tp, null, null); o.copySubtree(s, e); o.close()
+
+      // Predef.double2Double(x).isNaN()  ~>  java.lang.Double.isNaN(x);  Predef.int2Integer(x).longValue()  ~>  x.toLong()
+      case FApply(sel @ FSelect(FApply(boxing @ FSelect(qual), Args1(arg))), Args0())
+      if rd.PreDef_primitives2Primitives.contains(sym(boxing)) && allPrimitiveMethodsToRewrite.contains(sel.name.asInstanceOf[Name]) &&
+        treeInfo.isExprSafeToInline(tree(qual)) =>
+        val name = sel.name.asInstanceOf[Name]
+        if (doubleAndFloatRedirectMethods.contains(name)) {
+          val cls = if (sym(boxing) eq rd.Predef_double2Double) BoxedDoubleClass else BoxedFloatClass
+          staticCall(o, tree0, arg, cls.companionModule.info.decl(doubleAndFloatRedirectMethods(name)))
+        } else {
+          val tp = origTree(arg).tpe.widen
+          val conv = javaNumberConversions(name)
+          val stamp = conversions.getOrElseUpdate((tp.typeSymbol, conv), typer.typed(Apply(Select(dummy(tp), conv), Nil)).asInstanceOf[Apply])
+          val pos = origTree(tree0).pos
+          val a = arg.i - tree0.i
+          val s = o.detach(tree0.i)
+          o.open(APPLY, null, stamp.tpe, null, pos)
+          o.open(SELECT, stamp.fun.symbol, stamp.fun.tpe, conv, null); o.copySubtree(s, a); o.close()
+          o.close()
+        }
+
+      // scala.Int.box(x).hashCode()  ~>  java.lang.Integer.hashCode(x)
+      case FApply(sel @ FSelect(FApply(box @ FSelect(boxer), Args1(arg))), Args0())
+      if objectMethods.contains(sel.name.asInstanceOf[Name]) && rd.isBox(sym(box)) && treeInfo.isExprSafeToInline(tree(boxer)) =>
+        val target = boxedClass(sym(boxer).companion)
+        staticCall(o, tree0, arg, target.companionModule.info.decl(sel.name.asInstanceOf[Name]))
+
+      // The case below needs a new member: the unit takes the tree cleanup.
       case FApply(fun, _) if sym(fun) eq symbolApply =>
         throw new Unsupported("Symbol literal")
       case _ =>
+    }
+
+    /** Replaces the application at `tree0` by a call of the static `method` on `arg`, a child of it. */
+    private def staticCall(o: FlatBuf, tree0: Node, arg: Node, method: Symbol)(implicit b: FlatBuf): Unit = {
+      // `method` may be overloaded (`Integer.toString`), so the stamp is typed against the argument's type.
+      val tp = origTree(arg).tpe.widen
+      val stamp = staticCalls.getOrElseUpdate((method, tp.typeSymbol), typer.typed(gen.mkMethodCall(method, List(dummy(tp)))).asInstanceOf[Apply])
+      val pos = origTree(tree0).pos
+      val a = arg.i - tree0.i
+      val s = o.detach(tree0.i)
+      o.open(APPLY, null, stamp.tpe, null, pos); o.leaf(FRESH, null, null, stamp.fun, null); o.copySubtree(s, a); o.close()
+    }
+
+    /** `classOf[Int]`  ~>  `java.lang.Integer.TYPE` */
+    private def classOfPrimitive(o: FlatBuf, i: Int, cls: Symbol): Unit = {
+      val stamp = classOfs.getOrElseUpdate(cls, typer.typed(
+        if (cls == UnitClass) gen.mkAttributedRef(BoxedUnit_TYPE) else Select(gen.mkAttributedRef(boxedModule(cls)), nme.TYPE_)))
+      val pos = origTree(new Node(i))(o).pos
+      o.detach(i)
+      o.leaf(FRESH, null, null, stamp, pos)
     }
 
     // List(a, b, c)  ~>  new ::(a, new ::(b, new ::(c, Nil)))
