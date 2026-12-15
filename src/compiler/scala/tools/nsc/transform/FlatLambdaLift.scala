@@ -55,13 +55,13 @@ trait FlatLambdaLift { self: LambdaLift =>
   private object llStats {
     var flatUnits, mixedUnits, fallbackUnits, flatClassCount, untouchedClasses, treeClasses, mismatches, retypeBugs, writeMismatches = 0
     var liftedClasses, retypedRows, liftedInPlace, liftedCopied, copiedMembers, methodRefs, proxyRefs, freeArgs, freeParams, unwraps = 0
-    var copiedRows = 0L
+    var copiedRows, rowsWritten = 0L
     var flatRows, treeRows = 0L
     var analysisNs, exportNs, passNs, fallbackNs, importNs, treeNs, phaseNs = 0L
     val classReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
-      flatUnits = 0; liftedClasses = 0; retypedRows = 0; liftedInPlace = 0; liftedCopied = 0; copiedMembers = 0; methodRefs = 0; proxyRefs = 0; freeArgs = 0; freeParams = 0; unwraps = 0; copiedRows = 0; writeMismatches = 0; mixedUnits = 0; fallbackUnits = 0; flatClassCount = 0; untouchedClasses = 0; treeClasses = 0; mismatches = 0; retypeBugs = 0
+      flatUnits = 0; liftedClasses = 0; retypedRows = 0; liftedInPlace = 0; liftedCopied = 0; copiedMembers = 0; methodRefs = 0; proxyRefs = 0; freeArgs = 0; freeParams = 0; unwraps = 0; copiedRows = 0; rowsWritten = 0; writeMismatches = 0; mixedUnits = 0; fallbackUnits = 0; flatClassCount = 0; untouchedClasses = 0; treeClasses = 0; mismatches = 0; retypeBugs = 0
       flatRows = 0; treeRows = 0
       analysisNs = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
@@ -82,7 +82,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       import llStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"lambdalift phase ${ms(phaseNs)}")
-      reporter.echo(s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes; $copiedMembers members copied ($copiedRows rows), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps; " +
+      reporter.echo(s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps; " +
         s"analysis ${ms(analysisNs)}, export ${ms(exportNs)}, flat pass ${ms(passNs)}, import ${ms(importNs)}, tree rewrite of fallback classes ${ms(fallbackNs)}" +
         (if (verifyRetype) s"; $retypeBugs untouched classes with a type lambdalift changes" else "") +
         (if (settings.YflatCheck.value) s"; tree rewrite of whole units for the check ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
@@ -117,6 +117,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     store.clear(); liftStore.clear()
     val pass = new UnitPass(lifter)
     afterOwnPhase(pass.pkg(in, 0, Nil))
+    rowsWritten += store.n + liftStore.n
     val t3 = System.nanoTime
     passNs += t3 - t2
 
@@ -218,7 +219,7 @@ trait FlatLambdaLift { self: LambdaLift =>
      * joined by `+`; empty if none.
      */
     private def classify(b: FlatBuf, from: Int, to: Int): String = {
-      var localClass, captured, holders, castAssign, emptyStat, delayedInit = false
+      var localClass, captured, castAssign, emptyStat, delayedInit = false
       var stack = new Array[Int](256); var ends = new Array[Int](256); var sp = 0
       def mark(i: Int): Unit = {
         need(i) = (need(i) | SELF | DEEP).toByte
@@ -257,7 +258,7 @@ trait FlatLambdaLift { self: LambdaLift =>
             val l = lastChild(b, i)
             var c = i + 1
             while (c < l) {
-              if (b.tag(c) == VALDEF) { val s = sym(b, c); if (s.isLazy || s.isModuleVar) holders = true }
+              if (b.tag(c) == VALDEF && isHolder(sym(b, c))) mark(i)
               else if (b.tag(c) == EMPTY) emptyStat = true
               c += b.size(c)
             }
@@ -275,10 +276,12 @@ trait FlatLambdaLift { self: LambdaLift =>
       val sb = new StringBuilder
       def add(c: Boolean, r: String) = if (c) { if (sb.nonEmpty) sb += '+'; sb ++= r }
       add(localClass, "local trait"); add(captured, "captured variable"); add(delayedInit, "DelayedInit")
-      add(holders, "lazy or module holder"); add(emptyStat, "EmptyTree statement"); add(castAssign, "assignment to a cast")
+      add(emptyStat, "EmptyTree statement"); add(castAssign, "assignment to a cast")
       if (sb.isEmpty && (need(from) & DEEP) == 0 && verifyRetype && retypes(b, from, to)) { llStats.retypeBugs += 1; add(true, "retype") }
       sb.toString
     }
+
+    private def isHolder(s: Symbol) = s.isLazy || s.isModuleVar
 
     /** Whether every statement of the block at row `i` is a local definition, so that the rewrite leaves it with none. */
     private def liftsAllStats(b: FlatBuf, i: Int): Boolean = {
@@ -404,6 +407,7 @@ trait FlatLambdaLift { self: LambdaLift =>
             val at = classDef(b, i)
             lift(sym(b, i), liftStore, at)
             liftedCls += 1
+          case BLOCK => block(b, i, owner)
           case TEMPLATE | PACKAGEDEF => throw new ClassFallback("template in a rewritten subtree")
           case _ => generic(b, i, owner)
         }
@@ -418,6 +422,18 @@ trait FlatLambdaLift { self: LambdaLift =>
       private def generic(b: FlatBuf, i: Int, owner: Symbol): Unit = {
         store.reopen(b, i)
         children(b, i + 1, i + b.size(i), owner)
+        store.close()
+      }
+
+      /** A block, with the lazy-val and module holders among its statements moved to the front. */
+      private def block(b: FlatBuf, i: Int, owner: Symbol): Unit = {
+        val l = lastChild(b, i)
+        store.reopen(b, i)
+        var c = i + 1
+        while (c < l) { if (b.tag(c) == VALDEF && isHolder(sym(b, c))) rw(b, c, owner); c += b.size(c) }
+        c = i + 1
+        while (c < l) { if (!(b.tag(c) == VALDEF && isHolder(sym(b, c)))) rw(b, c, owner); c += b.size(c) }
+        rw(b, l, owner)
         store.close()
       }
 
