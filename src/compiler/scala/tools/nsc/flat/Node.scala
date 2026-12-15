@@ -14,7 +14,10 @@ package scala.tools.nsc.flat
 
 import Tags._
 
-/** A row of the [[FlatBuf]] in implicit scope. A `Node` is a position, so it is stale once the buffer is edited. */
+/**
+ * A row of the [[FlatBuf]] in implicit scope. A `Node` is a position, so it is stale once the buffer is edited. It may
+ * be a reference row; the extractors match the node it stands for.
+ */
 final class Node(val i: Int) extends AnyVal {
   def tag(implicit b: FlatBuf): Byte = b.tag(i)
   def symbol(implicit b: FlatBuf): AnyRef = b.sym(i)
@@ -57,16 +60,16 @@ final class TwoNodes(val bits: Long) extends AnyVal {
 }
 
 object Apply {
-  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = new FirstRest(if (b.tag(n.i) == APPLY) n.i else -1)
+  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = { val i = b.deref(n.i); new FirstRest(if (b.tag(i) == APPLY) i else -1) }
 }
 object TypeApply {
-  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = new FirstRest(if (b.tag(n.i) == TYPEAPPLY) n.i else -1)
+  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = { val i = b.deref(n.i); new FirstRest(if (b.tag(i) == TYPEAPPLY) i else -1) }
 }
 object ArrayValue {
-  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = new FirstRest(if (b.tag(n.i) == ARRAYVALUE) n.i else -1)
+  def unapply(n: Node)(implicit b: FlatBuf): FirstRest = { val i = b.deref(n.i); new FirstRest(if (b.tag(i) == ARRAYVALUE) i else -1) }
 }
 object Select {
-  def unapply(n: Node)(implicit b: FlatBuf): OneNode = new OneNode(if (b.tag(n.i) == SELECT) n.i + 1 else -1)
+  def unapply(n: Node)(implicit b: FlatBuf): OneNode = { val i = b.deref(n.i); new OneNode(if (b.tag(i) == SELECT) i + 1 else -1) }
 }
 /** No further children. */
 object Args0 {

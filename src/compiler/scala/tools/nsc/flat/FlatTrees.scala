@@ -166,6 +166,7 @@ abstract class FlatTrees {
   }
 
   private def importTree0(b: FlatBuf, i: Int): Tree = {
+    if (b.tag(i) == REF) return importTree(b, b.n1(i))
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
     if (!o.isInstanceOf[Tree]) { val t = importNew(b, i); if (t ne null) return t }
