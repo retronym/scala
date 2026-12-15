@@ -57,13 +57,13 @@ trait FlatLambdaLift { self: LambdaLift =>
     var liftedClasses, retypedRows, liftedInPlace, liftedCopied, copiedMembers, methodRefs, proxyRefs, freeArgs, freeParams, unwraps = 0
     var copiedRows, rowsWritten = 0L
     var flatRows, treeRows = 0L
-    var analysisNs, exportNs, passNs, fallbackNs, importNs, treeNs, phaseNs = 0L
+    var classifyNs, analysisNs, exportNs, passNs, fallbackNs, importNs, treeNs, phaseNs = 0L
     val classReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; liftedClasses = 0; retypedRows = 0; liftedInPlace = 0; liftedCopied = 0; copiedMembers = 0; methodRefs = 0; proxyRefs = 0; freeArgs = 0; freeParams = 0; unwraps = 0; copiedRows = 0; rowsWritten = 0; writeMismatches = 0; mixedUnits = 0; fallbackUnits = 0; flatClassCount = 0; untouchedClasses = 0; treeClasses = 0; mismatches = 0; retypeBugs = 0
       flatRows = 0; treeRows = 0
-      analysisNs = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; treeNs = 0; phaseNs = 0
+      classifyNs = 0; analysisNs = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
     }
   }
@@ -83,7 +83,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"lambdalift phase ${ms(phaseNs)}")
       reporter.echo(s"flat lambdalift: classes $flatClassCount flat ($untouchedClasses untouched), $treeClasses tree; units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree; rows $flatRows in flat classes, $treeRows in tree classes; $copiedMembers members copied ($copiedRows rows in, $rowsWritten rows written), lifted $liftedInPlace methods in place, $liftedCopied copied and $liftedClasses classes, $retypedRows rows retyped, $methodRefs method refs, $proxyRefs proxy refs, $freeArgs free args, $freeParams free params, $unwraps unwraps; " +
-        s"analysis ${ms(analysisNs)}, export ${ms(exportNs)}, flat pass ${ms(passNs)}, import ${ms(importNs)}, tree rewrite of fallback classes ${ms(fallbackNs)}" +
+        s"analysis ${ms(analysisNs)}, export ${ms(exportNs)}, flat pass ${ms(passNs)} (of which classifying scan ${ms(classifyNs)}), import ${ms(importNs)}, tree rewrite of fallback classes ${ms(fallbackNs)}" +
         (if (verifyRetype) s"; $retypeBugs untouched classes with a type lambdalift changes" else "") +
         (if (settings.YflatCheck.value) s"; tree rewrite of whole units for the check ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
       classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
@@ -194,7 +194,9 @@ trait FlatLambdaLift { self: LambdaLift =>
     }
 
     private def topLevel(b: FlatBuf, i: Int, pkgs: List[Tree]): Unit = {
+      val tc = System.nanoTime
       val reasons = classify(b, i, i + b.size(i))
+      llStats.classifyNs += System.nanoTime - tc
       if (reasons.nonEmpty) fallBack(b, i, pkgs, reasons)
       else {
         val job = new ClassJob
