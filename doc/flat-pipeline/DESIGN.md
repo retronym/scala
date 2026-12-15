@@ -58,6 +58,15 @@ A pass rewrites a method through a scratch buffer sized for one method and reuse
 
 The tag set is erased Scala: about 25 tree kinds. Everything Pekko compiles reaches it.
 
+### Reference rows: edits below a member, in place
+
+A rewrite of a few nodes in a member should not copy the member. A reference row (tag `REF`, `flat/FlatBuf.java`) replaces a subtree where it stands: its size is the extent it replaces, so siblings and ancestors keep their positions, and it names the row of its replacement in the same buffer, either a descendant inside the extent (a cast or an unbox that keeps the expression it wraps: no new rows at all) or a subtree written at the buffer's end, whose children can be reference rows to unchanged subtrees of the original (`refLeaf`). The rows left in the extent are dead.
+
+- **Hooks see the target.** A mini-phase never sees a reference row as row `i`; scans, the copying walk, the importer and the checker follow it. A hook that reads a child by offset dereferences it first (`deref`). A reference row has no symbol, type or tree, so code that does not follow references fails at once rather than reading a stale node.
+- **A second rewrite** of a node reached through a reference is made at the node's own row, which leaves a chain that `deref` follows; a new reference always names the end of a chain. A reference never stands at a member table's root: a rewrite of a whole member also points the table at the target.
+- **Compaction.** Every copy of a subtree (the copying walk, `copySubtree`) leaves the references behind; `copySubtree` copies unflagged subtrees as blocks and follows only the paths a flag marks down to each reference. Reference rows live from posterasure to the end of lambdalift, the phases that follow them. Constructors, mixin, cleanup and delambdafy read children by offset in many places, and making them follow references would touch about fifty sites in other ports, so under the window each member chunk that holds a reference is copied once at the end of lambdalift's slot (on Pekko 1,235 members, 62,000 rows, under 1 ms).
+- **Scan cost.** A buffer counts its reference rows; while the count is zero the masked scan is the old one. With references the scan adds the `REF` bit to its mask, so a block of 64 rows without one costs nothing more. A synthetic benchmark of 1 million rows (load average 40, indicative) puts the scan at 2.1 to 2.4 ns per row without references, 2.4 to 2.5 at 0.14% reference rows (a flattened copy of the same trees: 2.3 to 2.5) and 2.9 at 0.65%. Pekko's posterasure leaves 3,323 references, about 0.4% of the rows and only in 223 units.
+
 ### Symbols and types: scalac's objects at first, class-local writes from the start
 
 Symbol and type columns index per-class tables of scalac's own `Symbol` and `Type` objects. This keeps export, import and the oracle comparison simple, and defers the question of a flat symbol table.

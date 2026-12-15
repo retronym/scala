@@ -25,13 +25,13 @@ So 1.2% of Pekko's trees change type, and the rewrites are not rare: half of Pek
 ## The pass
 
 - **Types in place.** One linear scan over the export's rows maps each row's type through a per-run cache keyed by type identity, and writes a changed type to the type column and to the tree the row was exported from, as the tree phase sets it on its trees. The rows then still read as an export, with no row marked changed. A reference without arguments whose prefix is a `this` type, none, or again such a reference is its own result without a lookup; after erasure `this` types are references, so the chain matters.
-- **Rewrites on the members that need them.** The scan notes applications whose shape a rewrite may match; after it, the full conditions are evaluated on the retyped rows. Only members holding a match are copied, through the mini-phase's copying walk, which removes casts and unboxes by keeping the subtree they wrap. A comparison of boxes needs the typer to pick the primitive operator, so its member takes the tree phase and is exported into the store: 36 members on Pekko.
-- **The window's first phase.** Lambdalift reads its input as a fresh export, by row position (its free-variable analysis and its bits per row), so posterasure must leave one. A unit with a rewrite adopts the rewritten chunks and the classes and packages around them, and its rows are copied in pre-order into a new buffer with new member tables. `-Dscalac.flat.pe.reexport=true` instead imports such a unit and exports it again, which was 11 ms against 4 to 8 for the copy on Pekko.
+- **Rewrites in place.** The scan notes applications whose shape a rewrite may match; after it, the full conditions are evaluated on the retyped rows. A member holding a match is scanned in place by the mini-phase, which turns a removed cast or unbox into a reference row to the subtree it keeps (`../DESIGN.md`, reference rows): no rows are written. A comparison of boxes needs the typer to pick the primitive operator, so its member takes the tree phase, is exported at the end of the member's buffer, and its root becomes a reference to that export: 36 members on Pekko.
+- **The window's first phase.** Lambdalift's analysis reads rows by position and follows reference rows, so the export stays the window's form with the references in it: no unit is copied or exported again. For measurement, `-Dscalac.flat.pe.compact=true` instead copies each rewritten member and then the whole unit into a new buffer.
 - **The check.** The tree phase sets types in place, so `-Yflat-check` runs it over a copy of the unit made before the flat pass, keeping positions, and compares node by node. Posterasure writes no symbols.
 
 ## What later phases assume
 
-Every later port reads rows and their trees as an export of its own phase's input. Types are posterasure's because rows and trees are retyped in place, and the structure is posterasure's because a rewritten unit is compacted. Nothing in lambdalift or after changed.
+Every later port reads rows and their trees as an export of its own phase's input. Types are posterasure's because rows and trees are retyped in place. Lambdalift reads the structure through the reference rows; at the end of its slot the members that hold one are copied without them, so constructors and later phases read a plain export.
 
 ## Correctness
 
@@ -60,9 +60,21 @@ Settings: (a) tree phases with `-Yflatten-skip-types`; (b) the same with `-Yflat
 
 - The pass without its export takes about 19 ms alone and 23 in the window against 42 for the tree phase: about twice as fast, not the several times a masked scan suggested, because every row has a type and so every row is read.
 - In the window posterasure's slot is level with the tree phase while carrying the export, and lambdalift's slot drops by the export (57 to 40 ms). The seven-phase window is 16 ms faster than window6 with tree posterasure, and 108 ms faster than the tree phases.
-- The window allocates about 26 MB more than window6: the compacted buffers of rewritten units.
+- In this run the window copied each rewritten unit (now `-Dscalac.flat.pe.compact=true`); the window allocated about 26 MB more than window6, the copied buffers of rewritten units.
+
+Reference rows against that copy, under `-Yflat-window7`, phase-major and with `-Yflat-fused`: one JVM, settings alternating, medians of compiles 4 to 14 (4 to 16 for the fused pair), `-no-specialization`, load average 15 to 24 (indicative only).
+
+| | copy | reference rows | fused, copy | fused, reference rows |
+|---|---|---|---|---|
+| posterasure: rewrites, ms | 6.5 | 3.6 | 8.8 | 6.0 |
+| posterasure: import, or adoption and copy, ms | 6.3 | 2.4 | 7.3 | 2.5 |
+| lambdalift: compaction, ms | | 0.9 | | 0.8 |
+| seven phases, ms | 245 | 230 | 336 | 209 |
+| seven phases, allocated MB | 233 | 217 | 235 | 219 |
+
+- 3,323 reference rows replace 774,442 copied rows; at the end of lambdalift's slot 1,235 members (61,660 rows) are copied to drop them.
+- The parts of the pass fall by about 7 ms, and the window allocates 16 MB less. The seven phases' medians move by 15 ms one way and 128 ms the other within ranges of 150 to 300 ms: under this load the wall time of the window does not resolve the change.
 
 ## What would move it
 
 - **Retyping during the export.** The scan reads each row's type a second time just after the export read it from its tree; mapping the type as the exporter writes the column would remove most of the scan's 13 ms. It needs a hook in the shared exporter.
-- **Lambdalift reading tables, not positions.** The compaction (4 to 8 ms, and the extra allocation) exists because lambdalift's analysis indexes rows of one buffer; following member tables, it could read rewritten chunks where they are.

@@ -105,7 +105,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     def begin(): Unit = {
       llStats.reset()
       treeAnalysis = java.lang.Boolean.getBoolean("scalac.flat.ll.treeAnalysis")
-      inPlaceMode = System.getProperty("scalac.flat.ll.inplace", "auto")
+      inPlaceMode = System.getProperty("scalac.flat.ll.inplace", "never")
       adopt = System.getProperty("scalac.flat.ll.adopt", "none")
       window.startPhase(phaseName)
       liftedCache.clear()
@@ -132,11 +132,12 @@ trait FlatLambdaLift { self: LambdaLift =>
   private[this] var treeAnalysis = false
 
   /**
-   * The system property `scalac.flat.ll.inplace`, read per run, for measurement: `auto` (the default) rewrites in
-   * place the members `inPlaceable` accepts when the phase's result is imported, and copies them when the window keeps
-   * the form for constructors, which would copy them again to drop their reference rows; `always` and `never`.
+   * The system property `scalac.flat.ll.inplace`, read per run, for measurement: `never` (the default) copies every
+   * touched member; `imported` rewrites in place the members `inPlaceable` accepts when the phase's result is imported,
+   * not when the window keeps the form for constructors, which would copy them again to drop their reference rows;
+   * `always`. In place writes half the rows and is no faster on Pekko.
    */
-  private[this] var inPlaceMode = "auto"
+  private[this] var inPlaceMode = "never"
   private[this] var inPlaceOn = true
 
   private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
@@ -172,7 +173,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     val t2 = System.nanoTime
     analysisNs += t2 - t2a
 
-    inPlaceOn = inPlaceMode match { case "always" => true case "never" => false case _ => (form eq null) || window.endsAfter(ph) }
+    inPlaceOn = inPlaceMode match { case "always" => true case "imported" => (form eq null) || window.endsAfter(ph) case _ => false }
     bufs.foreach(_.reset())
     val pass = new UnitPass(lifter)
     afterOwnPhase(pass.pkg(in, 0, Nil))
