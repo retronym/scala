@@ -26,6 +26,8 @@ object FlatLambdaLift {
   /** Bits of `LambdaLifter.touchedIn`: the statement holds something the rewrite changes; it defines a local class. */
   final val TOUCHED = 1
   final val HAS_LOCAL_CLASS = 2
+  /** In `LambdaLifter.touchedRows`, the shift of a local definition's bits. */
+  final val LOCAL_SHIFT = 2
 
   /** Statements of one template or package body, in order, with their bits. */
   final class Touched {
@@ -100,6 +102,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     }
     override def run(): Unit = {
       llStats.reset()
+      treeAnalysis = java.lang.Boolean.getBoolean("scalac.flat.ll.treeAnalysis")
       window.startPhase(phaseName)
       liftedCache.clear()
       super.run()
@@ -120,11 +123,14 @@ trait FlatLambdaLift { self: LambdaLift =>
     }
   }
 
+  /** The system property `scalac.flat.ll.treeAnalysis`, read per run: the analysis traverses trees before the export rather than reading rows after it. */
+  private[this] var treeAnalysis = false
+
   private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import llStats._
     val lifter = new LambdaLifter(unit)
     val t0 = System.nanoTime
-    lifter.computeFreeVars()
+    if (treeAnalysis) lifter.computeFreeVars()
     val t1 = System.nanoTime
     analysisNs += t1 - t0
     var form: UnitForm = null
@@ -141,13 +147,17 @@ trait FlatLambdaLift { self: LambdaLift =>
       case u: Unsupported =>
         fallbackUnits += 1; unitReasons(u.reason) += 1
         val t = System.nanoTime
+        if (!treeAnalysis) lifter.computeFreeVars()
         unit.body = lifter.rewrite(unit.body)
         lifter.checkLiftedDefsEmpty()
         fallbackNs += System.nanoTime - t
         return
     }
+    val t2a = System.nanoTime
+    exportNs += t2a - t1
+    if (!treeAnalysis) lifter.computeFreeVarsFromRows(in)
     val t2 = System.nanoTime
-    exportNs += t2 - t1
+    analysisNs += t2 - t2a
 
     bufs.foreach(_.reset())
     val pass = new UnitPass(lifter)
@@ -221,7 +231,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       val cur = cursor(pd)
       var c = i + 1 + b.size(i + 1)
       while (c < end) {
-        val bits = cur.bitsOf(b.orig(c))
+        val bits = statBits(cur, b, c)
         if (b.tag(c) == PACKAGEDEF) pkg(b, c, ps)
         else if (b.tag(c) == CLASSDEF) topLevel(b, c, ps, bits)
         c += b.size(c)
@@ -234,13 +244,24 @@ trait FlatLambdaLift { self: LambdaLift =>
       fallbacks += new Fallback(b.orig(i).asInstanceOf[ClassDef], pkgs, i)
     }
 
-    private def cursor(body: AnyRef) = new FlatLambdaLift.TouchedCursor(lifter.touchedIn.get(body))
+    /** The analysis's bits by row of `in`, or null if it traversed trees and recorded them by tree. */
+    private[this] val rowBits = lifter.touchedRows
+
+    /** The statements of a template or package in order, when the analysis recorded them by tree. */
+    private def cursor(body: AnyRef) = if (rowBits ne null) null else new FlatLambdaLift.TouchedCursor(lifter.touchedIn.get(body))
+
+    /** The bits of the statement at row `i` of `b`, whose body's statements are being walked with `cur`. */
+    private def statBits(cur: FlatLambdaLift.TouchedCursor, b: FlatBuf, i: Int): Int =
+      if (rowBits eq null) cur.bitsOf(b.orig(i))
+      else { if (b ne in) throw new IllegalStateException("statement outside the export"); rowBits(i) & 3 }
 
     /** The bits of the local definition at row `i`. */
-    private def touchedLocal(b: FlatBuf, i: Int): Int = {
-      val v = lifter.touchedLocals.get(b.orig(i))
-      if (v eq null) 0 else v.intValue
-    }
+    private def touchedLocal(b: FlatBuf, i: Int): Int =
+      if (rowBits ne null) { if (b ne in) throw new IllegalStateException("local definition outside the export"); rowBits(i) >> FlatLambdaLift.LOCAL_SHIFT }
+      else {
+        val v = lifter.touchedLocals.get(b.orig(i))
+        if (v eq null) 0 else v.intValue
+      }
 
     private def topLevel(b: FlatBuf, i: Int, pkgs: List[Tree], bits: Int): Unit = {
       val tc = System.nanoTime
@@ -302,7 +323,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       k = 0
       while (k < m.count) {
         val mb = m.buf(k); val s = m.start(k)
-        val bits = cur.bitsOf(mb.orig(s))
+        val bits = statBits(cur, mb, s)
         if (bits != 0) {
           if (Driver.isStructural(mb, s)) classifyClass(mb, s)
           else {
