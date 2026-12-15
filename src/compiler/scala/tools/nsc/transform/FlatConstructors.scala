@@ -48,6 +48,26 @@ trait FlatConstructors { self: Constructors =>
   /** `scala.runtime.Statics.releaseFence()`, typed once per run as the tree phase types it; imported as copies. */
   private[this] var releaseFence: Tree = null
 
+  /** By class, during a run of the phase: whether it is a subclass of `DelayedInit`. */
+  private[this] val delayedInitMemo = new java.util.IdentityHashMap[Symbol, java.lang.Boolean]
+
+  /**
+   * `c isSubClass DelayedInitClass`, from the parents of `c` and its base classes. `isSubClass` reads the base type
+   * sequence, which is computed afresh at this phase for each class and is not valid after the next info transform.
+   */
+  private def isDelayedInitSubclass(c: Symbol): Boolean =
+    (c eq DelayedInitClass) || {
+      val known = delayedInitMemo.get(c)
+      if (known ne null) known.booleanValue
+      else {
+        var r = false
+        var ps = c.info.parents
+        while (!r && !ps.isEmpty) { r = isDelayedInitSubclass(ps.head.typeSymbol); ps = ps.tail }
+        delayedInitMemo.put(c, java.lang.Boolean.valueOf(r))
+        r
+      }
+    }
+
   class FlatConstructorsPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
@@ -58,8 +78,10 @@ trait FlatConstructors { self: Constructors =>
     override def run(): Unit = {
       ctorStats.reset()
       releaseFence = new TypeAssigner {}.typed(gen.mkMethodCall(RuntimeStaticsModule, nme.releaseFence, Nil), WildcardType)
+      delayedInitMemo.clear()
       super.run()
       releaseFence = null
+      delayedInitMemo.clear()
       import ctorStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
@@ -234,7 +256,7 @@ trait FlatConstructors { self: Constructors =>
       val cd = b.orig(i).asInstanceOf[ClassDef]
       val c = new ClassEdit(this, b, i)
       val reasons = c.classify()
-      if (reasons.nonEmpty) {
+      if (reasons ne null) {
         ctorStats.treeClassCount += 1
         ctorStats.classReasons(reasons) += 1
         val nested = countNested(b, i)
@@ -355,13 +377,19 @@ trait FlatConstructors { self: Constructors =>
 
     private def sym(b: FlatBuf, i: Int): Symbol = b.sym(i).asInstanceOf[Symbol]
 
-    /** The parts of the phase the class needs that are not ported, joined by `+`; empty if none. */
+    private[this] val isTrait = clazz.isTrait
+    private[this] lazy val thisType = clazz.thisType
+
+    private[this] var reasons: mutable.LinkedHashSet[String] = null
+    private def reason(r: String): Unit = { if (reasons eq null) reasons = mutable.LinkedHashSet.empty[String]; reasons += r }
+    private def reasonString: String = if (reasons eq null) null else reasons.mkString("+")
+
+    /** The parts of the phase the class needs that are not ported, joined by `+`; null if none. */
     def classify(): String = {
-      val reasons = mutable.LinkedHashSet.empty[String]
-      if (clazz isSubClass DelayedInitClass) reasons += "DelayedInit"
-      if (clazz.hasFlag(symtab.Flags.SPECIALIZED)) reasons += "specialized subclass"
-      if (clazz.info.decl(nme.SPECIALIZED_INSTANCE) != NoSymbol) reasons += "specialization guard"
-      if (reasons.nonEmpty) return reasons.mkString("+")
+      if (isDelayedInitSubclass(clazz)) reason("DelayedInit")
+      if (clazz.hasFlag(symtab.Flags.SPECIALIZED)) reason("specialized subclass")
+      readDecls()
+      if (reasons ne null) return reasonString
 
       val primaryCtor = clazz.primaryConstructor
       var k = 0
@@ -376,97 +404,150 @@ trait FlatConstructors { self: Constructors =>
                 val blk = lastChild(b, s); val e = blk + b.size(blk)
                 var c = blk + 1
                 while (c < e) {
-                  if (b.tag(c) == VALDEF && sym(b, c).hasFlag(symtab.Flags.PRESUPER)) reasons += "early definitions"
+                  if (b.tag(c) == VALDEF && sym(b, c).hasFlag(symtab.Flags.PRESUPER)) reason("early definitions")
                   c += b.size(c)
                 }
               }
-            } else if (movesTraitAccessor(b, s)) {
+            } else if (isTrait && movesTraitAccessor(b, s)) {
               // A trait's getter: its body moves into the constructor as a call of the setter; a setter loses its body.
-              empties += k
+              empties(nEmpties) = k; nEmpties += 1
               if (ms.isGetter) {
                 val assignSym = ms.asTerm.referenced.orElse(ms.setterIn(clazz))
                 if (assignSym ne NoSymbol) {
-                  if (ms.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reasons += "early definitions"
+                  if (ms.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reason("early definitions")
                   val rhs = lastChild(b, s)
-                  val pt = if (assignSym.isSetter) clazz.thisType.memberType(assignSym).params.head.tpe else clazz.thisType.memberType(assignSym)
-                  if (!conforms(b.tpe(rhs).asInstanceOf[Type], pt)) reasons += "initialiser needs adaptation"
-                  checkMoved(b, rhs, ms, reasons)
-                  moves += k; traitAssigns(k) = assignSym
+                  val pt = if (assignSym.isSetter) thisType.memberType(assignSym).params.head.tpe else thisType.memberType(assignSym)
+                  if (!conforms(b.tpe(rhs).asInstanceOf[Type], pt)) reason("initialiser needs adaptation")
+                  checkMoved(b, rhs, ms)
+                  moves(nMoves) = k; nMoves += 1
+                  if (traitAssigns eq null) traitAssigns = new Array[Symbol](m.count)
+                  traitAssigns(k) = assignSym
                 }
               }
             }
           case VALDEF =>
             val vs = sym(b, s)
             if (b.tag(lastChild(b, s)) != EMPTY) {
-              if (!memoized(vs)) reasons += "constant-typed val"
-              else if (vs.isLazy) reasons += "lazy val with initialiser"
-              else if (vs.hasFlag(symtab.Flags.STATIC)) reasons += "static initialiser"
-              else if (vs.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reasons += "early definitions"
+              if (!memoized(vs)) reason("constant-typed val")
+              else if (vs.isLazy) reason("lazy val with initialiser")
+              else if (vs.hasFlag(symtab.Flags.STATIC)) reason("static initialiser")
+              else if (vs.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reason("early definitions")
               else {
-                empties += k
+                empties(nEmpties) = k; nEmpties += 1
                 val rhs = lastChild(b, s)
                 val rhsTpe = rewrittenParam(b, rhs) match { case NoSymbol => b.tpe(rhs).asInstanceOf[Type] case p => p.tpeHK }
-                if (!conforms(rhsTpe, clazz.thisType.memberType(vs))) reasons += "initialiser needs adaptation"
-                checkMoved(b, rhs, vs, reasons)
-                moves += k
+                val fieldTpe = thisType.memberType(vs)
+                if (!conforms(rhsTpe, fieldTpe)) reason("initialiser needs adaptation")
+                checkMoved(b, rhs, vs)
+                if (fieldTpes eq null) fieldTpes = new Array[Type](m.count)
+                fieldTpes(k) = fieldTpe
+                moves(nMoves) = k; nMoves += 1
               }
             }
           case CLASSDEF if Driver.isStructural(b, s) =>
           case _ =>
-            checkMoved(b, s, localDummy, reasons)
-            moves += k
+            checkMoved(b, s, localDummy)
+            moves(nMoves) = k; nMoves += 1
         }
         k += 1
       }
-      if (primary < 0) return (reasons += "no primary constructor with a block").mkString("+")
-      omittable = omitted()
-      val paramAccessors =
-        if (clazz.isTrait) clazz.info.decls.toList.filter(sym => sym.hasAllFlags(symtab.Flags.STABLE | symtab.Flags.PARAMACCESSOR))
-        else clazz.constrParamAccessors
-      if (paramAccessors.nonEmpty) {
-        if (clazz.isTrait) reasons += "trait parameter copies"
+      if (primary < 0) { reason("no primary constructor with a block"); return reasonString }
+      omitted()
+      if (nParamAccs > 0) {
+        if (isTrait) reason("trait parameter copies")
         else {
-          paramAccessors.filterNot(omittable).foreach { acc =>
-            if (clazz.info.decl(acc.name.localName).filter(_ ne acc) ne NoSymbol) reasons += "parameter conflicts with a field"
-            val param = constrParamFor(params, acc)
-            if (!conforms(NoPrefix.memberType(param), clazz.thisType.memberType(acc))) reasons += "parameter copy needs adaptation"
-            copies += ((acc, param))
+          copyAcc = new Array[Symbol](nParamAccs); copyParam = new Array[Symbol](nParamAccs)
+          copyAccTpe = new Array[Type](nParamAccs); copyParamTpe = new Array[Type](nParamAccs)
+          var j = 0
+          while (j < nParamAccs) {
+            val acc = paramAccs(j)
+            if (!isOmitted(acc)) {
+              if (clazz.info.decl(localNameOf(acc.name)).filter(_ ne acc) ne NoSymbol) reason("parameter conflicts with a field")
+              val param = paramFor(acc)
+              val paramTpe = NoPrefix.memberType(param); val accTpe = thisType.memberType(acc)
+              if (!conforms(paramTpe, accTpe)) reason("parameter copy needs adaptation")
+              copyAcc(nCopies) = acc; copyParam(nCopies) = param; copyAccTpe(nCopies) = accTpe; copyParamTpe(nCopies) = paramTpe
+              nCopies += 1
+            }
+            j += 1
           }
         }
       }
       fence = primaryCtor.hasAttachment[ConstructorNeedsFence.type]
-      reasons.mkString("+")
+      reasonString
     }
 
+    /**
+     * One pass over the class's decls: the specialization guard, the omission candidates (`omittableCandidates`) and
+     * the parameter accessors (`constrParamAccessors`, or a trait's stable ones), in decls order.
+     */
+    private def readDecls(): Unit = {
+      var l = clazz.info.decls.toList
+      lazy val isEffectivelyFinal = clazz.isEffectivelyFinal
+      while (!l.isEmpty) {
+        val d = l.head
+        if (d.name eq nme.SPECIALIZED_INSTANCE) reason("specialization guard")
+        val isParamAcc = d.isParamAccessor
+        if ((isParamAcc && d.isPrivateLocal && !d.isVariable) || (isOuterAccessor(d) && isEffectivelyFinal && !d.isOverridingSymbol)) addCandidate(d)
+        if (isParamAcc && (if (isTrait) d.hasAllFlags(symtab.Flags.STABLE | symtab.Flags.PARAMACCESSOR) else !d.isMethod)) {
+          if (nParamAccs == paramAccs.length) paramAccs = java.util.Arrays.copyOf(paramAccs, nParamAccs * 2)
+          paramAccs(nParamAccs) = d; nParamAccs += 1
+        }
+        l = l.tail
+      }
+    }
+
+    /** `s.isOuterAccessor`, whose unexpanded name, a suffix of the name, is `$outer`. */
+    private def isOuterAccessor(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.isOuterAccessor
+
+    private[this] var paramAccs = new Array[Symbol](4)
+    private[this] var nParamAccs = 0
+
+    /** The omission candidates that are still unused, in `cands(0 until nCands)`. */
+    private[this] var cands = new Array[Symbol](4)
+    private[this] var nCands = 0
+    private def addCandidate(s: Symbol): Unit = {
+      if (nCands == cands.length) cands = java.util.Arrays.copyOf(cands, nCands * 2)
+      cands(nCands) = s; nCands += 1
+    }
+    private def candidateIndex(s: Symbol): Int = { var j = 0; while (j < nCands) { if (cands(j) eq s) return j; j += 1 }; -1 }
+    /** Whether `s` is omitted: after `omitted`, the candidates that remain. */
+    private def isOmitted(s: Symbol): Boolean = nCands > 0 && candidateIndex(s) >= 0
+
     private[this] val localDummy = cb.sym(ci + 1).asInstanceOf[Symbol]
-    /** The fields and outer accessors that nothing refers to: their definitions go, and they leave the class's decls. */
-    private[this] var omittable: collection.Set[Symbol] = Set.empty
     /** Members whose initialiser or whole statement moves into the constructor, in template order. */
-    private[this] val moves = mutable.ArrayBuilder.make[Int]
+    private[this] val moves = new Array[Int](m.count)
+    private[this] var nMoves = 0
     private[this] var fence = false
     /** Members that keep their definition without initialiser or body: moved vals, trait getters and setters. */
-    private[this] val empties = mutable.ArrayBuilder.make[Int]
-    /** For a trait getter whose body moves: the setter or field it assigns. */
-    private[this] val traitAssigns = mutable.HashMap.empty[Int, Symbol]
+    private[this] val empties = new Array[Int](m.count)
+    private[this] var nEmpties = 0
+    /** By member: for a trait getter whose body moves, the setter or field it assigns; for a moved val, its type as a member. */
+    private[this] var traitAssigns: Array[Symbol] = null
+    private[this] var fieldTpes: Array[Type] = null
 
     /**
      * Notes what the tree at row `i` of `b` needs on its way into the constructor that is not ported: the references
      * to parameter accessors that `intoConstructor` rewrites, and a `return` that the owner change would retarget.
      */
-    private def checkMoved(b: FlatBuf, i: Int, owner: Symbol, reasons: mutable.LinkedHashSet[String]): Unit = {
+    private def checkMoved(b: FlatBuf, i: Int, owner: Symbol): Unit = {
       val e = i + b.size(i)
+      val tag = b.tag
       var c = i
       while (c < e) {
-        (b.tag(c): @annotation.switch) match {
-          case SELECT if clazz.isTrait && b.tag(c + 1) == THIS =>
+        (tag(c): @annotation.switch) match {
+          case SELECT if isTrait && tag(c + 1) == THIS =>
             val s = sym(b, c)
-            if (canBeSupplanted(s) || s.outerSource == clazz) reasons += "parameter reference in a trait"
-          case RETURN if sym(b, c) == owner => reasons += "return in a moved tree"
+            if (canBeSupplanted(s) || isOuterSourceOf(s)) reason("parameter reference in a trait")
+          case RETURN if sym(b, c) == owner => reason("return in a moved tree")
           case _ =>
         }
         c += 1
       }
     }
+
+    /** `s.outerSource == clazz`; `outerSource` is NoSymbol unless the unexpanded name, a suffix of the name, ends in `$outer`. */
+    private def isOuterSourceOf(s: Symbol): Boolean = s.name.endsWith(nme.OUTER) && s.outerSource == clazz
 
     /** The primary constructor's parameters. */
     lazy val params: List[Symbol] = {
@@ -481,14 +562,15 @@ trait FlatConstructors { self: Constructors =>
      * applied to no arguments, or selected; an outer accessor applied to no arguments. Not for a trait.
      */
     def rewrittenParam(b: FlatBuf, i: Int): Symbol = {
-      if (b.tag(i) == APPLY && b.size(i) == 3 && b.tag(i + 1) == SELECT && b.tag(i + 2) == THIS) {
+      val tag = b.tag
+      if (tag(i) == APPLY && b.size(i) == 3 && tag(i + 1) == SELECT && tag(i + 2) == THIS) {
         val acc = sym(b, i + 1)
-        if (canBeSupplanted(acc)) constrParamFor(params, acc)
-        else if (acc.outerSource == clazz) constrParamNamed(params, nme.OUTER).fold(abort, identity)
+        if (canBeSupplanted(acc)) paramFor(acc)
+        else if (isOuterSourceOf(acc)) constrParamNamed(params, nme.OUTER).fold(abort, identity)
         else NoSymbol
-      } else if (b.tag(i) == SELECT && b.tag(i + 1) == THIS) {
+      } else if (tag(i) == SELECT && tag(i + 1) == THIS) {
         val f = sym(b, i)
-        if (canBeSupplanted(f)) constrParamFor(params, f) else NoSymbol
+        if (canBeSupplanted(f)) paramFor(f) else NoSymbol
       } else NoSymbol
     }
 
@@ -497,59 +579,99 @@ trait FlatConstructors { self: Constructors =>
       s.isParamAccessor && (s.owner == clazz) && !(s.isGetter && s.accessed.isVariable) && !s.isSetter && !s.isVariable &&
       !specializeTypes.possiblySpecialized(s)
 
+    /**
+     * `constrParamFor(params, acc)`. When no name involved has a `$`, the accessor's unexpanded and decoded names are its
+     * name, so the parameter is the one whose name is the accessor's without the setter and local suffixes.
+     */
+    private def paramFor(acc: Symbol): Symbol = {
+      val n = acc.name
+      if (paramsWithoutDollar && !n.containsChar('$')) {
+        var end = n.length
+        if (n.endsWith(scala.reflect.NameTransformer.SETTER_SUFFIX_STRING, end)) end -= scala.reflect.NameTransformer.SETTER_SUFFIX_STRING.length
+        if (n.endsWith(nme.LOCAL_SUFFIX_STRING, end)) end -= nme.LOCAL_SUFFIX_STRING.length
+        var ps = params
+        while (!ps.isEmpty) {
+          val pn = ps.head.name
+          if (pn.length == end && n.startsWith(pn)) return ps.head
+          ps = ps.tail
+        }
+      }
+      constrParamFor(params, acc)
+    }
+    private[this] lazy val paramsWithoutDollar = params.forall(p => p.name.isTermName && !p.name.containsChar('$'))
+
+    /** `name.localName`, which is the name itself for a name with a local suffix and no `$`. */
+    private def localNameOf(n: Name): Name =
+      if (n.isTermName && n.endsWith(nme.LOCAL_SUFFIX_STRING) && !n.containsChar('$')) n else n.localName
+
     /** As `TypeAdapter.adaptToType`, whether a tree of type `tp` needs no adaptation to `pt`. */
     private def conforms(tp: Type, pt: Type) = (tp eq pt) || tp <:< pt
 
-    /** Field and parameter of each parameter copy, in the order of the class's decls. */
-    private[this] val copies = mutable.ListBuffer.empty[(Symbol, Symbol)]
+    /** Field, parameter and their types for each parameter copy, in the order of the class's decls. */
+    private[this] var copyAcc, copyParam: Array[Symbol] = null
+    private[this] var copyAccTpe, copyParamTpe: Array[Type] = null
+    private[this] var nCopies = 0
 
     /**
      * The omittable accessors (`OmittablesHelper`): candidates to which no `Select` refers in the members that stay in
      * the class after the moves, in nested classes or in auxiliary constructors. Nested classes are read as they were
      * before the phase, which gives the same answer: their own rewrites replace only references to their own accessors.
+     * Leaves the omitted ones in `cands`.
      */
-    private def omitted(): collection.Set[Symbol] = {
-      val omittables = omittableCandidates(clazz)
-      if (omittables.isEmpty) return omittables
-      def outerAcc(s: Symbol) = (s.owner eq clazz) && s.isOuterAccessor && omittables(s)
-      val outerBodies = mutable.HashMap.empty[Symbol, (FlatBuf, Int)]
+    private def omitted(): Unit = {
+      if (nCands == 0) return
+      // The members that are omittable outer accessors, whose bodies are read only if they are used.
+      var outerSyms: Array[Symbol] = null; var outerBufs: Array[FlatBuf] = null; var outerRows: Array[Int] = null; var nOuter = 0
       var k = 0
       while (k < m.count) {
         val b = m.buf(k); val s = m.start(k)
-        if (b.tag(s) == DEFDEF && outerAcc(sym(b, s))) outerBodies(sym(b, s)) = (b, lastChild(b, s))
+        if (b.tag(s) == DEFDEF) {
+          val ds = sym(b, s)
+          if ((ds.owner eq clazz) && isOuterAccessor(ds) && candidateIndex(ds) >= 0) {
+            if (outerSyms eq null) { outerSyms = new Array[Symbol](2); outerBufs = new Array[FlatBuf](2); outerRows = new Array[Int](2) }
+            else if (nOuter == outerSyms.length) {
+              outerSyms = java.util.Arrays.copyOf(outerSyms, nOuter * 2); outerBufs = java.util.Arrays.copyOf(outerBufs, nOuter * 2); outerRows = java.util.Arrays.copyOf(outerRows, nOuter * 2)
+            }
+            outerSyms(nOuter) = ds; outerBufs(nOuter) = b; outerRows(nOuter) = lastChild(b, s); nOuter += 1
+          }
+        }
         k += 1
       }
+      def outerIndex(s: Symbol): Int = { var j = 0; while (j < nOuter) { if (outerSyms(j) eq s) return j; j += 1 }; -1 }
       def scan(b: FlatBuf, from: Int, to: Int): Unit = {
+        val tag = b.tag
         var i = from
-        while (i < to && omittables.nonEmpty) {
-          if (b.tag(i) == SELECT && omittables(sym(b, i))) {
+        while (i < to && nCands > 0) {
+          if (tag(i) == SELECT) {
             val used = sym(b, i)
-            omittables -= used
-            outerBodies.get(used).foreach { case (ob, r) => scan(ob, r, r + ob.size(r)) }
+            val j = candidateIndex(used)
+            if (j >= 0) {
+              nCands -= 1; cands(j) = cands(nCands); cands(nCands) = null
+              val o = outerIndex(used)
+              if (o >= 0) { val ob = outerBufs(o); val r = outerRows(o); scan(ob, r, r + ob.size(r)) }
+            }
           }
           i += 1
         }
       }
       k = 0
-      while (k < m.count && omittables.nonEmpty) {
+      while (k < m.count && nCands > 0) {
         val b = m.buf(k); val s = m.start(k)
         (b.tag(s): @annotation.switch) match {
           case DEFDEF =>
-            val ms = sym(b, s)
             // The primary constructor and moved trait accessor bodies are not read; an omittable outer accessor's body
             // is read only if the accessor is used.
-            if (k != primary && !outerBodies.contains(ms) && !movesTraitAccessor(b, s)) scan(b, s, s + b.size(s))
+            if (k != primary && (nOuter == 0 || outerIndex(sym(b, s)) < 0) && !movesTraitAccessor(b, s)) scan(b, s, s + b.size(s))
           case CLASSDEF => scan(b, s, s + b.size(s))
           case _ => // fields keep no initialiser, other statements move into the constructor
         }
         k += 1
       }
-      omittables
     }
 
-    private def movesTraitAccessor(b: FlatBuf, s: Int): Boolean = {
+    private def movesTraitAccessor(b: FlatBuf, s: Int): Boolean = isTrait && {
       val ms = sym(b, s)
-      b.tag(lastChild(b, s)) != EMPTY && clazz.isTrait && ms.isAccessor && !ms.isLazy && !ms.isSpecialized && (ms.isSetter || memoized(ms))
+      b.tag(lastChild(b, s)) != EMPTY && ms.isAccessor && !ms.isLazy && !ms.isSpecialized && (ms.isSetter || memoized(ms))
     }
 
     /** Constant-typed vals are not memoized. */
@@ -559,16 +681,15 @@ trait FlatConstructors { self: Constructors =>
 
     /** Members other than constructors in their order, then the primary constructor, then the auxiliary ones. */
     def edit(): Unit = {
-      val moved = moves.result()
       val order = new Array[Int](m.count)
       var n = 0; var k = 0; var mv = 0
       while (k < m.count) {
         val b = m.buf(k); val s = m.start(k)
-        val isMoved = mv < moved.length && moved(mv) == k
+        val isMoved = mv < nMoves && moves(mv) == k
         if (isMoved) mv += 1
         val keep = b.tag(s) match {
-          case DEFDEF => val ds = sym(b, s); !ds.isConstructor && !omittable(ds)
-          case VALDEF => !omittable(sym(b, s))
+          case DEFDEF => val ds = sym(b, s); !ds.isConstructor && !isOmitted(ds)
+          case VALDEF => !isOmitted(sym(b, s))
           case _      => !isMoved
         }
         if (keep) { order(n) = k; n += 1 }
@@ -584,13 +705,17 @@ trait FlatConstructors { self: Constructors =>
       var same = n == m.count; k = 0
       while (k < n) { if (order(k) != k) same = false; k += 1 }
       val ctor = clazz.primaryConstructor
-      if (copies.nonEmpty || moved.length > 0 || fence) rebuildPrimary(moved)
+      if (nCopies > 0 || nMoves > 0 || fence) rebuildPrimary()
       else { val pb = m.buf(primary); val blk = lastChild(pb, m.start(primary)); statsBuf = pb; statsFrom = blk + 1; statsTo = lastChild(pb, blk) }
-      for (e <- empties.result()) emptyMember(e)
-      if (omittable.nonEmpty) {
+      k = 0
+      while (k < nEmpties) { emptyMember(empties(k)); k += 1 }
+      if (nCands > 0) {
+        val omittable = mutable.Set.empty[Symbol]
+        k = 0
+        while (k < nCands) { omittable += cands(k); k += 1 }
         pass.unlink(clazz, omittable)
-        ctorStats.omitted += omittable.size
-        if ((exitingPickler(clazz.isAnonymousClass) || clazz.originalOwner.isTerm) && omittable.exists(_.isOuterField) && !refersToOuterParam)
+        ctorStats.omitted += nCands
+        if (omittable.exists(s => s.name.endsWith(nme.OUTER_LOCAL) && s.isOuterField) && (exitingPickler(clazz.isAnonymousClass) || clazz.originalOwner.isTerm) && !refersToOuterParam)
           pass.elideOuterArg(ctor)
       }
       if (!same) { m.select(order, n); ctorStats.reordered += 1 }
@@ -600,7 +725,7 @@ trait FlatConstructors { self: Constructors =>
      * The primary constructor's body: the parameter copies, its own statements, then the moved initialisers and
      * statements in template order, then the release fence. A moved val keeps its definition without the initialiser.
      */
-    private def rebuildPrimary(moved: Array[Int]): Unit = {
+    private def rebuildPrimary(): Unit = {
       val pb = m.buf(primary); val ps = m.start(primary)
       val ctor = sym(pb, ps)
       val blk = lastChild(pb, ps); val expr = lastChild(pb, blk)
@@ -608,28 +733,30 @@ trait FlatConstructors { self: Constructors =>
       store.reopen(pb, ps)
       store.copy(pb, ps + 1, blk)
       store.reopen(pb, blk)
-      copies.foreach { case (acc, param) => copyParam(acc, param) }
+      var j = 0
+      while (j < nCopies) { emitCopy(j); j += 1 }
       statsBuf = store; statsFrom = store.n
       store.copy(pb, blk + 1, expr)
-      var j = 0
-      while (j < moved.length) {
-        val b = m.buf(moved(j)); val s = m.start(moved(j))
+      j = 0
+      while (j < nMoves) {
+        val mk = moves(j)
+        val b = m.buf(mk); val s = m.start(mk)
         if (b.tag(s) == VALDEF) {
           val field = sym(b, s); val rhs = lastChild(b, s)
           val from = store.n
-          assign(field, field.pos)(intoConstructor(b, rhs))
+          openAssign(field, fieldTpes(mk), field.pos); intoConstructor(b, rhs); store.close()
           pass.changeOwner(store, from, store.n, field, ctor)
         } else if (b.tag(s) == DEFDEF) {
-          val getter = sym(b, s); val rhs = lastChild(b, s); val to = traitAssigns(moved(j))
+          val getter = sym(b, s); val rhs = lastChild(b, s); val to = traitAssigns(mk)
           val from = store.n
           if (to.isSetter) {
-            store.open(APPLY, null, clazz.thisType.memberType(to).resultType, null, to.pos)
-            store.open(SELECT, to, clazz.thisType.memberType(to), to.name, null)
-            store.leaf(THIS, clazz, clazz.thisType, null, null)
+            store.open(APPLY, null, thisType.memberType(to).resultType, null, to.pos)
+            store.open(SELECT, to, thisType.memberType(to), to.name, null)
+            store.leaf(THIS, clazz, thisType, null, null)
             store.close()
             intoConstructor(b, rhs)
             store.close()
-          } else assign(to, to.pos)(intoConstructor(b, rhs))
+          } else { openAssign(to, thisType.memberType(to), to.pos); intoConstructor(b, rhs); store.close() }
           pass.changeOwner(store, from, store.n, getter, ctor)
         } else {
           val from = store.n
@@ -644,7 +771,7 @@ trait FlatConstructors { self: Constructors =>
       store.close()
       store.close()
       m.set(primary, store, at)
-      ctorStats.paramCopies += copies.length; ctorStats.moved += moved.length
+      ctorStats.paramCopies += nCopies; ctorStats.moved += nMoves
     }
 
     /** Member `k`, a val or a method, without its initialiser or body. */
@@ -671,7 +798,7 @@ trait FlatConstructors { self: Constructors =>
 
     /** Copies the subtree at row `i` of `b` to the store, with `intoConstructor`'s rewrites, unless it is a trait's. */
     private def intoConstructor(b: FlatBuf, i: Int): Unit =
-      if (clazz.isTrait) store.copySubtree(b, i)
+      if (isTrait) store.copySubtree(b, i)
       else {
         paramRefs.clazz = this
         paramRefs.startMember()
@@ -683,34 +810,33 @@ trait FlatConstructors { self: Constructors =>
     // A new tree's position is on its root row only: the importer gives the children theirs, as `atPos` does for a
     // tree that `typedPos` types.
 
-    /** `this.field = rhs`, with the rows of `rhs` written by `writeRhs`, at the field's position. */
-    private def assign(field: Symbol, pos: Position)(writeRhs: => Unit): Unit = {
+    /** Opens `this.field = rhs` at `pos`, with `fieldTpe` the field's type as a member; the caller writes `rhs` and closes. */
+    private def openAssign(field: Symbol, fieldTpe: Type, pos: Position): Unit = {
       store.open(ASSIGN, null, UnitTpe, null, pos)
-      store.open(SELECT, field, clazz.thisType.memberType(field), field.name, null)
-      store.leaf(THIS, clazz, clazz.thisType, null, null)
-      store.close()
-      writeRhs
+      store.open(SELECT, field, fieldTpe, field.name, null)
+      store.leaf(THIS, clazz, thisType, null, null)
       store.close()
     }
 
-    private def ident(param: Symbol): Unit = store.leaf(IDENT, param, NoPrefix.memberType(param), param.name, null)
+    private def ident(param: Symbol, paramTpe: Type): Unit = store.leaf(IDENT, param, paramTpe, param.name, null)
 
-    /** `Constructors.copyParam`: the copy of a parameter to its field, with a null check for an outer parameter. */
-    private def copyParam(field: Symbol, param: Symbol): Unit = {
+    /** `Constructors.copyParam` for parameter copy `j`: with a null check for an outer parameter. */
+    private def emitCopy(j: Int): Unit = {
+      val field = copyAcc(j); val param = copyParam(j); val paramTpe = copyParamTpe(j)
       val pos = field.pos
-      if (param.name != nme.OUTER || param.tpe.typeSymbol.isPrimitiveValueClass) assign(field, pos)(ident(param))
+      if (param.name != nme.OUTER || param.tpe.typeSymbol.isPrimitiveValueClass) { openAssign(field, copyAccTpe(j), pos); ident(param, paramTpe); store.close() }
       else {
         store.open(IF, null, UnitTpe, null, pos)
         store.open(APPLY, null, BooleanTpe, null, null)
-        store.open(SELECT, Object_eq, NoPrefix.memberType(param).memberType(Object_eq), Object_eq.name, null)
-        ident(param)
+        store.open(SELECT, Object_eq, paramTpe.memberType(Object_eq), Object_eq.name, null)
+        ident(param, paramTpe)
         store.close()
         store.leaf(LITERAL, null, ConstantType(Constant(null)), Constant(null), null)
         store.close()
         store.open(THROW, null, NothingTpe, null, null)
         store.leaf(LITERAL, null, ThrowableTpe, Constant(null), null)
         store.close()
-        assign(field, pos)(ident(param))
+        openAssign(field, copyAccTpe(j), pos); ident(param, paramTpe); store.close()
         store.close()
       }
     }
