@@ -27,6 +27,7 @@ import scala.tools.nsc.Reporting.WarningCategory
 abstract class ExplicitOuter extends InfoTransform
       with TypingTransformers
       with ast.TreeDSL
+      with FlatExplicitOuter
 {
   import global._
   import definitions._
@@ -45,7 +46,7 @@ abstract class ExplicitOuter extends InfoTransform
     new ExplicitOuterTransformer(unit)
 
   /** Is given clazz an inner class? */
-  private def isInner(clazz: Symbol) =
+  private[transform] def isInner(clazz: Symbol) =
     !clazz.isPackageClass && !clazz.outerClass.isStaticOwner
 
   private def haveSameOuter(parent: Type, clazz: Symbol) = {
@@ -382,13 +383,37 @@ abstract class ExplicitOuter extends InfoTransform
       typed(DefDef(outerAcc, gen.mkCast(transformer.transform(path), outerAcc.info.resultType)), WildcardType)
     }
 
+    /** (9) A tree with type symbol `sym` makes it neither private nor protected. */
+    def typeSymbolSeen(sym: Symbol): Unit = {
+      if (sym.isPrivate) sym setFlag notPRIVATE
+      if (sym.isProtected && !sym.isJavaDefined) sym setFlag notPROTECTED
+    }
+
+    /**
+     * A selection of `sym` from `qual`, inside `owner`: makes not private a symbol accessed from inner classes, as well as
+     * symbols accessed from @inline methods, and not protected one accessed without a super qualifier from an inner class
+     * or trait.
+     *
+     * See scala/bug#6552 for an example of why `sym.owner.enclMethod hasAnnotation ScalaInlineClass`
+     * is not suitable; if we make a method-local class non-private, it mangles outer pointer names.
+     */
+    def selectFlags(sym: Symbol, qual: Tree, owner: Symbol): Unit = {
+      def enclMethodIsInline = closestEnclMethod(owner) hasAnnotation ScalaInlineClass
+      // scala/bug#8710 The extension method condition reflects our knowledge that a call to `new Meter(12).privateMethod`
+      //         with later be rewritten (in erasure) to `Meter.privateMethod$extension(12)`.
+      if ((currentClass != sym.owner || enclMethodIsInline) && !sym.isMethodWithExtension)
+        sym.makeNotPrivate(sym.owner)
+
+      val qsym = qual.tpe.widen.typeSymbol
+      if (sym.isProtected && //(4)
+          (qsym.isTrait || !(qual.isInstanceOf[Super] || (qsym isSubClass currentClass))))
+        sym setFlag notPROTECTED
+    }
+
     /** The main transformation method */
     override def transform(tree: Tree): Tree = {
       val sym = tree.symbol
-      if (sym != null && sym.isType) { // (9)
-        if (sym.isPrivate) sym setFlag notPRIVATE
-        if (sym.isProtected && !sym.isJavaDefined) sym setFlag notPROTECTED
-      }
+      if (sym != null && sym.isType) typeSymbolSeen(sym) // (9)
       tree match {
         case Template(_, _, _) =>
           val newDefs = new ListBuffer[Tree]
@@ -431,22 +456,8 @@ abstract class ExplicitOuter extends InfoTransform
           if (sym == currentClass || sym.hasModuleFlag && sym.isStatic) tree
           else atPos(tree.pos)(outerPath(outerValue, currentClass.outerClass, sym)) // (5)
 
-        case Select(qual, name) =>
-          // make not private symbol accessed from inner classes, as well as
-          // symbols accessed from @inline methods
-          //
-          // See scala/bug#6552 for an example of why `sym.owner.enclMethod hasAnnotation ScalaInlineClass`
-          // is not suitable; if we make a method-local class non-private, it mangles outer pointer names.
-          def enclMethodIsInline = closestEnclMethod(currentOwner) hasAnnotation ScalaInlineClass
-          // scala/bug#8710 The extension method condition reflects our knowledge that a call to `new Meter(12).privateMethod`
-          //         with later be rewritten (in erasure) to `Meter.privateMethod$extension(12)`.
-          if ((currentClass != sym.owner || enclMethodIsInline) && !sym.isMethodWithExtension)
-            sym.makeNotPrivate(sym.owner)
-
-          val qsym = qual.tpe.widen.typeSymbol
-          if (sym.isProtected && //(4)
-              (qsym.isTrait || !(qual.isInstanceOf[Super] || (qsym isSubClass currentClass))))
-            sym setFlag notPROTECTED
+        case Select(qual, _) =>
+          selectFlags(sym, qual, currentOwner)
           super.transform(tree)
 
         case Apply(sel @ Select(qual, nme.CONSTRUCTOR), args) if isInner(sel.symbol.owner) =>
@@ -489,19 +500,7 @@ abstract class ExplicitOuter extends InfoTransform
         // (t12312) C.this.a().X().isInstanceOf[C.this.a.X.type]() -->
         // D.this.$outer().a().X().isInstanceOf[D.this.$outer.a.X.type]()
         case TypeApply(fun, targs) =>
-          val rewriteTypeToExplicitOuter = new TypeMap { typeMap =>
-            def apply(tp: Type) = tp match {
-              case ThisType(sym) if sym != currentClass && !(sym.hasModuleFlag && sym.isStatic) =>
-                var cls = currentClass
-                var tpe = cls.thisType
-                do {
-                  tpe = singleType(tpe, outerAccessor(cls))
-                  cls = cls.outerClass
-                } while (cls != NoSymbol && sym != cls)
-                tpe.mapOver(typeMap)
-              case tp => tp.mapOver(typeMap)
-            }
-          }
+          val rewriteTypeToExplicitOuter = new OuterTypeMap(currentClass)
           val fun2   = transform(fun)
           val targs2 = targs.mapConserve { targ0 =>
             val targ    = transform(targ0)
@@ -524,7 +523,22 @@ abstract class ExplicitOuter extends InfoTransform
     }
   }
 
-  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = new OuterPhase(prev)
+  /** In a type argument, `C.this` for `C` an outer class of `currentClass` becomes the path of outer accessors from `currentClass.this`. */
+  private[transform] final class OuterTypeMap(currentClass: Symbol) extends TypeMap { typeMap =>
+    def apply(tp: Type) = tp match {
+      case ThisType(sym) if sym != currentClass && !(sym.hasModuleFlag && sym.isStatic) =>
+        var cls = currentClass
+        var tpe = cls.thisType
+        do {
+          tpe = singleType(tpe, outerAccessor(cls))
+          cls = cls.outerClass
+        } while (cls != NoSymbol && sym != cls)
+        tpe.mapOver(typeMap)
+      case tp => tp.mapOver(typeMap)
+    }
+  }
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = if (flatOuterOn) new FlatPhase(prev) else new OuterPhase(prev)
 
   @nowarn("""cat=deprecation&origin=scala\.tools\.nsc\.transform\.ExplicitOuter\.Phase""")
   final type OuterPhase = Phase

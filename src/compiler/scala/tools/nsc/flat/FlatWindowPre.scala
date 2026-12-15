@@ -29,6 +29,13 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
   override def seven = false
   override def on: Boolean = settings.YflatWindowPre.value || FlatWindowPre.sysprop
   override def fusedRequested: Boolean = on && (settings.YflatFused.value || FlatFused.sysprop)
+  /**
+   * Explicitouter makes private members accessed from elsewhere public by expanding their names, and fields in another
+   * unit clones a trait's module var from its object's name, so explicitouter only follows fields once every unit is
+   * through fields.
+   */
+  override protected def fusedNames: List[String] = phaseNames.filter(_ != "explicitouter")
+
   override protected def passesOver(ph: scala.tools.nsc.Phase): Boolean = ph.name == "specialize" && settings.nospecialization.value
 
   /**
@@ -60,13 +67,18 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
   final class NewSymbolDiff(firstId: Int) {
     private[this] val map = scala.collection.mutable.HashMap.empty[Symbol, Symbol]
     private def isNew(s: Symbol) = s != null && s != NoSymbol && s.id >= firstId
-    def sameSym(x: Symbol, y: Symbol): Boolean = (x eq y) || isNew(x) && isNew(y) && (map.get(x) match {
+    def sameSym(x: Symbol, y: Symbol): Boolean = (x eq y) || sameOverloaded(x, y) || isNew(x) && isNew(y) && (map.get(x) match {
       case Some(z) => z eq y
       case None =>
         map(x) = y
         x.name == y.name && x.flags == y.flags && sameSym(x.owner, y.owner) && sameType(x.info, y.info) && x.pos == y.pos
     })
-    def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && ((x =:= y) || mentionsNew(x) && mentionsNew(y) && x.toString == y.toString)
+    /** Explicitouter defines an outer field that overloads its parent's with the overloaded symbol and type, made afresh by each lookup. */
+    private def sameOverloaded(x: Symbol, y: Symbol) = x != null && y != null && x.isOverloaded && y.isOverloaded && x.alternatives == y.alternatives
+    def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && ((x, y) match {
+      case (OverloadedType(p1, a1), OverloadedType(p2, a2)) => p1 =:= p2 && a1 == a2
+      case _ => (x =:= y) || mentionsNew(x) && mentionsNew(y) && x.toString == y.toString
+    })
     private def mentionsNew(t: Type) = t.exists(p => isNew(p.typeSymbolDirect) || isNew(p.termSymbol))
     def diff(a: Tree, b: Tree): String =
       if (a eq b) null
@@ -103,6 +115,6 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
 }
 
 object FlatWindowPre {
-  private val phases = List("fields", "tailcalls")
+  private val phases = List("fields", "tailcalls", "explicitouter")
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.windowpre")
 }

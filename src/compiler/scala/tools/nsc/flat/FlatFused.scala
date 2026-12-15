@@ -55,16 +55,16 @@ trait FlatFused { self: FlatWindow =>
     val first = p.name == phaseNames.head
     if (first) {
       live.reset()
-      fusing = fusedRequested && phaseNames.init.forall(n => !endsAfter(currentRun.phaseNamed(n))) &&
-        phaseNames.forall(n => currentRun.phaseNamed(n).isInstanceOf[FusedPhase])
+      fusing = fusedRequested && fusedNames.init.forall(n => !endsAfter(currentRun.phaseNamed(n))) &&
+        fusedNames.forall(n => currentRun.phaseNamed(n).isInstanceOf[FusedPhase])
     }
-    if (!fusing) { p.begin(); phaseMajor; sampleLive(); p.end() }
+    if (!fusing || !fusedNames.contains(p.name)) { p.begin(); phaseMajor; sampleLive(); p.end() }
     else if (first) runFused()
-    if (on && (if (fusing) first else p.name == phaseNames.last)) log(List(liveReport()))
+    if (on && (if (fusing && fusedNames == phaseNames) first else p.name == phaseNames.last)) log(List(liveReport()))
   }
 
   private def runFused(): Unit = {
-    val ps = phaseNames.map(n => currentRun.phaseNamed(n).asInstanceOf[GlobalPhase with FusedPhase])
+    val ps = fusedNames.map(n => currentRun.phaseNamed(n).asInstanceOf[GlobalPhase with FusedPhase])
     def at[T](p: scala.tools.nsc.Phase)(op: => T): T = {
       val g0 = globalPhase; val p0 = phase
       globalPhase = p; phase = p
@@ -76,6 +76,9 @@ trait FlatFused { self: FlatWindow =>
     }
     ps.foreach(p => at(p)(p.end()))
   }
+
+  /** The window's phases taken unit-major when fused, a prefix of [[phaseNames]]; the rest run phase-major over the kept forms. */
+  protected def fusedNames: List[String] = phaseNames
 
   /** `-Yflat-fused-batch`, or the system property `scalac.flat.fused.batch`: units taken through each phase before the next phase. */
   def fusedBatch: Int = math.max(1, math.max(settings.YflatFusedBatch.value, FlatFused.batchProp))
