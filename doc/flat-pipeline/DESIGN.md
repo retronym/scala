@@ -214,7 +214,7 @@ The prototype deviates from the design above in two ways: the unit of work is th
 
 On Pekko: all 423 units flat, 2,442 classes lifted, 0 mismatches against the tree phase under `-Yflatten-skip-types`, classfiles byte-identical to the unmodified compiler's, alone and with `-Yflat-cleanup`. No class is inside a method body at flatten's input.
 
-Timing, same conditions as above (indicative):
+Timing, one JVM, compiles 4 to 12 of 12, on the busy laptop (indicative):
 
 | | ms per compile |
 |---|---|
