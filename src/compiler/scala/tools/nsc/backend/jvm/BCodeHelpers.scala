@@ -646,7 +646,7 @@ abstract class BCodeHelpers extends BCodeIdiomatic {
 
     // @M don't generate java generics sigs for (members of) implementation
     // classes, as they are monomorphic (TODO: ok?)
-    private def needsGenericSignature(sym: Symbol) = !(
+    protected def needsGenericSignature(sym: Symbol) = !(
       // PP: This condition used to include sym.hasExpandedName, but this leads
       // to the total loss of generic information if a private member is
       // accessed from a closure: both the field and the accessor were generated
@@ -665,10 +665,9 @@ abstract class BCodeHelpers extends BCodeIdiomatic {
      *
      * must-single-thread
      */
-    def getGenericSignature(sym: Symbol, owner: Symbol): String = {
-      val memberTpe = enteringErasure(owner.thisType.memberInfo(sym))
-      getGenericSignature(sym, owner, memberTpe)
-    }
+    def getGenericSignature(sym: Symbol, owner: Symbol): String =
+      if (!needsGenericSignature(sym)) null
+      else getGenericSignature(sym, owner, enteringErasure(owner.thisType.memberInfo(sym)))
 
     def getGenericSignature(sym: Symbol, owner: Symbol, memberTpe: Type): String = {
       if (!needsGenericSignature(sym)) { return null }
@@ -753,11 +752,14 @@ abstract class BCodeHelpers extends BCodeIdiomatic {
         // primitive and value-class boxing/unboxing.
         // But for now, just like we did in mixin, we just avoid writing a wrong generic signature
         // (one that doesn't erase to the actual signature). See run/t3452b for a test case.
-        val memberTpe = enteringErasure(moduleClass.thisType.memberInfo(m))
-        val erasedMemberType = erasure.erasure(m)(memberTpe)
-        if (erasedMemberType =:= m.info)
-          getGenericSignature(m, moduleClass, memberTpe)
-        else null
+        if (!needsGenericSignature(m)) null
+        else {
+          val memberTpe = enteringErasure(moduleClass.thisType.memberInfo(m))
+          val erasedMemberType = erasure.erasure(m)(memberTpe)
+          if (erasedMemberType =:= m.info)
+            getGenericSignature(m, moduleClass, memberTpe)
+          else null
+        }
       }
 
       val moduleName     = internalName(moduleClass)
