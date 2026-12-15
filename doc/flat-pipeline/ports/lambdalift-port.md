@@ -48,6 +48,5 @@ A classifying scan over each top-level class's rows marks the rows the rewrite c
 ## TODO
 
 - Outer paths (19 classes) and captured variables (12): `outerPath` and the `*Ref` boxing, both typer calls in scalac.
-- Trait proxies, `DelayedInit`, `STATIC` lifts from constructor calls, `ReferenceToBoxed`: none on Pekko; fall back; need partest.
-- Partest with the flag and the check.
+- Trait proxies, `DelayedInit`, `STATIC` lifts from constructor calls, `ReferenceToBoxed`: none on Pekko; they fall back, and partest `pos`, `run` and `jvm` pass with them under `-Yflat-window6` and the check (`WINDOW.md`).
 - The analysis as a flat scan, then a per-class overlay for its symbol writes.
