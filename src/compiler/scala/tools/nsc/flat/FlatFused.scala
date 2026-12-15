@@ -21,14 +21,14 @@ trait FusedPhase {
 }
 
 /**
- * Measurement only (`-Yflat-fused`, system property `scalac.flat.fused`): under `-Yflat-window6` or `-Yflat-window7`, each unit is taken
- * through all of the window's phases, each pass at its own phase, before the next unit; with `-Yflat-fused-batch N`, each
- * group of N units. Phase-major otherwise, and also when the window would end inside (see [[FlatWindow.endsAfter]]).
+ * Under `-Yflat-window6` or `-Yflat-window7`, each unit is taken through all of the window's phases, each pass at its own
+ * phase, before the next unit; with `-Yflat-fused-batch N`, each group of N units. Phase-major under `-Yflat-phase-major`
+ * (system property `scalac.flat.phasemajor`), for comparison, and when the window would end inside (see [[FlatWindow.endsAfter]]).
  */
 trait FlatFused { self: FlatWindow =>
   import global._
 
-  def fusedRequested: Boolean = six && (settings.YflatFused.value || FlatFused.sysprop)
+  def fusedRequested: Boolean = six && !(settings.YflatPhaseMajor.value || FlatFused.phaseMajorProp)
 
   /** Whether the current run takes the window unit by unit; decided at the window's first phase. */
   private[this] var fusing = false
@@ -86,6 +86,6 @@ trait FlatFused { self: FlatWindow =>
 }
 
 object FlatFused {
-  private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.fused")
+  private val phaseMajorProp = java.lang.Boolean.getBoolean("scalac.flat.phasemajor")
   private val batchProp = Integer.getInteger("scalac.flat.fused.batch", 0)
 }
