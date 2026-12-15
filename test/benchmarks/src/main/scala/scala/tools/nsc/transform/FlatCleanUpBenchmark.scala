@@ -46,6 +46,7 @@ class FlatCleanUpBenchmark {
   @Benchmark def exportHeaders(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAllHeaders() }
   @Benchmark def scanInPlace(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.bench.driver) }
   @Benchmark def scanNoHooks(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.noHooks) }
+  @Benchmark def scanEmptyHooks(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.emptyHooks) }
   @Benchmark def rewrite(s: FlatRewriteState, n: FlatNodes): Int = { n.nodes += c.rows; c.rewrite(s.store) }
   @Benchmark def importTrees(s: FlatImportState, n: FlatNodes, bh: Blackhole): Unit = { n.nodes += s.rows; c.importChanged(s.changed, bh) }
   @Benchmark def treeCleanup(n: FlatNodes, bh: Blackhole): Unit = { n.nodes += c.rows; c.treeCleanup(bh) }
@@ -115,6 +116,16 @@ final class FlatCorpus(sourcesFile: String, classpath: String, stopAt: String = 
 
   val bench = cleanup.newFlatBench()
   val noHooks = new Driver(new MiniPhase {})
+  /** Hooks that do nothing, for the tags cleanup's hooks handle: the cost of dispatch alone. */
+  val emptyHooks = new Driver(EmptyHooks)
+  object EmptyHooks extends MiniPhase {
+    private def tags(mask: Int) = (0 until 32).filter(t => (mask >>> t & 1) != 0).map(_.toByte)
+    private val m = bench.miniPhase
+    onEnter(tags(m.enterMask): _*); onLeave(tags(m.leaveMask): _*); onScan(tags(m.scanEnterMask).toArray, tags(m.scanLeaveMask).toArray)
+    var calls = 0
+    override def enter(in: FlatBuf, i: Int): Unit = calls += 1
+    override def leave(out: FlatBuf, i: Int): Unit = calls += 1
+  }
 
   private val scalaUnits = run.units.filterNot(_.isJava).toArray
   var units: Array[CompilationUnit] = _
@@ -288,6 +299,11 @@ final class FlatCorpus(sourcesFile: String, classpath: String, stopAt: String = 
     println(f"[flatbench] ${scalaUnits.length} Scala units; ${units.length} flat ($rows rows, ${treeWalk()} tree nodes), " +
       f"${scalaUnits.length - units.length} fall back ($fallbackRows rows): ${fallbacks.toList.sortBy(-_._2).mkString(", ")}; " +
       f"live heap after setup ${(rt.totalMemory - rt.freeMemory) / 1e9}%.2f GB")
+    val hist = new Array[Long](32)
+    for (b <- bufs; i <- 0 until b.n) hist(b.tag(i)) += 1
+    val calls0 = EmptyHooks.calls; scanInPlace(emptyHooks)
+    println(f"[flatbench] rows by tag: ${hist.zipWithIndex.filter(_._1 > 0).sortBy(-_._1).map { case (n, t) => f"$t:${100.0 * n / rows}%.1f%%" }.mkString(" ")}; " +
+      f"hook calls per row of a scan in place for cleanup's tags ${(EmptyHooks.calls - calls0).toDouble / rows}%.3f")
   }
 
   /**
@@ -542,5 +558,30 @@ object FlatCleanUpCheck {
     val d = c.oracle(changed.toSet)
     println(s"[flatbench check] ${if (d == null) "ok  " else "FAIL"} flat cleanup result equals tree cleanup result in every flat unit${if (d == null) "" else ": " + d}")
     c.restore()
+  }
+}
+
+/**
+ * The scans of `FlatCleanUpBenchmark` timed in one JVM, round-robin, so that drift in the machine's load hits each alike.
+ * Prints each scan's median and lower quartile in ns per row. Arguments: sources, classpath, rounds.
+ */
+object FlatScanCompare {
+  def main(args: Array[String]): Unit = {
+    val c = new FlatCorpus(args(0), args(1))
+    c.report()
+    val rounds = if (args.length > 2) args(2).toInt else 15
+    val configs = List("scanNoHooks" -> c.noHooks, "scanEmptyHooks" -> c.emptyHooks, "scanInPlace" -> c.bench.driver)
+    val times = configs.map(_ => collection.mutable.ArrayBuffer.empty[Double])
+    val ops = 10
+    for (r <- 0 until rounds; ((_, d), k) <- configs.zipWithIndex) {
+      val t0 = System.nanoTime
+      var j = 0; var res = 0; while (j < ops) { res = c.scanInPlace(d); j += 1 }
+      if (r == 0) println(s"${configs(k)._1}: ${res} members would be redone")
+      if (r >= 3) times(k) += (System.nanoTime - t0).toDouble / ops / c.rows
+    }
+    for (((name, _), ts) <- configs.zip(times)) {
+      val s = ts.sorted
+      println(f"$name%-16s median ${s(s.length / 2)}%.2f  p25 ${s(s.length / 4)}%.2f ns/row")
+    }
   }
 }
