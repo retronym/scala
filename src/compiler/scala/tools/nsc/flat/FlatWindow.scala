@@ -70,11 +70,14 @@ abstract class FlatWindow {
    */
   def phaseNames: List[String] =
     if (!six) FlatWindow.fourPhases
-    else if (settings.Ydelambdafy.value == "method") FlatWindow.sixPhases
-    else FlatWindow.fivePhases
+    else if (settings.Ydelambdafy.value == "method") { if (seven) FlatWindow.sevenPhases else FlatWindow.sixPhases }
+    else if (seven) "posterasure" :: FlatWindow.fivePhases else FlatWindow.fivePhases
 
   /** `-Yflat-window6`, or the system property `scalac.flat.window6`: the window reaches from lambdalift to delambdafy. */
-  def six: Boolean = settings.YflatWindow6.value || FlatWindow.sysprop6
+  def six: Boolean = settings.YflatWindow6.value || FlatWindow.sysprop6 || seven
+
+  /** `-Yflat-window7`, or the system property `scalac.flat.window7`: the window reaches from posterasure to delambdafy. */
+  def seven: Boolean = settings.YflatWindow7.value || FlatWindow.sysprop7
 
   /** `-Yflat-window` or [[six]], or the system property `scalac.flat.window` for test runners that do not pass options through. */
   def on: Boolean = settings.YflatWindow.value || FlatWindow.sysprop || six
@@ -336,8 +339,10 @@ object FlatWindow {
   private val fourPhases = List("constructors", "flatten", "mixin", "cleanup")
   private val fivePhases = "lambdalift" :: fourPhases
   private val sixPhases = fivePhases :+ "delambdafy"
+  private val sevenPhases = "posterasure" :: sixPhases
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.window")
   private val sysprop6 = java.lang.Boolean.getBoolean("scalac.flat.window6")
+  private val sysprop7 = java.lang.Boolean.getBoolean("scalac.flat.window7")
   private val statsFile = System.getProperty("scalac.flat.log")
   def log(echo: String => Unit, lines: Seq[String], src: => String): Unit =
     if (statsFile == null) lines.foreach(echo)
