@@ -24,7 +24,7 @@ import scala.util.chaining._
  *
  *  @author Iulian Dragos
  */
-abstract class TailCalls extends Transform with TypingTransformers {
+abstract class TailCalls extends Transform with TypingTransformers with FlatTailCalls {
   import global._                     // the global environment
   import definitions._                // standard classes and methods
 

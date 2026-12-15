@@ -112,6 +112,8 @@ abstract class FlatTrees {
       case a: Alternative => val i = b.leaf(ALTERNATIVE, null, a.tpe, null, a); exps(a.trees); b.size(i) = b.n - i
       case r: Return   => val i = b.leaf(RETURN, r.symbol, r.tpe, null, r); exp(r.expr); b.size(i) = b.n - i
       case a: ApplyDynamic => val i = b.leaf(APPLYDYNAMIC, a.symbol, a.tpe, null, a); exp(a.qual); exps(a.args); b.size(i) = b.n - i
+      // Before erasure: a type member or alias, carried through as it is.
+      case _: TypeDef  => b.leaf(OPAQUE, null, null, null, t)
       case _ =>
         if (t.children.isEmpty) b.leaf(OPAQUE, null, null, null, t)
         else throw new Unsupported("tree " + t.shortClass)
