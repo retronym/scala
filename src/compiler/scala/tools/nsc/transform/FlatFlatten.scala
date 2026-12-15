@@ -1,0 +1,99 @@
+/*
+ * Scala (https://www.scala-lang.org)
+ *
+ * Copyright EPFL and Lightbend, Inc. dba Akka
+ *
+ * Licensed under Apache License 2.0
+ * (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package scala.tools.nsc
+package transform
+
+import scala.collection.mutable
+import scala.tools.nsc.flat._
+
+/**
+ * Measurement only: flatten's tree work as edits of flat member tables (`-Yflat-flatten`), with the semantics of
+ * `-Yflatten-skip-types`. The symbol-table side stays with flatten's info transformer.
+ */
+trait FlatFlatten { self: Flatten =>
+  import global._
+
+  private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
+
+  private[this] val in = new FlatBuf(1 << 14)
+  private[this] var lifts: Lifts = null
+
+  private object flatStats {
+    var flatUnits, sharedUnits, fallbackUnits, mismatches = 0
+    var flatRows, fallbackRows = 0L
+    var exportNs, passNs, unlinkNs, importNs, treeNs, fallbackNs, phaseNs = 0L
+    val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+  }
+
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
+    override def apply(unit: CompilationUnit): Unit = {
+      val t0 = System.nanoTime
+      if (settings.YflatFlatten.value) flatApply(unit) else newTransformer(unit).transformUnit(unit)
+      flatStats.phaseNs += System.nanoTime - t0
+    }
+    override def run(): Unit = {
+      if (settings.YflatFlatten.value) lifts = new Lifts({ sym =>
+        val t = System.nanoTime
+        val s = sym.asInstanceOf[Symbol]
+        if (s.sourceModule.isStaticModule) removeSymbolInCurrentScope(s.sourceModule)
+        flatStats.unlinkNs += System.nanoTime - t
+      })
+      super.run()
+      import flatStats._
+      def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
+      reporter.echo(s"flatten phase ${ms(phaseNs)}")
+      if (settings.YflatFlatten.value) {
+        reporter.echo(s"flat flatten: $flatUnits units ($flatRows rows, ${lifts.lifted} classes lifted, ${lifts.visited} table entries read, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+          s"export ${ms(exportNs)}, table edits ${ms(passNs)}, static-module unlinks ${ms(unlinkNs)}, import ${ms(importNs)}, tree flatten of fallback units ${ms(fallbackNs)}" +
+          (if (settings.YflatCheck.value) s"; tree flatten of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
+        reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
+      }
+      lifts = null
+    }
+  }
+
+  private def flatApply(unit: CompilationUnit): Unit = {
+    import flatStats._
+    in.n = 0
+    val t0 = System.nanoTime
+    try {
+      flatTrees.exportTree(unit.body, in)
+      if (Members.of(in, 0) == null || in.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
+      if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member body")
+      val t1 = System.nanoTime
+      exportNs += t1 - t0
+      val lifted0 = lifts.lifted; val unlink0 = unlinkNs
+      lifts.flattenPackage(in, 0)
+      val t2 = System.nanoTime
+      passNs += (t2 - t1) - (unlinkNs - unlink0)
+      val result =
+        if (lifts.lifted == lifted0) { sharedUnits += 1; unit.body }
+        else { val r = flatTrees.importTree(in, 0); importNs += System.nanoTime - t2; r }
+      flatUnits += 1; flatRows += in.n
+      if (settings.YflatCheck.value) {
+        val t4 = System.nanoTime
+        val expected = newTransformer(unit).transform(unit.body)
+        treeNs += System.nanoTime - t4
+        val d = flatTrees.diff(result, expected)
+        if (d != null) { mismatches += 1; reporter.echo(s"flat flatten mismatch in ${unit.source}: $d") }
+      }
+      unit.body = result
+    } catch {
+      case u: Unsupported =>
+        fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
+        val t = System.nanoTime
+        newTransformer(unit).transformUnit(unit)
+        fallbackNs += System.nanoTime - t
+    }
+  }
+}

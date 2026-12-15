@@ -17,7 +17,7 @@ import symtab._
 import Flags._
 import scala.collection.mutable.ListBuffer
 
-abstract class Flatten extends InfoTransform {
+abstract class Flatten extends InfoTransform with FlatFlatten {
   import global._
   import treeInfo.isQualifierSafeToElide
 
@@ -31,7 +31,7 @@ abstract class Flatten extends InfoTransform {
     sym.owner.info.decls enter sym
   }
 
-  private def removeSymbolInCurrentScope(sym: Symbol): Unit = exitingFlatten {
+  private[transform] def removeSymbolInCurrentScope(sym: Symbol): Unit = exitingFlatten {
     val scope = sym.owner.info.decls
     val old   = (scope lookupUnshadowedEntries sym.name).toList
     old foreach (scope unlink _)
@@ -62,7 +62,7 @@ abstract class Flatten extends InfoTransform {
   }
 
   // After erasure, type comparison and the back end ignore the prefix of a class type.
-  private def skipTypes = settings.YflattenSkipTypes.value
+  private def skipTypes = settings.YflattenSkipTypes.value || settings.YflatFlatten.value
 
   private val flattened = new TypeMap {
     def apply(tp: Type): Type = tp match {
@@ -118,6 +118,9 @@ abstract class Flatten extends InfoTransform {
   }
 
   def transformInfo(sym: Symbol, tp: Type): Type = flattened(tp)
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (settings.YflatFlatten.value || settings.YflatCheck.value) new FlatPhase(prev) else super.newPhase(prev)
 
   protected def newTransformer(unit: CompilationUnit): AstTransformer = new Flattener
 

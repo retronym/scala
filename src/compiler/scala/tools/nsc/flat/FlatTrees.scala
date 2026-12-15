@@ -30,7 +30,11 @@ abstract class FlatTrees {
    * A template outside any member gets a [[Members]] table with one chunk per statement; the chunks start as the
    * statements' rows in `b`.
    */
+  /** Classes the last `exportTree` found inside a member's chunk (a class in a method body), so in no member table. */
+  var classesInMembers = 0
+
   def exportTree(tree: Tree, b: FlatBuf): Unit = {
+    classesInMembers = 0
     var inMember = false
     def open(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.open(tag, t.symbol, t.tpe, aux, t)
     def leaf(tag: Byte, t: Tree, aux: AnyRef = null): Unit = b.leaf(tag, t.symbol, t.tpe, aux, t)
@@ -65,7 +69,7 @@ abstract class FlatTrees {
       case ApplyDynamic(qual, args)     => open(APPLYDYNAMIC, t); exp(qual); exps(args); b.close()
       case Alternative(trees)           => open(ALTERNATIVE, t); exps(trees); b.close()
       case Bind(name, body)             => open(BIND, t, name); exp(body); b.close()
-      case ClassDef(_, name, _, impl)   => open(CLASSDEF, t, name); exp(impl); b.close()
+      case ClassDef(_, name, _, impl)   => if (inMember) classesInMembers += 1; open(CLASSDEF, t, name); exp(impl); b.close()
       case Template(parents, self, body) =>
         open(TEMPLATE, t); val ti = b.n - 1; b.n1(ti) = parents.length; exps(parents); exp(self)
         if (inMember) exps(body)
@@ -80,7 +84,13 @@ abstract class FlatTrees {
           }
         }
         b.close()
-      case PackageDef(pid, stats)       => open(PACKAGEDEF, t); exp(pid); exps(stats); b.close()
+      case PackageDef(pid, stats)       =>
+        // A package's statements are a member table, as a template's are.
+        open(PACKAGEDEF, t); val pi = b.n - 1; exp(pid)
+        val m = new Members(stats.length); b.aux(pi) = m
+        var l = stats
+        while (!l.isEmpty) { m.init(b, b.n); exp(l.head); l = l.tail }
+        b.close()
       case _ =>
         if (t.children.isEmpty) b.leaf(OPAQUE, null, null, null, t)
         else throw new Unsupported("tree " + t.shortClass)
@@ -170,7 +180,16 @@ abstract class FlatTrees {
           case _ => kids(c + b.size(c), end)
         }
         copier.Template(t, ps.toList, self, body)
-      case PACKAGEDEF => val t = o.asInstanceOf[PackageDef]; copier.PackageDef(t, child1.asInstanceOf[RefTree], kids(after1, end))
+      case PACKAGEDEF =>
+        val t = o.asInstanceOf[PackageDef]
+        val stats = b.aux(i) match {
+          case m: Members =>
+            val lb = new ListBuffer[Tree]; var k = 0
+            while (k < m.count) { lb += importTree(m.buf(k), m.start(k)); k += 1 }
+            lb.toList
+          case _ => kids(after1, end)
+        }
+        copier.PackageDef(t, child1.asInstanceOf[RefTree], stats)
       case _          => unsupported
     }
   }

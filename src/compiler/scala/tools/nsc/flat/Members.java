@@ -31,6 +31,13 @@ public final class Members {
 
   public Members(int capacity) { buf = new FlatBuf[Math.max(capacity, 1)]; start = new int[Math.max(capacity, 1)]; }
 
+  /** The table of the PACKAGEDEF, or of the template of the CLASSDEF, at row `i` of `b`; null if it has none. */
+  public static Members of(FlatBuf b, int i) {
+    byte t = b.tag[i];
+    Object a = t == Tags.PACKAGEDEF ? b.aux[i] : t == Tags.CLASSDEF ? b.aux[i + 1] : null;
+    return a instanceof Members ? (Members) a : null;
+  }
+
   public int count() { return n; }
   public FlatBuf buf(int k) { check(k); return buf[k]; }
   public int start(int k) { check(k); return start[k]; }

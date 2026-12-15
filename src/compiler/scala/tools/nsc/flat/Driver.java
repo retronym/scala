@@ -58,7 +58,15 @@ public final class Driver {
 
   private void structural(FlatBuf b, int i) {
     hooksInPlace(b, i, true);
-    if (b.tag[i] == PACKAGEDEF) {
+    if (b.tag[i] == PACKAGEDEF && b.aux[i] instanceof Members) {
+      fixed(b, i + 1);
+      Members m = (Members) b.aux[i];
+      for (int k = 0; k < m.count(); k++) {
+        FlatBuf mb = m.buf(k); int s = m.start(k);
+        if (isStructural(mb, s)) structural(mb, s);
+        else k = member(m, k);
+      }
+    } else if (b.tag[i] == PACKAGEDEF) {
       int end = i + b.size[i], c = i + 1;
       fixed(b, c); c += b.size[c];
       while (c < end) { if (isStructural(b, c)) structural(b, c); else fixed(b, c); c += b.size[c]; }
