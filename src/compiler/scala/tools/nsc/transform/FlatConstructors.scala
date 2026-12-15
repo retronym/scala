@@ -600,24 +600,30 @@ trait FlatConstructors { self: Constructors =>
      */
     private def paramFor(acc: Symbol): Symbol = {
       val n = acc.name
-      if (paramsWithoutDollar && !n.containsChar('$')) {
+      if (!n.containsChar('$')) {
         var end = n.length
         if (n.endsWith(scala.reflect.NameTransformer.SETTER_SUFFIX_STRING, end)) end -= scala.reflect.NameTransformer.SETTER_SUFFIX_STRING.length
         if (n.endsWith(nme.LOCAL_SUFFIX_STRING, end)) end -= nme.LOCAL_SUFFIX_STRING.length
-        var ps = params
-        while (!ps.isEmpty) {
-          val pn = ps.head.name
-          if (pn.length == end && n.startsWith(pn)) return ps.head
-          ps = ps.tail
+        val keys = paramKeys
+        var j = 0
+        while (j < keys.length) {
+          val pn = keys(j)
+          if (pn.length == end && n.startsWith(pn)) return paramArray(j)
+          j += 1
         }
       }
       constrParamFor(params, acc)
     }
-    private[this] lazy val paramsWithoutDollar = params.forall(p => p.name.isTermName && !p.name.containsChar('$'))
+    private[this] lazy val paramArray: Array[Symbol] = params.toArray
+    /** The names `constrParamNamed` compares, decoded, of the primary constructor's parameters. */
+    private[this] lazy val paramKeys: Array[Name] = paramArray.map { p => val pn = p.name; if (pn.isTermName && !pn.containsChar('$')) pn else pn.decodedName }
 
-    /** `name.localName`, which is the name itself for a name with a local suffix and no `$`. */
+    /**
+     * `name.localName`: the name itself for a term name with a local suffix and no trait setter separator, since
+     * `getterName` then drops only the suffix.
+     */
     private def localNameOf(n: Name): Name =
-      if (n.isTermName && n.endsWith(nme.LOCAL_SUFFIX_STRING) && !n.containsChar('$')) n else n.localName
+      if (n.isTermName && n.endsWith(nme.LOCAL_SUFFIX_STRING) && n.indexOf(nme.TRAIT_SETTER_SEPARATOR_STRING) == -1) n else n.localName
 
     /** As `TypeAdapter.adaptToType`, whether a tree of type `tp` needs no adaptation to `pt`. */
     private def conforms(tp: Type, pt: Type) = (tp eq pt) || tp <:< pt
@@ -700,8 +706,15 @@ trait FlatConstructors { self: Constructors =>
       b.tag(lastChild(b, s)) != EMPTY && ms.isAccessor && !ms.isLazy && !ms.isSpecialized && (ms.isSetter || memoized(ms))
     }
 
-    /** Constant-typed vals are not memoized. */
-    private def memoized(s: Symbol) = enteringErasure(!s.info.resultType.isInstanceOf[FoldableConstantType])
+    /**
+     * Constant-typed vals are not memoized. Erasure maps a constant type to the type of its constant, so only a val of
+     * one of those types now can have had a constant type before erasure.
+     */
+    private def memoized(s: Symbol) = {
+      val ts = s.info.resultType.typeSymbol
+      val mayBeConstant = ts.isPrimitiveValueClass || (ts eq StringClass) || (ts eq ClassClass) || (ts eq NullClass) || ts.isJavaEnum
+      !mayBeConstant || enteringErasure(!s.info.resultType.isInstanceOf[FoldableConstantType])
+    }
 
     private def lastChild(b: FlatBuf, i: Int): Int = { val e = i + b.size(i); var c = i + 1; var l = c; while (c < e) { l = c; c += b.size(c) }; l }
 
