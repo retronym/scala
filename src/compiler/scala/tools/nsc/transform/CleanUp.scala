@@ -35,7 +35,7 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
     new CleanUpTransformer(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatCleanup.value || settings.YflatCheck.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (flatCleanupOn || flatCheckOn) new FlatPhase(prev) else super.newPhase(prev)
 
   class CleanUpTransformer(unit: CompilationUnit) extends StaticsTransformer {
     private val newStaticMembers      = Buffer.empty[Tree]
