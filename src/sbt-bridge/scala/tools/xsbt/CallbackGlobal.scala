@@ -32,6 +32,9 @@ sealed abstract class CallbackGlobal(
     output: Output
 ) extends Global(settings, reporter) {
 
+  // Zinc may load the bridge in a new class loader for each compile. No macro needs a class of the bridge.
+  override protected def macroClassLoaderParent: ClassLoader = classOf[Global].getClassLoader
+
   def callback: AnalysisCallback
   def findAssociatedFile(name: String): Option[(AbstractFile, Boolean)]
 

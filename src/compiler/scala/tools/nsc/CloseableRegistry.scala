@@ -16,21 +16,24 @@ import java.io.Closeable
 
 import scala.util.control.NonFatal
 
-/** Registry for resources to close when `Global` is closed */
+/** The resources to close when a `Global` is closed. */
 final class CloseableRegistry extends Closeable {
   private[this] var closeables: List[Closeable] = Nil
-  final def registerCloseable(c: Closeable): Unit = {
+
+  def registerCloseable(c: Closeable): Unit = synchronized {
     closeables ::= c
   }
 
+  /** Closes the registered resources, most recently registered first. Further resources can be registered and closed afterwards. */
   def close(): Unit = {
-    for (c <- closeables) {
-      try {
-        c.close()
-      } catch {
-        case NonFatal(_) =>
-      }
+    val toClose = synchronized {
+      val cs = closeables
+      closeables = Nil
+      cs
     }
-    closeables = Nil
+    for (c <- toClose) {
+      try c.close()
+      catch { case NonFatal(_) => }
+    }
   }
 }

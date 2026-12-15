@@ -101,4 +101,11 @@ class TargetTest {
       settings.processArgumentString("--release:9")
     }
   }
+  @Test def `release and system exclude each other in either order`: Unit = lately {
+    for (args <- List("--release:11 -system /jdk", "-system /jdk --release:11")) {
+      val errors = collection.mutable.ListBuffer.empty[String]
+      new Settings(errors += _).processArgumentString(args)
+      assertEquals(args, List("-release cannot be used with -system"), errors.toList)
+    }
+  }
 }

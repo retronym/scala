@@ -18,9 +18,8 @@ import java.lang.Boolean.{getBoolean => booleanProperty}
 import java.net.URL
 import java.io.{ByteArrayInputStream, FilterInputStream, IOException, InputStream}
 import java.io.{File => JFile}
-import java.util.concurrent.{ArrayBlockingQueue, TimeUnit}
 import java.util.zip.{ZipEntry, ZipFile, ZipInputStream}
-import java.util.jar.Manifest
+import java.util.jar.{JarFile, Manifest}
 
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -36,15 +35,6 @@ import ZipArchive._
  */
 object ZipArchive {
   private[io] val closeZipFile = booleanProperty("scala.classpath.closeZip")
-  // The maximum number of entries retained in the pool associated with each FileZipArchive. FileZipArchive
-  // instances are shared across compiler threads (unless -YdisableFlatCpCaching), but to actually enable
-  // concurrent access to the data per-thread instance of the underlying j.u.ZipFile must be created. These
-  // are pooled for later usage
-  private[io] val zipFilePoolCapacity = {
-    val default = Runtime.getRuntime.availableProcessors().max(4)
-    sys.props.get("scala.classpath.zipFilePool.capacity").map(_.toInt).getOrElse(default)
-  }
-
   private[io] final val RootEntry = "/"
 
   /**
@@ -148,6 +138,21 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
     ensureDir(name)
   }
 
+  /** The directory of a file of the archive, created if need be. */
+  private[io] def getDir(dirs: java.util.Map[String, DirEntry], fileName: String): DirEntry = {
+    def ensureDir(path: String): DirEntry =
+      dirs.get(path) match {
+        case null =>
+          val parent = ensureDir(dirName(path))
+          val dir = new DirEntry(path)
+          parent.entries(baseName(path)) = dir
+          dirs.put(path, dir)
+          dir
+        case dir => dir
+      }
+    ensureDir(dirNameUsingLast(fileName))
+  }
+
   @volatile private[this] var lastDirName: String = RootEntry
   private def dirNameUsingLast(name: String): String = {
     val last = lastDirName
@@ -166,52 +171,46 @@ abstract class ZipArchive(override val file: JFile, release: Option[String]) ext
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */
 final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArchive(file, release) {
   def this(file: JFile) = this(file, None)
-  private object zipFilePool {
-    private[this] val zipFiles = new ArrayBlockingQueue[ZipFile](ZipArchive.zipFilePoolCapacity)
 
-    def acquire: ZipFile = {
-      val zf = zipFiles.poll(0, TimeUnit.MILLISECONDS)
-      zf match {
-        case null =>
-          openZipFile()
-        case _ =>
-          zf
-      }
-    }
+  // The ZipFile that every LeakyEntry reads through. It is reopened if an entry is read after `close()`,
+  // which happens when a symbol is completed after its compiler has been closed.
+  private[this] var sharedZipFile: ZipFile = null
+  private[this] def zipFile(): ZipFile = synchronized {
+    if (sharedZipFile == null) sharedZipFile = openZipFile()
+    sharedZipFile
+  }
 
-    def release(zf: ZipFile): Unit = {
-      if (!zipFiles.offer(zf, 0, TimeUnit.MILLISECONDS))
-        zf.close()
-    }
+  private[this] def openZipFile(): ZipFile =
+    try new ZipFile(file)
+    catch { case ioe: IOException => throw new IOException("Error accessing " + file.getPath, ioe) }
 
-    def close(): Unit = {
-      val zipFilesToClose = new java.util.ArrayList[ZipFile]
-      zipFiles.drainTo(zipFilesToClose)
-      zipFilesToClose.iterator().forEachRemaining(_.close())
+  // The release whose view of a multi-release JAR is read: that of `-release`, or else of the running JDK, as javac has it.
+  private[this] def targetRelease: Int = release match {
+    case Some(r) => try r.toInt catch { case _: NumberFormatException => JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersionParse(r)).intValue }
+    case None    => if (scala.util.Properties.isJavaAtLeast("9")) JDK9Reflectors.runtimeVersionMajor(JDK9Reflectors.runtimeVersion()).intValue else 8
+  }
+
+  private[this] def isMultiRelease(zipFile: ZipFile): Boolean = {
+    val entry = zipFile.getEntry(JarFile.MANIFEST_NAME)
+    entry != null && {
+      val in = zipFile.getInputStream(entry)
+      try "true".equalsIgnoreCase(new Manifest(in).getMainAttributes.getValue("Multi-Release"))
+      catch { case _: IOException => false }
+      finally in.close()
     }
   }
 
-  private[this] def openZipFile(): ZipFile = try {
-    release match {
-      case Some(r) if file.getName.endsWith(".jar") =>
-        val releaseVersion = JDK9Reflectors.runtimeVersionParse(r)
-        JDK9Reflectors.newJarFile(file, true, ZipFile.OPEN_READ, releaseVersion)
-      case _ =>
-        new ZipFile(file)
-    }
-  } catch {
-    case ioe: IOException => throw new IOException("Error accessing " + file.getPath, ioe)
-  }
-
+  // `zipName` is the entry that is read, which for a multi-release JAR can be one under META-INF/versions.
   private[this] class LazyEntry(
     name: String,
+    zipName: String,
     time: Long,
     size: Int
   ) extends Entry(name) {
     override def lastModified: Long = time // could be stale
     override def input: InputStream = {
       val zipFile  = openZipFile()
-      val entry    = zipFile.getEntry(name) // with `-release`, returns the correct version under META-INF/versions
+      val entry    = zipFile.getEntry(zipName)
       val delegate = zipFile.getInputStream(entry)
       new FilterInputStream(delegate) {
         override def close(): Unit = { zipFile.close() }
@@ -220,26 +219,19 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
     override def sizeOption: Option[Int] = Some(size) // could be stale
   }
 
-  // keeps file handle(s) open to ZipFile in the pool this.zipFiles,
-  // which forbids file mutation on Windows, and leaks memory on all OS (typically by stopping
-  // classloaders from being garbage collected). But is slightly faster than LazyEntry.
-  //
-  // Note: scala/scala#7366 / scala/scala#7644, LeakyEntry _does_ close the file when `Global.close` is called,
-  // or after a short delay specified by FileBasedCache.deferCloseMs if classpath caching is enabled.
-  // So the file handle "leak" is far less a problem than it used do be.
+  // Reads through the archive's shared ZipFile, which stays open until `close()`. An open ZipFile
+  // forbids mutation of the file on Windows. `Global.close` closes it, after a short delay
+  // (FileBasedCache.deferCloseMs) if classpath caching is enabled. Slightly faster than LazyEntry.
   private[this] class LeakyEntry(
     name: String,
+    zipName: String,
     time: Long,
     size: Int
   ) extends Entry(name) {
     override def lastModified: Long = time // could be stale
     override def input: InputStream = {
-      val zipFile  = zipFilePool.acquire
-      val entry    = zipFile.getEntry(name) // with `-release`, returns the correct version under META-INF/versions
-      val delegate = zipFile.getInputStream(entry)
-      new FilterInputStream(delegate) {
-        override def close(): Unit = { zipFilePool.release(zipFile) }
-      }
+      val zf = zipFile()
+      zf.getInputStream(zf.getEntry(zipName))
     }
     override def sizeOption: Option[Int] = Some(size)
   }
@@ -248,39 +240,44 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
   lazy val root: DirEntry = {
     val root = new DirEntry(RootEntry)
     dirs.put(RootEntry, root)
-    val zipFile = openZipFile()
+    val zipFile = if (ZipArchive.closeZipFile) openZipFile() else this.zipFile()
     val entries = zipFile.entries()
+    val versionsPrefix = "META-INF/versions/"
+    def enter(name: String, zipEntry: ZipEntry): Unit = {
+      val dir = getDir(dirs, name)
+      val f =
+        if (ZipArchive.closeZipFile) new LazyEntry(name, zipEntry.getName, zipEntry.getTime, zipEntry.getSize.toInt)
+        else new LeakyEntry(name, zipEntry.getName, zipEntry.getTime, zipEntry.getSize.toInt)
+      dir.entries(f.name) = f
+    }
 
     try {
+      // For each path, the entry of the highest release up to the target. A class can be in a versioned
+      // directory only, so these are not found by looking up the paths of the base entries.
+      var versioned: java.util.HashMap[String, ZipEntry] = null
+      var versionOf: java.util.HashMap[String, Integer] = null
+      lazy val target = targetRelease
       while (entries.hasMoreElements) {
         val zipEntry = entries.nextElement
-        if (!zipEntry.getName.startsWith("META-INF/versions/")) {
-          if (!zipEntry.isDirectory) {
-            val dir = getDir(dirs, zipEntry)
-            val mrEntry = if (release.isDefined) {
-              zipFile.getEntry(zipEntry.getName)
-            } else zipEntry
-            val f =
-              if (ZipArchive.closeZipFile)
-                new LazyEntry(
-                  zipEntry.getName,
-                  mrEntry.getTime,
-                  mrEntry.getSize.toInt)
-              else
-                new LeakyEntry(zipEntry.getName,
-                               mrEntry.getTime,
-                               mrEntry.getSize.toInt)
-
-            dir.entries(f.name) = f
+        val name = zipEntry.getName
+        if (!name.startsWith(versionsPrefix)) {
+          if (!zipEntry.isDirectory) enter(name, zipEntry)
+        } else if (!zipEntry.isDirectory && file.getName.endsWith(".jar")) {
+          val slash = name.indexOf('/', versionsPrefix.length)
+          val version = if (slash < 0) -1 else try Integer.parseInt(name.substring(versionsPrefix.length, slash)) catch { case _: NumberFormatException => -1 }
+          val path = if (slash < 0) "" else name.substring(slash + 1)
+          // As in the JDK, nothing under META-INF is versioned.
+          if (version >= 9 && version <= target && path.nonEmpty && !path.startsWith("META-INF/")) {
+            if (versioned == null) { versioned = new java.util.HashMap; versionOf = new java.util.HashMap }
+            val seen = versionOf.get(path)
+            if (seen == null || seen < version) { versioned.put(path, zipEntry); versionOf.put(path, version) }
           }
         }
       }
+      if (versioned != null && isMultiRelease(zipFile))
+        versioned.forEach((path, zipEntry) => enter(path, zipEntry))
     } finally {
-      if (ZipArchive.closeZipFile) {
-        zipFile.close()
-      } else {
-        zipFilePool.release(zipFile)
-      }
+      if (ZipArchive.closeZipFile) zipFile.close()
     }
     root
   }
@@ -301,8 +298,11 @@ final class FileZipArchive(file: JFile, release: Option[String]) extends ZipArch
     case x: FileZipArchive => file.getAbsoluteFile == x.file.getAbsoluteFile
     case _                 => false
   }
-  override def close(): Unit = {
-    zipFilePool.close()
+  override def close(): Unit = synchronized {
+    if (sharedZipFile != null) {
+      sharedZipFile.close()
+      sharedZipFile = null
+    }
   }
 }
 /** ''Note:  This library is considered experimental and should not be used unless you know what you are doing.'' */

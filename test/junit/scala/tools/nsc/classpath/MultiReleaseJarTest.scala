@@ -16,7 +16,7 @@ class MultiReleaseJarTest extends BytecodeTesting {
   def mrJar(): Unit = {
     if (!Properties.isJavaAtLeast("9")) return // TODO test that the compiler warns that --release is unsupported.
 
-    // TODO test fails if both Global runs look at the same JAR on disk. Caching problem in our classpath implementation? So use two JARs.
+    // Each JAR is also read under both releases in turn, by compilers that share the cache of class path entries.
     def makeTemp() = Files.createTempFile("mr-jar-test-", ".jar")
     Using.resources(ForDeletion(makeTemp()), ForDeletion(makeTemp())) { (temp1, temp2) =>
 
@@ -44,6 +44,8 @@ class MultiReleaseJarTest extends BytecodeTesting {
 
       Assert.assertEquals(List("newApi", "oldApi"), declsOfC(temp1.path, "9"))
       Assert.assertEquals(List("oldApi"), declsOfC(temp2.path, "8"))
+      Assert.assertEquals(List("oldApi"), declsOfC(temp1.path, "8"))
+      Assert.assertEquals(List("newApi", "oldApi"), declsOfC(temp2.path, "9"))
     }
   }
 
