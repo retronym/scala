@@ -28,6 +28,16 @@ public final class Driver {
   private final FlatBuf scratch = new FlatBuf(1 << 10);
   private FlatBuf store;
 
+  /**
+   * Replaces member `k` of `m` when a hook throws `t` while scanning or redoing it, appending any new chunks to `store`.
+   * Returns the index of the last member it became, or -1 to let `t` propagate.
+   */
+  public interface Fallback { int member(Members m, int k, FlatBuf store, Throwable t); }
+  /** Members whose hooks throw are handed to this, if set. */
+  public Fallback fallback;
+  /** Since the driver was created: members replaced by {@link #fallback}. */
+  public int fallbackMembers;
+
   /** Since the driver was created: members redone through the scratch buffer, their input rows, edits made, and time. */
   public int redoneMembers, edits;
   public long redoneRows, redoNs;
@@ -50,10 +60,10 @@ public final class Driver {
    */
   public boolean scanUnit(FlatBuf in, int root, FlatBuf store) {
     this.store = store;
-    int before = redoneMembers;
+    int before = redoneMembers, fallbacksBefore = fallbackMembers;
     if (isStructural(in, root)) structural(in, root);
     else throw new IllegalArgumentException("not a package or class with a member table: tag " + in.tag[root]);
-    return redoneMembers != before;
+    return redoneMembers != before || fallbackMembers != fallbacksBefore;
   }
 
   private boolean inPlaceOnly;
@@ -100,8 +110,20 @@ public final class Driver {
     hooksInPlace(b, i, false);
   }
 
-  /** Scans member `k` of `m`, redoing it if a hook rewrites. Returns the index of the last member it became. */
+  /** Scans member `k` of `m`, or hands it to {@link #fallback}. Returns the index of the last member it became. */
   private int member(Members m, int k) {
+    if (fallback == null) return member0(m, k);
+    try { return member0(m, k); }
+    catch (Throwable t) {
+      int last = fallback.member(m, k, store, t);
+      if (last < 0) throw t;
+      fallbackMembers++;
+      return last;
+    }
+  }
+
+  /** Scans member `k` of `m`, redoing it if a hook rewrites. Returns the index of the last member it became. */
+  private int member0(Members m, int k) {
     FlatBuf b = m.buf(k); int s = m.start(k), e = s + b.size[s];
     for (MiniPhase p : phases) p.startMember();
     try { scan(b, s, e); return k; }

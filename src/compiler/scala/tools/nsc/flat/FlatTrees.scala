@@ -20,6 +20,15 @@ import Tags._
 /** Thrown when a compilation unit holds something the flat window does not handle; the unit then takes scalac's own phase. */
 final class Unsupported(val reason: String) extends ControlThrowable
 
+/**
+ * The `orig` of a row whose new tree has position `pos` only while its ancestors are imported, and none after
+ * [[FlatTrees.dropTransientPositions]]: a rewrite the tree phase makes after positioning the tree around it.
+ */
+final class TransientPos(val pos: AnyRef)
+
+/** The `orig` of a row built in place of `tree`: the new tree takes `tree`'s attributes, as a tree copier's would. */
+final class AttrsOf(val tree: AnyRef)
+
 /** Conversion between scalac's trees and a [[FlatBuf]], for a window of flat phases between two tree phases. */
 abstract class FlatTrees {
   val global: Global
@@ -108,6 +117,7 @@ abstract class FlatTrees {
   def importTree(b: FlatBuf, i: Int): Tree = {
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
+    if (!o.isInstanceOf[Tree]) return importNew(b, i)
     val end = i + b.size(i)
     def kids(from: Int, to: Int): List[Tree] = {
       val lb = new ListBuffer[Tree]; var c = from
@@ -193,6 +203,59 @@ abstract class FlatTrees {
       case _          => unsupported
     }
   }
+
+  /**
+   * The tree for a row a mini-phase built rather than copied. Its `orig` is null, the position to give the new tree as
+   * `atPos` would, or an [[AttrsOf]] naming the tree whose attributes it takes as a tree copier's would. The symbol and
+   * type columns, when set, override either. Children are imported first, so an unpositioned descendant takes its
+   * position from the nearest positioned ancestor, as in a tree built bottom-up and positioned with `atPos`.
+   */
+  private def importNew(b: FlatBuf, i: Int): Tree = {
+    val end = i + b.size(i)
+    def kids(from: Int, to: Int): List[Tree] = {
+      val lb = new ListBuffer[Tree]; var c = from
+      while (c < to) { lb += importTree(b, c); c += b.size(c) }
+      lb.toList
+    }
+    def last: Int = { var c = i + 1; var l = c; while (c < end) { l = c; c += b.size(c) }; l }
+    def next(c: Int) = c + b.size(c)
+    def child(c: Int) = importTree(b, c)
+    val c1 = i + 1
+    def name = b.aux(i).asInstanceOf[Name]
+    val t: Tree = (b.tag(i): @annotation.switch) match {
+      case EMPTY        => return EmptyTree
+      case APPLY        => Apply(child(c1), kids(next(c1), end))
+      case SELECT       => Select(child(c1), name)
+      case IDENT        => Ident(name)
+      case LITERAL      => Literal(b.aux(i).asInstanceOf[Constant])
+      case NEW          => New(child(c1))
+      case TYPETREE     => TypeTree()
+      case FRESH        => b.aux(i).asInstanceOf[Tree].duplicate
+      case BLOCK        => val l = last; Block(kids(c1, l), child(l))
+      case IF           => val c2 = next(c1); If(child(c1), child(c2), child(next(c2)))
+      case MATCH        => Match(child(c1), kids(next(c1), end).asInstanceOf[List[CaseDef]])
+      case CASEDEF      => val c2 = next(c1); CaseDef(child(c1), child(c2), child(next(c2)))
+      case LABELDEF     => val l = last; LabelDef(name.toTermName, kids(c1, l).asInstanceOf[List[Ident]], child(l))
+      case THROW        => Throw(child(c1))
+      case TYPED        => Typed(child(c1), child(next(c1)))
+      case ARRAYVALUE   => ArrayValue(child(c1), kids(next(c1), end))
+      case APPLYDYNAMIC => ApplyDynamic(child(c1), kids(next(c1), end))
+      case _            => throw new IllegalStateException("flat import: no new tree for tag " + b.tag(i))
+    }
+    val o = b.orig(i)
+    o match {
+      case a: AttrsOf => t.copyAttrs(a.tree.asInstanceOf[Tree])
+      case p: TransientPos => t.setPos(p.pos.asInstanceOf[Position]); transient += t
+      case _ =>
+    }
+    if (b.sym(i) != null && t.hasSymbolField) t.setSymbol(b.sym(i).asInstanceOf[Symbol])
+    if (b.tpe(i) != null) t.setType(b.tpe(i).asInstanceOf[Type])
+    o match { case pos: Position => atPos(pos)(t) case _ => t }
+  }
+
+  private[this] val transient = new ListBuffer[Tree]
+  /** Clears the positions of the trees imported from rows with a [[TransientPos]]. */
+  def dropTransientPositions(): Unit = { transient.foreach(_.setPos(NoPosition)); transient.clear() }
 
   /** Null when `a` and `b` are the same tree up to object identity of the nodes, or a description of the first difference. */
   def diff(a: Tree, b: Tree): String =

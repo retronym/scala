@@ -35,7 +35,7 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
     new CleanUpTransformer(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatCleanup.value || settings.YflatCheck.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (flatCleanupOn || flatCheckOn) new FlatPhase(prev) else super.newPhase(prev)
 
   class CleanUpTransformer(unit: CompilationUnit) extends StaticsTransformer {
     private val newStaticMembers      = Buffer.empty[Tree]
@@ -63,6 +63,23 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
         else deriveTemplate(templ)(body => staticConstructor(body, localTyper, templ.pos)(newStaticInits.toList) :: body)
       finally clearStatics()
     }
+    /**
+     * `member` of the template `templ` of a top-level class, transformed as `transformTemplate` would transform it,
+     * and the static members it adds to the class, transformed. For a flat cleanup that falls back one member at a time.
+     */
+    private[transform] def transformMember(templ: Template, member: Tree): (Tree, List[Tree], List[Tree]) = {
+      val cls = templ.symbol.owner
+      atOwner(cls) {
+        val saved = typers.depth
+        typers.enter(templ, cls)
+        try {
+          clearStatics()
+          val t = transform(member)
+          (t, transformTrees(newStaticMembers.toList), newStaticInits.toList)
+        } finally { typers.depth = saved; clearStatics() }
+      }
+    }
+
     private def mkTerm(prefix: String): TermName = unit.freshTermName(prefix)
 
     // A typer for the template being transformed, made when `localTyper` is next read.
@@ -742,15 +759,15 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
   } // end CleanUpTransformer
 
 
-  private val objectMethods = Map[Name, TermName](
+  private[transform] val objectMethods = Map[Name, TermName](
     nme.hashCode_ -> nme.hashCode_,
     nme.toString_ -> nme.toString_
     )
-  private val doubleAndFloatRedirectMethods = Map[Name, TermName](
+  private[transform] val doubleAndFloatRedirectMethods = Map[Name, TermName](
     nme.isNaN -> nme.isNaN,
     nme.isInfinite -> nme.isInfinite
     )
-  private val javaNumberConversions         = Map[Name, TermName](
+  private[transform] val javaNumberConversions         = Map[Name, TermName](
     nme.byteValue -> nme.toByte,
     nme.shortValue -> nme.toShort,
     nme.intValue -> nme.toInt,
@@ -758,6 +775,6 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
     nme.floatValue -> nme.toFloat,
     nme.doubleValue -> nme.toDouble
     )
-  private val allPrimitiveMethodsToRewrite  = doubleAndFloatRedirectMethods.keySet ++ javaNumberConversions.keySet
+  private[transform] val allPrimitiveMethodsToRewrite  = doubleAndFloatRedirectMethods.keySet ++ javaNumberConversions.keySet
 
 }
