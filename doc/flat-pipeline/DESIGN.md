@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review, with prototypes of two phases: cleanup as a mini-phase, and flatten as member-table edits.
+Status: design for review. Four phases are ported (constructors, flatten, mixin, cleanup; `ports/`), and `-Yflat-window` runs them over one export per unit (`WINDOW.md`).
 
 ## Problem
 
@@ -25,7 +25,7 @@ This experiment replaces a window of scalac's late phases with a pipeline built 
 ## Non-goals
 
 - The typer and the phases before erasure. They are 40% and more of the compile and need their own design (outline typing, then bodies in parallel); this experiment leaves them untouched.
-- A production back end. Compiler plugins that run after the window, `-Ycheck` and `-Xprint` inside the window, and `-opt` are out of scope until the design is proven.
+- A production back end. Compiler plugins that run after the window and `-opt` are out of scope until the design is proven. A plugin phase, `-Ycheck` or `-Vprint` at a boundary inside the window makes the window import there (`WINDOW.md`).
 - A net compile-time win at this rung. The phases in the window are about 10% of compiler-thread cycles (lambdalift 2.9, constructors 1.1, flatten 1.7, mixin 1.8, cleanup 1.1, delambdafy 1.4 on Pekko), and unit-major order already recovers part of that. A pipeline three times cheaper would save about 6% before conversion costs. The rung is sized to test the design where it is cheapest to be wrong; the larger share is the phases between typer and erasure, which are the next rung.
 
 ## Baseline and oracle
@@ -231,6 +231,18 @@ Timing, one JVM, compiles 4 to 12 of 12, on the busy laptop (indicative):
 
 The pass is as cheap as the design said a member-table edit would be, and export is the whole cost: a standalone flat phase is slower than the skip-types tree phase, which walks only packages and templates. Flatten pays only inside a window that shares one export with its neighbours.
 
+## Third result: one export across four phases
+
+`-Yflat-window` exports each unit once at the start of constructors, keeps the flat form through flatten and mixin, and imports it once at the end of cleanup; each pass still runs in its own phase slot. `WINDOW.md` has the details, the timing and the evaluation.
+
+- Byte-identical on Pekko, on the library, reflect and compiler sources, and partest `pos`, `run` and `jvm` pass, all with and without `-Yflat-check`, which reports 0 mismatches in every phase.
+- On Pekko (laptop, indicative) the four phases take 121 to 133 ms with the window against 142 to 146 ms for scalac's tree phases with `-Yflatten-skip-types` and 185 to 192 ms for scalac's default: a win of 6 to 17% over the fair tree baseline, under 1% of the compile, not resolved in whole-compile time. The window allocates about 60 MB more.
+- Of the window's time, about half is scalac's own mixin code (member stage, building and typing new definitions), 22 ms is the export, and the flat passes together are about 33 ms.
+- A form kept across phases is colder than one just exported: cleanup's scan takes 12 ms over it against 9 ms right after its own export.
+- What a pass reads as a tree must be current: a member constructors rebuilt is imported when mixin first reads it, and its rows adopt the imported trees, so the final import reuses them.
+
+The export is paid once whatever the window's width, so the window pays more the wider it is: lambdalift at the front would put a 75 ms tree phase in it.
+
 ## What is measured
 
 - Per pass, on a replayable dump of Pekko's exported classes under JMH: ns, instructions and L1D misses per node, against the same phases of the baseline measured with `-Yprofile-enabled`.
@@ -268,7 +280,9 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Replayable dump and the JMH harness in perflab.
 - DONE Constructors as member-table edits and new rows (`-Yflat-constructors`, `ports/constructors-port.md`): every Pekko class flat and byte-identical; a class that needs specialization or DelayedInit takes the tree phase, per class. Its symbol-table writes are made on import.
 - DONE Lambdalift's rewrite over flat rows after scalac's own analysis (`-Yflat-lambdalift`, `ports/lambdalift-port.md`): 1,747 of 1,778 Pekko classes flat and byte-identical, alone and with the other four flat phases; outer paths and captured variables take the tree rewrite, per class.
-- TODO Window widens to delambdafy, then mixin, flatten, lambdalift, with the overlay growing as each phase's writes move into it.
+- DONE One export across constructors, flatten, mixin and cleanup (`-Yflat-window`, `WINDOW.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 6 to 17% faster than the tree phases with `-Yflatten-skip-types`.
+- TODO Window widens to take in flat lambdalift at the front, then delambdafy, with the overlay growing as each phase's writes move into it.
+- TODO Export buffers sized exactly; mixin's new definitions written as rows rather than built, typed and exported.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
 

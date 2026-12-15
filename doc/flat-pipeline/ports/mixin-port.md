@@ -24,6 +24,8 @@ Same corpus and settings as the other ports. One cold run of each on a busy lapt
 
 ## One export across flatten, mixin and cleanup
 
+`-Yflat-window` does this, with constructors at the front; `../WINDOW.md` says how each point below is met.
+
 Each port today exports `unit.body` at the start of its phase and imports at the end. Handing one flat form through all three looks possible for units no port falls back on; this is read from the code, not run.
 
 - Flatten to mixin works as the forms are: flat flatten moves table entries and writes no rows, so every chunk's first row still has its tree as `orig`, which is what flat mixin hands to scalac's code. Classes arrive in the package table in tree flatten's order (its check matched node by node).

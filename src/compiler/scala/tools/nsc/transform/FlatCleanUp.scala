@@ -24,9 +24,13 @@ trait FlatCleanUp { self: CleanUp =>
 
   private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
 
-  private[this] val in = new FlatBuf(1 << 14)
-  /** Chunks of the members a hook rewrote, for the current unit. */
-  private[this] val store = new FlatBuf(1 << 12)
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  private[this] val ownStore = new FlatBuf(1 << 12)
+  /** The unit's rows; under `-Yflat-window` its kept form's export. */
+  private[this] var in = ownIn
+  /** Chunks of the members a hook rewrote, for the current unit; under `-Yflat-window` the kept form's store. */
+  private[this] var store = ownStore
+  private[this] lazy val window: global.flatWindow.type = global.flatWindow
   private[this] var mini: CleanUpMini = null
   private[this] var driver: Driver = null
 
@@ -51,10 +55,8 @@ trait FlatCleanUp { self: CleanUp =>
   }
 
   /** `-Yflat-cleanup` and `-Yflat-check`, or the system properties `scalac.flat.cleanup` and `scalac.flat.check` for test runners that do not pass options through. */
-  protected def flatCleanupOn: Boolean = settings.YflatCleanup.value || java.lang.Boolean.getBoolean("scalac.flat.cleanup")
+  protected def flatCleanupOn: Boolean = settings.YflatCleanup.value || java.lang.Boolean.getBoolean("scalac.flat.cleanup") || window.on
   protected def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
-  /** With a system property, statistics go to the file it names rather than the console, so test output is unchanged. */
-  private val statsFile = System.getProperty("scalac.flat.log")
 
   // Typed once per run and stamped out: calls of a static method, primitive conversions, classOf a primitive.
   private def dummy(tp: Type) = gen.mkAttributedIdent(rootMirror.RootClass.newValue(TermName("flat$")).setInfo(tp))
@@ -65,7 +67,7 @@ trait FlatCleanUp { self: CleanUp =>
   class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      if (flatCleanupOn) flatApply(unit) else newTransformer(unit).transformUnit(unit)
+      if (flatCleanupOn) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       flatStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
@@ -82,24 +84,33 @@ trait FlatCleanUp { self: CleanUp =>
       if (flatCleanupOn) lines += s"flat cleanup: $fallbackMembers members of flat units took the tree cleanup, ${ms(memberFallbackNs)}"
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       memberReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  member fallback: $n x $r" }
-      if (statsFile == null) lines.foreach(reporter.echo(_))
-      else {
-        val w = new java.io.FileWriter(statsFile, true)
-        val src = currentRun.units.map(_.source.path).take(1).mkString
-        try w.write(lines.map(l => s"$src | $l\n").mkString) finally w.close()
-      }
+      if (window.on) lines += window.report()
+      window.log(lines.toList)
     }
   }
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  /** Whether the current unit's rows are a form kept across the window. */
+  private[this] var inWindow = false
+
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
+    inWindow = false
     import flatStats._
-    in.n = 0; store.n = 0
     val counters0 = freshCounters(unit)
     val firstId = global.getCurrentSymbolIdCount + 1
     val t0 = System.nanoTime
+    var form: UnitForm = null
+    var undo: window.Snapshot = null
     try {
-      flatTrees.exportTree(unit.body, in)
-      if (!Driver.isStructural(in, 0)) throw new Unsupported("unit is not a package")
+      if (window.on) {
+        form = window.formOf(unit); in = form.buf; store = form.store
+        undo = new window.Snapshot(form)
+        inWindow = true
+      } else {
+        in = ownIn; store = ownStore
+        in.n = 0; store.n = 0
+        flatTrees.exportTree(unit.body, in)
+        if (!Driver.isStructural(in, 0)) throw new Unsupported("unit is not a package")
+      }
       val t1 = System.nanoTime
       exportNs += t1 - t0
       // Members are scanned in place; only a member in which a hook replaces a node is copied.
@@ -111,8 +122,10 @@ trait FlatCleanUp { self: CleanUp =>
       val redoNs = driver.redoNs - redoNs0
       scanNs += (t2 - t1) - redoNs - (memberFallbackNs - fallbackNs0); copyNs += redoNs
       copiedRows += driver.redoneRows - redoneRows0; copiedMembers += driver.redoneMembers - redone0; rewrites += driver.edits - edits0
+      if (!changed) sharedUnits += 1
       val result =
-        if (!changed) { sharedUnits += 1; unit.body }
+        if (form ne null) { val r = window.finish(unit, form, ph); window.trees.dropTransientPositions(); importNs += System.nanoTime - t2; r }
+        else if (!changed) unit.body
         else { val r = flatTrees.importTree(in, 0); flatTrees.dropTransientPositions(); importNs += System.nanoTime - t2; r }
       flatUnits += 1; flatRows += in.n
       if (flatCheckOn) {
@@ -128,13 +141,17 @@ trait FlatCleanUp { self: CleanUp =>
         }
         if (d != null) { mismatches += 1; reporter.error(NoPosition, s"flat cleanup mismatch in ${unit.source}: $d") }
       }
-      unit.body = result
+      if (result ne null) unit.body = result
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
         if (verbose) reporter.echo(s"flat cleanup fallback in ${unit.source}: ${u.reason}")
         // Names the flat attempt drew are drawn again by the tree cleanup.
         setFreshCounters(unit, counters0)
+        if (window.on) {
+          if (undo ne null) undo.restore()
+          window.release(unit)
+        }
         val t = System.nanoTime
         newTransformer(unit).transformUnit(unit)
         fallbackNs += System.nanoTime - t
@@ -164,7 +181,8 @@ trait FlatCleanUp { self: CleanUp =>
       case u: Unsupported =>
         import flatStats._
         val templ = mini.templates.get(m)
-        val orig = m.buf(k).orig(m.start(k))
+        // Under the window a chunk an earlier phase rebuilt is imported first.
+        val orig: AnyRef = if (inWindow) window.currentTree(m.buf(k), m.start(k)) else m.buf(k).orig(m.start(k))
         if (templ == null || !templ.symbol.owner.owner.isPackageClass || !orig.isInstanceOf[Tree]) return -1
         val t0 = System.nanoTime
         if (mini.memberCounters != null) setFreshCounters(mini.unit, mini.memberCounters)

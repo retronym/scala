@@ -52,6 +52,8 @@ The lift itself costs nothing measurable: about 100 ns per lifted class includin
 
 ## Flatten and cleanup in one window
 
+`-Yflat-window` does this, with constructors at the front; `../WINDOW.md` says how each point below is met.
+
 Mixin runs between them, so with today's flags each exports and imports separately: two exports (about 20 ms each) for well under 10 ms of pass work. Running both in one window without the round trip needs:
 
 - **Mixin in the window, or a window that skips it.** Mixin reads the trees flatten produces and adds members (trait forwarders, fields and accessors, bitmaps) and rewrites bodies (super calls, trait field access). Either mixin becomes a flat pass (member-table additions plus a rewriting scan), or the window has to carry the flat form across a tree phase, which means importing for mixin and re-exporting only the classes mixin changed. The first is the design's direction; the second needs the exporter to reuse a class's rows when its imported tree comes back unchanged.
