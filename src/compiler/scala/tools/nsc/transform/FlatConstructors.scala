@@ -32,14 +32,14 @@ trait FlatConstructors { self: Constructors =>
   private[this] val store = new FlatBuf(1 << 12)
 
   private object ctorStats {
-    var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges = 0
+    var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges, rewrites = 0
     var flatRows = 0L
     var exportNs, passNs, fallbackNs, importNs, readsNs, treeNs, phaseNs = 0L
     /** Classes that took the tree phase, by the parts of the phase they needed. */
     val classReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
-      flatUnits = 0; fallbackUnits = 0; mixedUnits = 0; flatClassCount = 0; treeClassCount = 0; mismatches = 0; reordered = 0; paramCopies = 0; moved = 0; fences = 0; ownerChanges = 0
+      flatUnits = 0; fallbackUnits = 0; mixedUnits = 0; flatClassCount = 0; treeClassCount = 0; mismatches = 0; reordered = 0; paramCopies = 0; moved = 0; fences = 0; ownerChanges = 0; rewrites = 0
       flatRows = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; readsNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
     }
@@ -64,7 +64,7 @@ trait FlatConstructors { self: Constructors =>
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
       if (settings.YflatConstructors.value) {
-        reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
+        reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
           s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
           (if (settings.YflatCheck.value) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
         classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
@@ -292,6 +292,47 @@ trait FlatConstructors { self: Constructors =>
   }
 
   /** The flat constructors of the class at row `ci` of `cb`. */
+  /**
+   * `intoConstructor`'s rewrite of references to parameter accessors into references to the constructor's parameters,
+   * over the rows that move into the constructor.
+   */
+  private final class ParamRefs extends MiniPhase {
+    var clazz: ClassEdit = null
+    onEnter(APPLY, SELECT)
+    onLeave(APPLY, SELECT)
+    // For each open APPLY or SELECT, from `enter`, the parameter that replaces it, or null.
+    private[this] var applies, selects = new Array[Symbol](16)
+    private[this] var na, ns = 0
+    // The row of the input whose SELECT is the function of an APPLY that is replaced whole.
+    private[this] var funOfReplaced = -1
+
+    override def startMember(): Unit = { na = 0; ns = 0; funOfReplaced = -1 }
+
+    override def enter(in: FlatBuf, i: Int): Unit = {
+      val p = if (in.tag(i) == SELECT && i == funOfReplaced) NoSymbol else clazz.rewrittenParam(in, i)
+      val r = if (p eq NoSymbol) null else p
+      if (in.tag(i) == APPLY) {
+        if (r ne null) funOfReplaced = i + 1
+        if (na == applies.length) applies = java.util.Arrays.copyOf(applies, na * 2)
+        applies(na) = r; na += 1
+      } else {
+        if (ns == selects.length) selects = java.util.Arrays.copyOf(selects, ns * 2)
+        selects(ns) = r; ns += 1
+      }
+    }
+
+    override def leave(out: FlatBuf, i: Int): Unit = {
+      val p = if (out.tag(i) == APPLY) { na -= 1; applies(na) } else { ns -= 1; selects(ns) }
+      if (p ne null) {
+        val pos = out.orig(i).asInstanceOf[Tree].pos
+        out.detach(i)
+        out.leaf(IDENT, p, p.tpeHK, p.name, pos)
+      }
+    }
+  }
+  private[this] lazy val paramRefs = new ParamRefs
+  private[this] lazy val paramDriver = new Driver(paramRefs)
+
   private final class ClassEdit(pass: UnitPass, cb: FlatBuf, ci: Int) {
     val clazz: Symbol = cb.sym(ci).asInstanceOf[Symbol]
     val m: Members = cb.aux(ci + 1).asInstanceOf[Members]
@@ -335,7 +376,8 @@ trait FlatConstructors { self: Constructors =>
               else if (vs.hasFlag(symtab.Flags.PRESUPER | symtab.Flags.PARAMACCESSOR)) reasons += "early definitions"
               else {
                 val rhs = lastChild(b, s)
-                if (!conforms(b.tpe(rhs).asInstanceOf[Type], clazz.thisType.memberType(vs))) reasons += "initialiser needs adaptation"
+                val rhsTpe = rewrittenParam(b, rhs) match { case NoSymbol => b.tpe(rhs).asInstanceOf[Type] case p => p.tpeHK }
+                if (!conforms(rhsTpe, clazz.thisType.memberType(vs))) reasons += "initialiser needs adaptation"
                 checkMoved(b, rhs, vs, reasons)
                 moves += k
               }
@@ -355,12 +397,6 @@ trait FlatConstructors { self: Constructors =>
       if (paramAccessors.nonEmpty) {
         if (clazz.isTrait) reasons += "trait parameter copies"
         else {
-          val pb = m.buf(primary); val ps = m.start(primary)
-          val params = {
-            val lb = List.newBuilder[Symbol]; val l = lastChild(pb, ps); var c = ps + 1 + pb.size(ps + 1)
-            while (c < l) { lb += sym(pb, c); c += pb.size(c) }
-            lb.result()
-          }
           paramAccessors.foreach { acc =>
             if (clazz.info.decl(acc.name.localName).filter(_ ne acc) ne NoSymbol) reasons += "parameter conflicts with a field"
             val param = constrParamFor(params, acc)
@@ -387,9 +423,9 @@ trait FlatConstructors { self: Constructors =>
       var c = i
       while (c < e) {
         (b.tag(c): @annotation.switch) match {
-          case SELECT if b.tag(c + 1) == THIS =>
+          case SELECT if clazz.isTrait && b.tag(c + 1) == THIS =>
             val s = sym(b, c)
-            if (canBeSupplanted(s) || s.outerSource == clazz) reasons += "parameter reference"
+            if (canBeSupplanted(s) || s.outerSource == clazz) reasons += "parameter reference in a trait"
           case RETURN if sym(b, c) == owner => reasons += "return in a moved tree"
           case _ =>
         }
@@ -397,8 +433,32 @@ trait FlatConstructors { self: Constructors =>
       }
     }
 
+    /** The primary constructor's parameters. */
+    lazy val params: List[Symbol] = {
+      val pb = m.buf(primary); val ps = m.start(primary)
+      val lb = List.newBuilder[Symbol]; val l = lastChild(pb, ps); var c = ps + 1 + pb.size(ps + 1)
+      while (c < l) { lb += sym(pb, c); c += pb.size(c) }
+      lb.result()
+    }
+
+    /**
+     * The parameter that `intoConstructor` puts in place of the tree at row `i`, or NoSymbol: a parameter accessor
+     * applied to no arguments, or selected; an outer accessor applied to no arguments. Not for a trait.
+     */
+    def rewrittenParam(b: FlatBuf, i: Int): Symbol = {
+      if (b.tag(i) == APPLY && b.size(i) == 3 && b.tag(i + 1) == SELECT && b.tag(i + 2) == THIS) {
+        val acc = sym(b, i + 1)
+        if (canBeSupplanted(acc)) constrParamFor(params, acc)
+        else if (acc.outerSource == clazz) constrParamNamed(params, nme.OUTER).fold(abort, identity)
+        else NoSymbol
+      } else if (b.tag(i) == SELECT && b.tag(i + 1) == THIS) {
+        val f = sym(b, i)
+        if (canBeSupplanted(f)) constrParamFor(params, f) else NoSymbol
+      } else NoSymbol
+    }
+
     /** `intoConstructor.canBeSupplanted` for a class that is not a DelayedInit subclass. */
-    private def canBeSupplanted(s: Symbol) =
+    def canBeSupplanted(s: Symbol) =
       s.isParamAccessor && (s.owner == clazz) && !(s.isGetter && s.accessed.isVariable) && !s.isSetter && !s.isVariable &&
       !specializeTypes.possiblySpecialized(s)
 
@@ -507,11 +567,11 @@ trait FlatConstructors { self: Constructors =>
         if (b.tag(s) == VALDEF) {
           val field = sym(b, s); val rhs = lastChild(b, s)
           val from = store.n
-          assign(field, field.pos)(store.copySubtree(b, rhs))
+          assign(field, field.pos)(intoConstructor(b, rhs))
           pass.changeOwner(store, from, store.n, field, ctor)
         } else {
           val from = store.n
-          store.copySubtree(b, s)
+          intoConstructor(b, s)
           pass.changeOwner(store, from, store.n, localDummy, ctor)
         }
         j += 1
@@ -534,6 +594,17 @@ trait FlatConstructors { self: Constructors =>
       }
       ctorStats.paramCopies += copies.length; ctorStats.moved += moved.length
     }
+
+    /** Copies the subtree at row `i` of `b` to the store, with `intoConstructor`'s rewrites, unless it is a trait's. */
+    private def intoConstructor(b: FlatBuf, i: Int): Unit =
+      if (clazz.isTrait) store.copySubtree(b, i)
+      else {
+        paramRefs.clazz = this
+        paramRefs.startMember()
+        val edits = store.edits
+        paramDriver.run(b, i, i + b.size(i), store)
+        ctorStats.rewrites += store.edits - edits
+      }
 
     // A new tree's position is on its root row only: the importer gives the children theirs, as `atPos` does for a
     // tree that `typedPos` types.
