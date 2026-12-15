@@ -58,7 +58,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     new LambdaLifter(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatLambdalift.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (flatLambdaliftOn) new FlatPhase(prev) else super.newPhase(prev)
 
   class LambdaLifter(unit: CompilationUnit) extends explicitOuter.OuterPathTransformer(unit) {
 
@@ -198,8 +198,69 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
       if (sym.enclClass != owner.enclClass) calledFromInner += sym
     }
 
+    /**
+     * For the flat rewrite (`-Yflat-lambdalift`): of each template or package body, the statements whose subtree holds
+     * something the rewrite changes, in order, with `TOUCHED`, and `HAS_LOCAL_CLASS` if a local class is defined in
+     * the statement. The rewrite leaves the inside of a statement not listed as it is.
+     */
+    private[transform] val touchedIn: java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] =
+      if (flatLambdaliftOn) new java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] else null
+    /** For the flat rewrite: the same for local definitions, by definition. */
+    private[transform] val touchedLocals: java.util.IdentityHashMap[Tree, Integer] =
+      if (touchedIn eq null) null else new java.util.IdentityHashMap[Tree, Integer]
+
+    // The statements and local definitions being traversed, outermost first: the tree, the template or package
+    // whose statement it is (null for a local definition), the bits recorded and the index in the template's list.
+    private[this] var levels = new Array[Tree](16)
+    private[this] var levelBody = new Array[Tree](16)
+    private[this] var levelBits = new Array[Int](16)
+    private[this] var levelIndex = new Array[Int](16)
+    private[this] var depth = 0
+    private[this] var curBody: Tree = null
+
+    private def pushLevel(t: Tree, body: Tree): Unit = {
+      if (depth == levels.length) {
+        levels = java.util.Arrays.copyOf(levels, depth * 2); levelBody = java.util.Arrays.copyOf(levelBody, depth * 2)
+        levelBits = java.util.Arrays.copyOf(levelBits, depth * 2); levelIndex = java.util.Arrays.copyOf(levelIndex, depth * 2)
+      }
+      levels(depth) = t; levelBody(depth) = body; levelBits(depth) = 0; levelIndex(depth) = -1
+      depth += 1
+    }
+    private def popLevel(): Unit = { depth -= 1; levels(depth) = null; levelBody(depth) = null }
+
+    /** Records `bits` for the levels being traversed, innermost first, until one already has them. */
+    private def touch(bits: Int): Unit = if (touchedIn ne null) {
+      var k = depth - 1
+      while (k >= 0) {
+        if ((levelBits(k) & bits) == bits) return
+        val b = levelBits(k) | bits
+        levelBits(k) = b
+        val body = levelBody(k)
+        if (body eq null) touchedLocals.put(levels(k), Integer.valueOf(b))
+        else {
+          var l = touchedIn.get(body)
+          if (l eq null) { l = new FlatLambdaLift.Touched; touchedIn.put(body, l) }
+          if (levelIndex(k) < 0) levelIndex(k) = l.add(levels(k), b) else l.bits(levelIndex(k)) = b
+        }
+        k -= 1
+      }
+    }
+
     /** The traverse function */
     private val freeVarTraverser = new InternalTraverser {
+      override def traverseStats(stats: List[Tree], exprOwner: Symbol): Unit =
+        if (touchedIn eq null) super.traverseStats(stats, exprOwner)
+        else {
+          val body = curBody
+          var l = stats
+          while (!l.isEmpty) {
+            pushLevel(l.head, body)
+            super.traverseStats(l.head :: Nil, exprOwner)
+            popLevel()
+            l = l.tail
+          }
+        }
+
       override def traverse(tree: Tree): Unit = {
 //       try { //debug
         val sym = tree.symbol
@@ -208,29 +269,63 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
             liftedDefs(tree.symbol) = Nil
             if (sym.isLocalToBlock) {
               renamable += sym
+              touch(FlatLambdaLift.TOUCHED | FlatLambdaLift.HAS_LOCAL_CLASS)
             }
-          case DefDef(_, _, _, _, _, _) =>
+          case DefDef(_, _, _, _, _, rhs) =>
             if (sym.isLocalToBlock) {
               renamable += sym
               sym setFlag (PrivateLocal | FINAL)
+              touch(FlatLambdaLift.TOUCHED)
             } else if (sym.isPrimaryConstructor) {
               symSet(called, sym) += sym.owner
             }
+            rhs match { case Block(Nil, _) if !sym.isConstructor => touch(FlatLambdaLift.TOUCHED) case _ => }
           case Ident(name) =>
             if (sym == NoSymbol) {
               assert(name == nme.WILDCARD, name)
             } else if (sym.isLocalToBlock) {
               val owner = logicallyEnclosingMember(currentOwner)
-              if (sym.isTerm && !sym.isMethod) markFree(sym, owner)
-              else if (sym.isMethod) markCalled(sym, owner)
+              if (sym.isTerm && !sym.isMethod) {
+                if ((touchedIn ne null) && owner != logicallyEnclosingMember(sym.owner)) touch(FlatLambdaLift.TOUCHED)
+                markFree(sym, owner)
+              }
+              else if (sym.isMethod) {
+                if (!sym.isLabel) touch(FlatLambdaLift.TOUCHED)
+                markCalled(sym, owner)
+              }
                 //symSet(called, owner) += sym
-            }
+            } else if (sym.isMethod && !sym.isLabel) touch(FlatLambdaLift.TOUCHED)
           case Select(_, _) =>
-            if (sym.isConstructor && sym.owner.isLocalToBlock)
+            if (sym.isConstructor && sym.owner.isLocalToBlock) {
+              touch(FlatLambdaLift.TOUCHED)
               markCalled(sym, logicallyEnclosingMember(currentOwner))
+            }
+          case Block(stats, _) if touchedIn ne null =>
+            var l = stats
+            while (!l.isEmpty) {
+              l.head match {
+                case EmptyTree => touch(FlatLambdaLift.TOUCHED)
+                case vd: ValDef if vd.symbol.isLazy || vd.symbol.isModuleVar => touch(FlatLambdaLift.TOUCHED)
+                case _ =>
+              }
+              l = l.tail
+            }
           case _ =>
         }
-        tree.traverse(this)
+        if (touchedIn eq null) tree.traverse(this)
+        else tree match {
+          case _: Template | _: PackageDef =>
+            val saved = curBody
+            curBody = tree
+            tree.traverse(this)
+            curBody = saved
+          case _: DefDef | _: ClassDef if sym.isLocalToBlock =>
+            // A local definition is a level too: one with nothing to rewrite inside is lifted unread.
+            pushLevel(tree, null)
+            tree.traverse(this)
+            popLevel()
+          case _ => tree.traverse(this)
+        }
 //       } catch {//debug
 //         case ex: Throwable =>
 //           Console.println(s"$ex while traversing $tree")

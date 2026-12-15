@@ -51,6 +51,12 @@ public final class FlatBuf {
 
   public void clear() { Arrays.fill(sym, 0, n, null); Arrays.fill(tpe, 0, n, null); Arrays.fill(aux, 0, n, null); Arrays.fill(orig, 0, n, null); n = 0; depth = 0; edits = 0; }
 
+  /**
+   * Empties the buffer without dropping the references in rows past the new end, which `clear` does: for a buffer
+   * reused many times whose contents stay reachable anyway, with `clear` when it is done with.
+   */
+  public void reset() { n = 0; depth = 0; edits = 0; }
+
   private void grow(int min) {
     int c = Math.max(min, tag.length * 2);
     tag = Arrays.copyOf(tag, c); size = Arrays.copyOf(size, c); flags = Arrays.copyOf(flags, c); n1 = Arrays.copyOf(n1, c);
