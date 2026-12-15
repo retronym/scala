@@ -73,19 +73,21 @@ trait FlatConstructors { self: Constructors =>
       }
     }
 
-  class FlatConstructorsPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatConstructorsPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       if (flatOn && !settings.checkInit.value) flatApply(unit, this)
       else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       ctorStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       ctorStats.reset()
       window.startPhase(phaseName)
       releaseFence = new TypeAssigner {}.typed(gen.mkMethodCall(RuntimeStaticsModule, nme.releaseFence, Nil), WildcardType)
       delayedInitKnown.clear(); delayedInitValue.clear()
-      super.run()
+    }
+    def end(): Unit = {
       releaseFence = null
       delayedInitKnown.clear(); delayedInitValue.clear()
       import ctorStats._
@@ -209,7 +211,9 @@ trait FlatConstructors { self: Constructors =>
       applyOwnerChanges()
       unlinks.foreach { case (clazz, syms) =>
         val decls = clazz.info.decls
-        decls.toList.filter(syms).foreach(decls.unlink)
+        val omitted = decls.toList.filter(syms)
+        omitted.foreach(decls.unlink)
+        if (omitted.nonEmpty) clazz.laterDecls.foreach(later => omitted.foreach(later.unlink))
       }
       elidedOuterArgs.foreach(_.updateAttachment(OuterArgCanBeElided))
     }

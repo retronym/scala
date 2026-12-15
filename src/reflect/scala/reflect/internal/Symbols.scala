@@ -1707,6 +1707,25 @@ trait Symbols extends api.Symbols { self: SymbolTable =>
       hasRawInfo && infos.info.isNoType
     }
 
+    /** The member scopes of this class's infos for phases after the current one, where they are not the current
+     *  info's. A transform that enters or unlinks members in place must also update these when they exist, as they do
+     *  when another compilation unit's later phases have already asked for this class's info (unit-major order).
+     */
+    final def laterDecls: List[Scope] = {
+      val current = info.decls
+      val curPid = phaseId(currentPeriod)
+      var result: List[Scope] = Nil
+      var h = infos
+      while ((h ne null) && phaseId(h.validFrom) > curPid) {
+        h.info.resultType match { // a PolyType for Array, whose type parameter survives erasure
+          case ci: ClassInfoType if (ci.decls ne current) && !result.exists(_ eq ci.decls) => result ::= ci.decls
+          case _ =>
+        }
+        h = h.prev
+      }
+      result
+    }
+
     /** Return info without checking for initialization or completing */
     final def rawInfo: Type = if (hasSynchronizedSymbols) synchronizedRawInfo else unsynchronizedRawInfo
 

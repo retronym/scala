@@ -92,17 +92,19 @@ trait FlatLambdaLift { self: LambdaLift =>
   private def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
   private[this] lazy val window: global.flatWindow.type = global.flatWindow
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       flatApply(unit, this)
       llStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       llStats.reset()
       window.startPhase(phaseName)
       liftedCache.clear()
-      super.run()
+    }
+    def end(): Unit = {
       liftedCache.clear(); ownIn.clear(); ownBufs.foreach(_.clear())
       in = ownIn; bufs = ownBufs
       import llStats._
@@ -777,6 +779,8 @@ trait FlatLambdaLift { self: LambdaLift =>
           sym.owner = to
           if (sym.isMethod) sym.setFlag(symtab.Flags.LIFTED)
           to.info.decls enterUnique sym
+          // flatten's info transform keeps only the terms of a class's members; it moves classes to the package
+          if (sym.isTerm) to.laterDecls.foreach(_ enter sym)
         }
       }
     }

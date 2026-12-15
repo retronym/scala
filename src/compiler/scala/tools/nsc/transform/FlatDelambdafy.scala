@@ -15,7 +15,7 @@ package transform
 
 import scala.annotation.switch
 import scala.collection.mutable
-import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, PosAttachment, UnitForm, Unsupported}
+import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, FusedPhase, Members, MiniPhase, PosAttachment, UnitForm, Unsupported}
 import scala.tools.nsc.flat.Tags._
 import symtab.Flags._
 
@@ -87,16 +87,18 @@ trait FlatDelambdafy { self: Delambdafy =>
     }
   }
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       flatApply(unit, this)
       dlStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       dlStats.reset()
       sams.clear()
-      super.run()
+    }
+    def end(): Unit = {
       sams.clear()
       import dlStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"

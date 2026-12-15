@@ -663,7 +663,7 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
   /** Measurement only: the flat form of each unit kept across the flat phases (`-Yflat-window`). */
   object flatWindow extends {
     val global: Global.this.type = Global.this
-  } with scala.tools.nsc.flat.FlatWindow
+  } with scala.tools.nsc.flat.FlatWindow with scala.tools.nsc.flat.FlatFused
 
   // phaseName = "constructors"
   object constructors extends {
