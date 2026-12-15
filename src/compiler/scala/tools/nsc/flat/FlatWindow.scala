@@ -22,6 +22,8 @@ import scala.tools.nsc.Global
 final class UnitForm(val buf: FlatBuf, val store: FlatBuf) {
   /** Classes the exports into this form found inside member chunks. */
   var classesInMembers = 0
+  /** Whether the form was exported at the window's first phase, for the count of units kept to its end. */
+  var fromStart = false
 }
 
 /**
@@ -89,11 +91,11 @@ abstract class FlatWindow {
   private[this] val forms = perRunCaches.newMap[CompilationUnit, UnitForm]()
 
   object stats {
-    var exports, imports, adopted, restores, released, dropped, refreshed, reexported = 0
+    var exports, imports, adopted, restores, released, dropped, refreshed, reexported, endToEnd = 0
     var exportRows, capacityRows, adoptedRows, storeRows, refreshedRows = 0L
     var exportNs, importNs, adoptNs, snapshotNs, refreshNs = 0L
     def reset(): Unit = {
-      exports = 0; imports = 0; adopted = 0; restores = 0; released = 0; dropped = 0; refreshed = 0; reexported = 0
+      exports = 0; imports = 0; adopted = 0; restores = 0; released = 0; dropped = 0; refreshed = 0; reexported = 0; endToEnd = 0
       exportRows = 0; capacityRows = 0; adoptedRows = 0; storeRows = 0; refreshedRows = 0
       exportNs = 0; importNs = 0; adoptNs = 0; snapshotNs = 0; refreshNs = 0
     }
@@ -119,6 +121,7 @@ abstract class FlatWindow {
     if (!Driver.isStructural(buf, 0) || buf.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
     val f = new UnitForm(buf, new FlatBuf(256))
     f.classesInMembers = trees.classesInMembers
+    f.fromStart = globalPhase.name == phaseNames.head
     stats.exports += 1; stats.exportRows += buf.n; stats.capacityRows += buf.tag.length
     if (chars > 0) rowsPerChar = rowsPerChar * 0.9 + (buf.n.toDouble / chars) * 0.1
     stats.exportNs += System.nanoTime - t0
@@ -154,7 +157,11 @@ abstract class FlatWindow {
    * Under `-Yflat-check` the form is imported at every boundary for the comparison, and kept.
    */
   def finish(unit: CompilationUnit, f: UnitForm, ph: scala.tools.nsc.Phase, importer: Importer = trees): Tree =
-    if (endsAfter(ph)) { forms.remove(unit); importForm(f, importer) }
+    if (endsAfter(ph)) {
+      forms.remove(unit)
+      if (f.fromStart && ph.name == phaseNames.last) stats.endToEnd += 1
+      importForm(f, importer)
+    }
     else {
       forms(unit) = f
       if (checkOn) importForm(f, importer) else null
@@ -316,7 +323,7 @@ abstract class FlatWindow {
   def report(): String = {
     import stats._
     def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-    s"flat window: $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
+    s"flat window: $endToEnd units end to end, $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
       s"$adopted chunks imported for a later phase ($adoptedRows rows), $refreshed chunks imported after lambdalift ($refreshedRows rows, $reexported of them exported again), $restores units restored and $released imported for a tree phase, $dropped left the window early; " +
       s"export ${ms(exportNs)}, import ${ms(importNs)}, chunk imports ${ms(adoptNs)}, imports after lambdalift ${ms(refreshNs)}, snapshots ${ms(snapshotNs)}"
   }
