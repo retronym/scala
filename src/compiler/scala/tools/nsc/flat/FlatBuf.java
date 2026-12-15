@@ -17,10 +17,16 @@ import java.util.Arrays;
 /**
  * Trees as parallel arrays indexed by pre-order number. A node's first child is the next row and its next sibling is
  * `size` rows on, so a subtree is the contiguous rows `[i, i + size[i])`.
+ *
+ * A subtree may be replaced in place by a reference row ({@link Tags#REF}, see {@link #refer}) that stands for a subtree
+ * elsewhere in the same buffer. Walks move from a row to its next sibling by the row's `size`, reference or not, and
+ * read a node through {@link #deref}.
  */
 public final class FlatBuf {
   /** Set on a row when anything in its subtree differs from the tree it was exported from. */
   public static final byte DIRTY = 1;
+  /** Set on a reference row and on each of its ancestors in its member chunk: the subtree holds a reference row. */
+  public static final byte REFS = 2;
 
   public byte[] tag;
   public int[] size;
@@ -35,6 +41,8 @@ public final class FlatBuf {
   public int n;
   /** Counts rebuilds, so a driver can tell whether a subtree changed. */
   public int edits;
+  /** Reference rows written into this buffer since it was last emptied; while there are none, walks need not test for one. */
+  public int refs;
 
   /** While set, `detach` throws {@link #NEEDS_COPY}: the buffer is being scanned in place. */
   public boolean frozen;
@@ -49,13 +57,13 @@ public final class FlatBuf {
     sym = new Object[capacity]; tpe = new Object[capacity]; aux = new Object[capacity]; orig = new Object[capacity];
   }
 
-  public void clear() { Arrays.fill(sym, 0, n, null); Arrays.fill(tpe, 0, n, null); Arrays.fill(aux, 0, n, null); Arrays.fill(orig, 0, n, null); n = 0; depth = 0; edits = 0; }
+  public void clear() { Arrays.fill(sym, 0, n, null); Arrays.fill(tpe, 0, n, null); Arrays.fill(aux, 0, n, null); Arrays.fill(orig, 0, n, null); n = 0; depth = 0; edits = 0; refs = 0; }
 
   /**
    * Empties the buffer without dropping the references in rows past the new end, which `clear` does: for a buffer
    * reused many times whose contents stay reachable anyway, with `clear` when it is done with.
    */
-  public void reset() { n = 0; depth = 0; edits = 0; }
+  public void reset() { n = 0; depth = 0; edits = 0; refs = 0; }
 
   private void grow(int min) {
     int c = Math.max(min, tag.length * 2);
@@ -81,11 +89,12 @@ public final class FlatBuf {
     return i;
   }
 
-  /** Appends row `i` of `src` without its children. */
+  /** Appends row `i` of `src` without its children. Row `i` may not be a reference row. */
   public int row(FlatBuf src, int i) {
     int j = n;
     if (j == tag.length) grow(j + 1);
-    tag[j] = src.tag[i]; size[j] = 1; flags[j] = src.flags[i]; n1[j] = src.n1[i];
+    if (src.tag[i] == Tags.REF) throw new IllegalArgumentException("row " + i + " is a reference row");
+    tag[j] = src.tag[i]; size[j] = 1; flags[j] = (byte) (src.flags[i] & ~REFS); n1[j] = src.n1[i];
     sym[j] = src.sym[i]; tpe[j] = src.tpe[i]; aux[j] = src.aux[i]; orig[j] = src.orig[i];
     n = j + 1;
     return j;
@@ -100,8 +109,14 @@ public final class FlatBuf {
     return j;
   }
 
-  /** Appends rows `[from, to)` of `src`: one or more whole subtrees. */
+  /**
+   * Appends rows `[from, to)` of `src`: one or more whole subtrees, as they are. A reference row copied to another
+   * buffer would name a row of that buffer, so rows that may hold one go through {@link #copySubtree}.
+   */
   public void copy(FlatBuf src, int from, int to) {
+    // Rows that hold a reference, copied within this buffer into an open node: the node holds one too.
+    if (src == this && refs > 0 && depth > 0)
+      for (int c = from; c < to; c += size[c]) if (tag[c] == Tags.REF || (flags[c] & REFS) != 0) { for (int k = 0; k < depth; k++) flags[open[k]] |= REFS; break; }
     int len = to - from, j = n;
     if (j + len > tag.length) grow(j + len);
     System.arraycopy(src.tag, from, tag, j, len); System.arraycopy(src.size, from, size, j, len);
@@ -111,7 +126,89 @@ public final class FlatBuf {
     n = j + len;
   }
 
-  public void copySubtree(FlatBuf src, int i) { copy(src, i, i + src.size[i]); }
+  /**
+   * Appends the subtree at row `i` of `src` with every reference row replaced by the rows of its target: the copy
+   * holds no reference row. A subtree without one is copied as a block.
+   */
+  public void copySubtree(FlatBuf src, int i) {
+    if (src.refs == 0 || src.tag[i] != Tags.REF && (src.flags[i] & REFS) == 0) copy(src, i, i + src.size[i]);
+    else flatCopy(src, src.deref(i));
+  }
+
+  private void flatCopy(FlatBuf src, int i) {
+    if ((src.flags[i] & REFS) == 0) { copy(src, i, i + src.size[i]); return; }
+    int j = row(src, i);
+    int e = i + src.size[i];
+    for (int c = i + 1; c < e; c += src.size[c]) flatCopy(src, src.deref(c));
+    size[j] = n - j;
+  }
+
+  /** The node row `i` stands for: `i`, or the target of the reference row `i`, followed to a row that is not one. */
+  public int deref(int i) {
+    while (tag[i] == Tags.REF) i = n1[i];
+    return i;
+  }
+
+  /**
+   * Replaces the node at row `i`, in the member chunk rooted at row `root`, by a reference row to the subtree at row
+   * `target` of this buffer: a descendant of `i`, or a subtree appended to the buffer, which may itself reach back
+   * into live rows through references. No row moves and no size changes; the rows of `i`'s subtree outside the target
+   * are dead unless a reference names them. Row `i` and its ancestors in the member, found from `root` through
+   * references, are marked {@link #DIRTY} and {@link #REFS}. When `i` is `root`, the caller points the member table at
+   * `target` too, so that a table never names a reference row.
+   *
+   * `i` must be a live row that is not a reference row; a node reached through a reference is replaced at its own row,
+   * which leaves a chain that {@link #deref} follows.
+   */
+  public void refer(int root, int i, int target) {
+    if (tag[i] == Tags.REF) throw new IllegalArgumentException("row " + i + " is a reference row");
+    if (target == i) throw new IllegalArgumentException("a reference to itself at row " + i);
+    markPath(root, i);
+    tag[i] = Tags.REF; n1[i] = deref(target);
+    sym[i] = null; tpe[i] = null; aux[i] = null; orig[i] = null;
+    refs++; edits++;
+  }
+
+  /** Marks the rows from `root` down to `i`, following references, changed and holding a reference. */
+  private void markPath(int root, int i) {
+    if (!find(root, i)) throw new IllegalArgumentException("row " + i + " is not a live row under row " + root);
+  }
+
+  /**
+   * Whether `i` is reached from row `p`, through references; if so the rows on the way are marked. A subtree without a
+   * reference holds exactly the rows of its extent, so only subtrees marked {@link #REFS} are searched child by child.
+   */
+  private boolean find(int p, int i) {
+    if (p == i) { flags[p] |= DIRTY | REFS; return true; }
+    if (tag[p] == Tags.REF) {
+      if (!find(n1[p], i)) return false;
+    } else if ((flags[p] & REFS) == 0) {
+      if (i < p || i >= p + size[p]) return false;
+      int c = p + 1;
+      while (c + size[c] <= i) c += size[c];
+      find(c, i);
+    } else {
+      int e = p + size[p], c = p + 1;
+      while (c < e && !find(c, i)) c += size[c];
+      if (c >= e) return false;
+    }
+    flags[p] |= DIRTY | REFS;
+    return true;
+  }
+
+  /**
+   * Appends a reference row of size one to the subtree at row `target` of this buffer, so that a node built at the end
+   * takes a child where it is. The open nodes are marked {@link #REFS}.
+   */
+  public int refLeaf(int target) {
+    int t = deref(target);
+    int j = leaf(Tags.REF, null, null, null, null);
+    n1[j] = t;
+    flags[j] = REFS;
+    for (int k = 0; k < depth; k++) flags[open[k]] |= REFS;
+    refs++;
+    return j;
+  }
 
   /** Removes row `i`, which must be the root of the last subtree and have exactly one child: the child takes its place. */
   public void unwrap(int i) {

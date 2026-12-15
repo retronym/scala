@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), phase by phase or unit by unit (`-Yflat-fused`, `PARALLEL.md`). `-Yflat-window-pre` adds a second window before erasure over fields, tailcalls and explicitouter (`ports/pre-erasure.md`). Classes in parallel are parked until scalac's symbol table is thread-safe.
+Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), unit by unit, or phase by phase under `-Yflat-phase-major` (`PARALLEL.md`). Classes in parallel are parked until scalac's symbol table is thread-safe. `-Yflat-window-pre` adds a second window before erasure over fields, tailcalls and explicitouter (`ports/pre-erasure.md`).
 
 ## Problem
 
@@ -57,6 +57,15 @@ Chunks rather than one array per class because the late phases mostly move and a
 A pass rewrites a method through a scratch buffer sized for one method and reused, then copies the result to the method's chunk. The scratch buffer stays in L1 and L2, which is what made the rewrite cheap in the model.
 
 The tag set is erased Scala: about 25 tree kinds. Everything Pekko compiles reaches it.
+
+### Reference rows: edits below a member, in place
+
+A rewrite of a few nodes in a member should not copy the member. A reference row (tag `REF`, `flat/FlatBuf.java`) replaces a subtree where it stands: its size is the extent it replaces, so siblings and ancestors keep their positions, and it names the row of its replacement in the same buffer, either a descendant inside the extent (a cast or an unbox that keeps the expression it wraps: no new rows at all) or a subtree written at the buffer's end, whose children can be reference rows to unchanged subtrees of the original (`refLeaf`). The rows left in the extent are dead.
+
+- **Hooks see the target.** A mini-phase never sees a reference row as row `i`; scans, the copying walk, the importer and the checker follow it. A hook that reads a child by offset dereferences it first (`deref`). A reference row has no symbol, type or tree, so code that does not follow references fails at once rather than reading a stale node.
+- **A second rewrite** of a node reached through a reference is made at the node's own row, which leaves a chain that `deref` follows; a new reference always names the end of a chain. A reference never stands at a member table's root: a rewrite of a whole member also points the table at the target.
+- **Compaction.** Every copy of a subtree (the copying walk, `copySubtree`) leaves the references behind; `copySubtree` copies unflagged subtrees as blocks and follows only the paths a flag marks down to each reference. Reference rows live from posterasure to the end of lambdalift, the phases that follow them. Constructors, mixin, cleanup and delambdafy read children by offset in many places, and making them follow references would touch about fifty sites in other ports, so under the window each member chunk that holds a reference is copied once at the end of lambdalift's slot (on Pekko 1,235 members, 62,000 rows, under 1 ms).
+- **Scan cost.** A buffer counts its reference rows; while the count is zero the masked scan is the old one. With references the scan adds the `REF` bit to its mask, so a block of 64 rows without one costs nothing more. A synthetic benchmark of 1 million rows (load average 40, indicative) puts the scan at 2.1 to 2.4 ns per row without references, 2.4 to 2.5 at 0.14% reference rows (a flattened copy of the same trees: 2.3 to 2.5) and 2.9 at 0.65%. Pekko's posterasure leaves 3,323 references, about 0.4% of the rows and only in 223 units.
 
 ### Symbols and types: scalac's objects at first, class-local writes from the start
 
@@ -287,10 +296,10 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Export buffers sized exactly.
 - DONE Mixin's forwarders written as rows rather than built, typed and exported (`ports/mixin-port.md`).
 - DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases, partest with the check; factory calls written as rows, scalac still builds each boxing bridge.
-- DONE Posterasure as the window's first phase (`-Yflat-posterasure`, `-Yflat-window7`, `ports/posterasure-port.md`): types mapped in place through a per-type cache, casts and unboxes removed in the members that have one; byte-identical on Pekko, the library and the compiler; the export moves from lambdalift's slot to posterasure's, which stays level with its tree phase.
+- DONE Posterasure as the window's first phase (`-Yflat-posterasure`, `-Yflat-window7`, `ports/posterasure-port.md`): types mapped through a per-type cache as the export writes them, casts and unboxes removed in the members that have one; byte-identical on Pekko, the library and the compiler; the export moves from lambdalift's slot to posterasure's, which stays level with its tree phase.
 - TODO Fuse across the widened window; report scans per method.
-- DONE Unit-major order across the six- and seven-phase windows (`-Yflat-fused`, `PARALLEL.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 17 times fewer live rows, level to 8% faster.
-- TODO Unit-major as the window's default order.
+- DONE Unit-major order across the six- and seven-phase windows (`PARALLEL.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 17 times fewer live rows, level to 8% faster.
+- DONE Unit-major as the window's default order; `-Yflat-phase-major` for comparison.
 - PARKED Classes in parallel; threads axis: needs a thread-safe symbol table (`PARALLEL.md`).
 
 Future work, outside this rung: bytecode emission straight from chunks; the window moved back through erasure to pickler; a flat symbol and type table; the front-end census (how many method bodies can be typed against frozen signatures).

@@ -37,6 +37,12 @@ final class NewDef(val mods: AnyRef, val pos: AnyRef)
  */
 final class PosAttachment(val pos: AnyRef, val attachment: AnyRef)
 
+/**
+ * Called by the exporter with each tree before it writes the tree's row, numbered `row`: a phase that changes trees'
+ * attributes in place, as posterasure retypes them, does so here, and the row is written once, already changed.
+ */
+abstract class ExportHook { def enter(tree: AnyRef, row: Int): Unit }
+
 /** Conversion between scalac's trees and a [[FlatBuf]], for a window of flat phases between two tree phases. */
 abstract class FlatTrees {
   val global: Global
@@ -50,16 +56,20 @@ abstract class FlatTrees {
   /** Classes the last `exportTree` found inside a member's chunk (a class in a method body), so in no member table. */
   var classesInMembers = 0
 
+  /** Called on each tree the exports write while it is set; the caller sets and clears it around one export. */
+  var exportHook: ExportHook = null
+
   def exportTree(tree: Tree, b: FlatBuf): Unit = {
     classesInMembers = 0
-    xb = b; xInMember = false; xEmpty = EmptyTree
-    try exp(tree) finally xb = null
+    xb = b; xInMember = false; xEmpty = EmptyTree; xHook = exportHook
+    try exp(tree) finally { xb = null; xHook = null }
   }
 
   // The exporter's state, in fields rather than captured by closures. Its cases are in order of frequency (Pekko).
   private[this] var xb: FlatBuf = _
   private[this] var xInMember = false
   private[this] var xEmpty: Tree = _
+  private[this] var xHook: ExportHook = _
 
   private[this] def exps(ts: List[Tree]): Unit = { var l = ts; while (!l.isEmpty) { exp(l.head); l = l.tail } }
 
@@ -69,6 +79,7 @@ abstract class FlatTrees {
   private[this] def exp(t: Tree): Unit = {
     val b = xb
     if (t eq xEmpty) { b.leaf(EMPTY, null, null, null, t); return }
+    if (xHook ne null) xHook.enter(t, b.n)
     t match {
       case s: Select   => val i = b.leaf(SELECT, s.symbol, s.tpe, s.name, s); exp(s.qualifier); b.size(i) = b.n - i
       case _: TypeTree => b.leaf(TYPETREE, t.symbol, t.tpe, null, t)
@@ -170,6 +181,7 @@ abstract class FlatTrees {
   }
 
   private def importTree0(b: FlatBuf, i: Int): Tree = {
+    if (b.tag(i) == REF) return importTree(b, b.n1(i))
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
     if (!o.isInstanceOf[Tree]) { val t = importNew(b, i); if (t ne null) return t }

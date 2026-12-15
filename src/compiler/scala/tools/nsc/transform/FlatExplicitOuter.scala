@@ -242,7 +242,7 @@ trait FlatExplicitOuter { self: ExplicitOuter =>
       try window.exportToStore(form, t)
       catch { case _: Unsupported => form.store.leaf(OPAQUE, null, null, null, t) }
 
-    private[this] final val KeepMask = (1 << THIS) | (1 << APPLY) | (1 << TYPEAPPLY) | (1 << DEFDEF) | (1 << CLASSDEF) | (1 << OPAQUE)
+    private[this] final val KeepMask = (1L << THIS) | (1L << APPLY) | (1L << TYPEAPPLY) | (1L << DEFDEF) | (1L << CLASSDEF) | (1L << OPAQUE)
     private[this] var typeMap: OuterTypeMap = null
     private[this] var typeMapClass: Symbol = NoSymbol
 

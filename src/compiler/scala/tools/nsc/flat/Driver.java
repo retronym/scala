@@ -26,7 +26,9 @@ public final class Driver {
   /** The phase, when there is one: called without a loop over the phases. */
   private final MiniPhase only;
   /** Bit `t` set when some phase has an `enter` (`leave`) hook for tag `t`, in a copying walk and in a scan in place. */
-  private final int enterMask, leaveMask, scanEnterMask, scanLeaveMask;
+  private final long enterMask, leaveMask, scanEnterMask, scanLeaveMask;
+  /** The bit of {@link Tags#REF}, which a walk adds to its mask while the buffer holds reference rows. */
+  private static final long REF_BIT = 1L << Tags.REF;
   private int[] outAt = new int[64], endAt = new int[64], editsAt = new int[64];
   private final FlatBuf scratch = new FlatBuf(1 << 10);
   private FlatBuf store;
@@ -48,12 +50,12 @@ public final class Driver {
   public Driver(MiniPhase... phases) {
     this.phases = phases;
     this.only = phases.length == 1 ? phases[0] : null;
-    int e = 0, l = 0, se = 0, sl = 0;
+    long e = 0, l = 0, se = 0, sl = 0;
     for (MiniPhase p : phases) { e |= p.enterMask(); l |= p.leaveMask(); se |= p.scanEnterMask(); sl |= p.scanLeaveMask(); }
     enterMask = e; leaveMask = l; scanEnterMask = se; scanLeaveMask = sl;
   }
 
-  private static boolean has(int mask, int t) { return (mask >>> t & 1) != 0; }
+  private static boolean has(long mask, int t) { return (mask >>> t & 1) != 0; }
 
   /** Calls the `enter` hooks for row `i` with tag `t`, which some phase wants. */
   private void enter(FlatBuf in, int i, int t, boolean scanning) {
@@ -190,67 +192,108 @@ public final class Driver {
     } finally { b.frozen = false; }
   }
 
-  /** Copies the subtrees in rows `[from, to)` of `in` to the end of `out`, calling the hooks on the way. */
+  /**
+   * Copies the subtrees in rows `[from, to)` of `in` to the end of `out`, calling the hooks on the way. A reference row
+   * is copied as its target, so `out` holds none.
+   */
   public void run(FlatBuf in, int from, int to, FlatBuf out) {
-    final byte[] tag = in.tag;
-    final int[] size = in.size;
-    int sp = 0;
-    for (int i = from; i < to; i++) {
-      while (sp > 0 && endAt[sp - 1] == i) close(out, --sp);
-      byte t = tag[i];
+    sp = 0;
+    run0(in, from, to, out, 0);
+  }
+
+  private void run0(FlatBuf in, int from, int to, FlatBuf out, int floor) {
+    for (int i = from; i < to; ) {
+      while (sp > floor && endAt[sp - 1] == i) close(out, --sp);
+      byte t = in.tag[i];
+      if (t == Tags.REF) {
+        int d = in.deref(i);
+        run0(in, d, d + in.size[d], out, sp);
+        i += in.size[i];
+        continue;
+      }
       if (has(enterMask, t)) enter(in, i, t, false);
-      if (size[i] == 1 && !has(leaveMask, t)) out.row(in, i);
+      if (in.size[i] == 1 && !has(leaveMask, t)) out.row(in, i);
       else {
         if (sp == outAt.length) grow(sp);
-        outAt[sp] = out.row(in, i); endAt[sp] = i + size[i]; editsAt[sp] = out.edits;
+        outAt[sp] = out.row(in, i); endAt[sp] = i + in.size[i]; editsAt[sp] = out.edits;
         sp++;
       }
+      i++;
     }
-    while (sp > 0) close(out, --sp);
+    while (sp > floor) close(out, --sp);
   }
 
   /**
    * Calls the hooks over rows `[from, to)` of `in` without copying them. The first hook that replaces a node gets
-   * {@link FlatBuf#NEEDS_COPY} from `detach`, which propagates to the caller.
+   * {@link FlatBuf#NEEDS_COPY} from `detach`, which propagates to the caller; a hook may instead replace a node in place
+   * with {@link FlatBuf#refer}, its member's root being {@link #root}.
    *
    * Only rows whose tag some hook wants are visited, found 64 rows at a time from a bit mask built from `tag` without
    * branches, so that mispredicted branches come at those rows only; only a node with a `leave` hook and children
-   * takes an entry on the stack of open nodes.
+   * takes an entry on the stack of open nodes. While the buffer holds reference rows they are visited too: the scan
+   * goes to the target, then resumes after the reference row's extent.
    */
   public void scan(FlatBuf in, int from, int to) {
-    final byte[] tag = in.tag;
-    final int[] size = in.size;
-    final int enterMask = scanEnterMask, leaveMask = scanLeaveMask, anyMask = enterMask | leaveMask;
+    final long enterMask = scanEnterMask, leaveMask = scanLeaveMask, anyMask = enterMask | leaveMask;
     if (anyMask == 0) return;
-    int sp = 0;
+    sp = 0; scanRoot = from;
     in.frozen = true;
-    try {
-      for (int base = from; base < to; base += 64) {
-        long bits = rowsIn(tag, anyMask, base, Math.min(to, base + 64));
-        while (bits != 0) {
-          int i = base + Long.numberOfTrailingZeros(bits);
-          bits &= bits - 1;
-          // A leave is due before any hook of a later row, so it waits for the next row that has one.
-          while (sp > 0 && endAt[sp - 1] <= i) { int o = outAt[--sp]; leave(in, o, tag[o], true); }
-          int t = tag[i];
-          if (has(enterMask, t)) enter(in, i, t, true);
-          if (has(leaveMask, t)) {
-            int s = size[i];
-            if (s == 1) leave(in, i, t, true);
-            else {
-              if (sp == outAt.length) grow(sp);
-              outAt[sp] = i; endAt[sp] = i + s;
-              sp++;
-            }
+    try { scan0(in, from, to, 0); }
+    finally { in.frozen = false; }
+  }
+
+  /** The first row of the current {@link #scan}: the root of the member being scanned. */
+  public int root() { return scanRoot; }
+  private int scanRoot, sp;
+
+  /** Scans rows `[from, to)`, leaving the open nodes below stack entry `floor` to the caller. */
+  private void scan0(FlatBuf in, int from, int to, int floor) {
+    final long enterMask = scanEnterMask, leaveMask = scanLeaveMask;
+    final long mask = in.refs == 0 ? enterMask | leaveMask : enterMask | leaveMask | REF_BIT;
+    byte[] tag = in.tag;
+    int[] size = in.size;
+    int base = from;
+    while (base < to) {
+      int lim = Math.min(to, base + 64), next = lim;
+      long bits = rowsIn(tag, mask, base, lim);
+      while (bits != 0) {
+        int i = base + Long.numberOfTrailingZeros(bits);
+        bits &= bits - 1;
+        // A leave is due before any hook of a later row, so it waits for the next row that has one.
+        while (sp > floor && endAt[sp - 1] <= i) { int o = outAt[--sp]; leave(in, o, tag[o], true); tag = in.tag; size = in.size; }
+        int t = tag[i];
+        if (t == Tags.REF) { next = followRef(in, i); break; }
+        if (has(enterMask, t)) {
+          enter(in, i, t, true);
+          // The hook may have replaced the node in place, or grown the buffer.
+          tag = in.tag; size = in.size;
+          if (tag[i] == Tags.REF) { next = followRef(in, i); break; }
+        }
+        if (has(leaveMask, t)) {
+          int s = size[i];
+          if (s == 1) { leave(in, i, t, true); tag = in.tag; size = in.size; }
+          else {
+            if (sp == outAt.length) grow(sp);
+            outAt[sp] = i; endAt[sp] = i + s;
+            sp++;
           }
         }
       }
-      while (sp > 0) { int o = outAt[--sp]; leave(in, o, tag[o], true); }
-    } finally { in.frozen = false; }
+      base = next;
+      tag = in.tag; size = in.size;
+    }
+    while (sp > floor) { int o = outAt[--sp]; leave(in, o, in.tag[o], true); }
+  }
+
+  /** Scans the target of the reference row `r` and returns the row after `r`'s extent, where the scan resumes. */
+  private int followRef(FlatBuf in, int r) {
+    int d = in.deref(r);
+    scan0(in, d, d + in.size[d], sp);
+    return r + in.size[r];
   }
 
   /** Bit `k` set when row `from + k` has a tag in `mask`, for rows `[from, to)`, at most 64 of them. */
-  public static long rowsIn(byte[] tag, int mask, int from, int to) {
+  public static long rowsIn(byte[] tag, long mask, int from, int to) {
     long bits = 0;
     for (int k = from; k < to; k++) bits |= (long) (mask >>> tag[k] & 1) << (k - from);
     return bits;

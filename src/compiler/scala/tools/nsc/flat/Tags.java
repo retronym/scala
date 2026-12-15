@@ -23,5 +23,12 @@ public final class Tags {
       OPAQUE = 30,
       /** A leaf standing for a fresh copy of the typed tree in `aux`. */
       FRESH = 31;
+  /** The number of node kinds, which hooks may ask for. */
   public static final int COUNT = 32;
+  /**
+   * Not a node kind: a reference row, which stands for the subtree at row `n1` of the same buffer. Its `size` is the
+   * extent of the subtree it replaced, whose other rows are dead unless a reference names them. Hooks never see a
+   * reference row, only its target; see {@link FlatBuf#refer}.
+   */
+  public static final byte REF = 32;
 }

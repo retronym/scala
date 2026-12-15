@@ -24,6 +24,20 @@ Timing, warm, one JVM alternating the tree phases (`-Yflatten-skip-types`) and `
 
 A CPU profile of the flat lambdalift phase, warm, per compile: the rewrite 12 ms (of it retyping 3 ms, and 1.3 ms loading the `*Ref` classes' factories, which the tree rewrite pays as well), analysis 11 ms (row scan 7 ms, renaming and fresh names 4 ms), export 10 ms, classifying scan 2 ms, import nothing.
 
+In-place rewrites (`-Dscalac.flat.ll.inplace`), one JVM, settings alternating, medians of compiles 4 to 14, `-no-specialization`, load average 14 to 32 (indicative only):
+
+| | alone, copy | alone, `imported` | window7, copy | window7, `always` |
+|---|---|---|---|---|
+| lambdalift slot, ms | 56.1 | 63.0 | 40.8 | 47.1 |
+| of which flat pass | 18.5 | 20.8 | 21.7 | 23.4 |
+| of which compaction | | | 0.8 | 2.9 |
+| members copied / in place | 2,495 / 0 | 625 / 1,870 | 2,495 / 0 | 625 / 1,870 |
+| rows written | 253,752 | 129,145 | 253,752 | 129,145 |
+| rows copied by compaction | | | 61,660 | 218,864 |
+| allocated, MB | 28 | 30 | 44 | 48 |
+
+Writing half the rows saves nothing: an unmarked subtree is copied as one array copy, so the copying rewrite's cost is in the nodes it rewrites, which the in-place rewrite builds as well, and the in-place rewrite adds a scan of each member for eligibility (not profiled). Under the window the compaction copies the in-place members again.
+
 ## Result on partest
 
 `pos`, `run` and `jvm` with `-Dscalac.flat.window6=true -Dscalac.flat.check=true` (set on the test JVM, confirmed by its statistics file): every test passes, 0 tree mismatches, 0 differing symbol writes. Of 19,829 top-level classes, 19,786 are flat (15,831 untouched) and 43 take the tree rewrite: 36 for a local trait, 7 for a method lifted out of a constructor call. 11 units take the tree rewrite whole for a `ReferenceToBoxed`, which the exporter does not take. 67 outer paths and 175 captured variables are rewritten flat. `DelayedInit` subclasses are flat: the rewrite asks the analysis's `logicallyEnclosingMember`, which already maps their template statements to the `delayedInit` placeholder.
@@ -42,7 +56,10 @@ The analysis records, per row of the export, whether a template or package state
 
 - An untouched top-level class is neither read nor imported.
 - In a touched class, the classifying scan reads the header rows and the touched members only, and skips the rows of an untouched local definition. It marks the rows the rewrite changes and their ancestors, and returns the reasons the class cannot be done flat.
+- The analysis and the classifying scan follow reference rows (`../DESIGN.md`), so the form posterasure leaves is read where it is.
 - A member with a marked row is rewritten into the member store and replaces its table entry. Unmarked subtrees are copied as a block.
+- `-Dscalac.flat.ll.inplace=imported` rewrites in place, when the phase's result is imported (lambdalift alone, not under the window), each member whose marked rows are only references, applications that gain free arguments, local methods and the blocks that lose them, and that defines no local class and no captured variable: each changed node becomes a reference row to a node written at the end of its buffer, whose unchanged children are reference rows back into the member. On Pekko that is 1,870 of 2,495 touched members, and the rows written fall from 253,752 to 129,145, but the phase is no faster (below), so it is off by default. Under the window constructors reads the form next and does not follow references, so in-place members would be copied again at the end of the slot; `always` does that, for measurement.
+- Under the window, at the end of the slot each member chunk that holds a reference row (from posterasure) is copied without them.
 - A local method is lifted by appending its chunk to its class's member table. If nothing inside it changes it is lifted in place: the table entry points at its rows in the method's original chunk. Otherwise it is written into the chunk store of the next lift depth, so it is written once and contiguously while the chunk it leaves is still open.
 - A local class becomes a header chunk (class, template, parents, self) whose template gets a member table: its statements, in place when unmarked, then its proxy fields, then what was lifted into it.
 - Trees scalac builds for the rewrite (proxy parameter and field `ValDef`s, static and outer qualifiers, `*Ref` factory calls, `elem` selections) are exported as rows, so later phases read their symbols without importing them. They are not retyped, as the tree rewrite does not retype them.
@@ -60,7 +77,7 @@ Measurement switches, read per run: `-Dscalac.flat.ll.treeAnalysis=true` runs th
 
 - Export. With the analysis reading rows, the export is the first walk over the unit's trees and pays for their cold loads (10 ms). An export that leaves bodies unread until a phase needs them belongs to the kernel.
 - Renaming. A quarter of the analysis is fresh names for renamed symbols (`freshTermName`, the name table), which the output depends on.
-- Copying around holes. A touched method is copied whole, minus the lifted subtrees. Leaving it in place needs a kernel row kind for a hole and in-place same-size edits.
+- Copying under the window. A touched method is copied whole, minus the lifted subtrees, because the phases after lambdalift read children by offset and do not follow reference rows.
 - Retyping by row: an identity-hash lookup per row of a member with a local class.
 - Order constraints. The types of `Select`s of lifted methods depend on whether the method's definition was rewritten before the reference, so the flat rewrite keeps the new info per class and uses it for later references, as scalac's in-order mutation does. Under the check, the flat pass must not write symbols before the tree rewrite runs, so writes are deferred for both modes; the flat rewrite reads symbols in their pre-rewrite state where scalac reads some mid-rewrite.
 
@@ -68,4 +85,4 @@ Measurement switches, read per run: `-Dscalac.flat.ll.treeAnalysis=true` runs th
 
 - Local traits, `STATIC` lifts from constructor calls, trait proxies, premature self references: none on Pekko; they fall back.
 - `ReferenceToBoxed` units fall back whole: the exporter does not take the tree.
-- A hole row kind in the kernel, so that a method that only loses lifted subtrees stays in place.
+- In-place rewrites under the window need constructors, mixin, cleanup and delambdafy to follow reference rows.

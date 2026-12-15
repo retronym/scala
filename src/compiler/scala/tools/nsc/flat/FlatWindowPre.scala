@@ -28,7 +28,7 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
   override def six = false
   override def seven = false
   override def on: Boolean = settings.YflatWindowPre.value || FlatWindowPre.sysprop
-  override def fusedRequested: Boolean = on && (settings.YflatFused.value || FlatFused.sysprop)
+  override def fusedRequested: Boolean = on && !(settings.YflatPhaseMajor.value || FlatFused.phaseMajorProp)
   /**
    * Explicitouter makes private members accessed from elsewhere public by expanding their names, and fields in another
    * unit clones a trait's module var from its object's name, so explicitouter only follows fields once every unit is

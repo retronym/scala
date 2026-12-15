@@ -44,14 +44,14 @@ class FlatWindowPreTest {
 
   @Test def sameBytecodeWithoutSpecialization(): Unit = {
     val tree = compile("-no-specialization")
-    for (f <- List("", "-Yflat-check", "-Yflat-fused", "-Yflat-fused -Yflat-check", "-Yflat-window7", "-Yflat-window7 -Yflat-fused -Yflat-check"))
+    for (f <- List("", "-Yflat-check", "-Yflat-phase-major", "-Yflat-phase-major -Yflat-check", "-Yflat-window7", "-Yflat-window7 -Yflat-check", "-Yflat-window7 -Yflat-phase-major -Yflat-check"))
       assertEquals(f, tree, compile(s"-no-specialization -Yflat-window-pre $f"))
   }
 
   /** With specialization, the window ends before specialize and explicitouter takes the tree phase. */
   @Test def sameBytecodeWithSpecialization(): Unit = {
     val tree = compile("")
-    for (f <- List("", "-Yflat-check", "-Yflat-fused"))
+    for (f <- List("", "-Yflat-check", "-Yflat-phase-major"))
       assertEquals(f, tree, compile(s"-Yflat-window-pre $f"))
   }
 }

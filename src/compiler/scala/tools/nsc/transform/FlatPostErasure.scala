@@ -19,10 +19,10 @@ import Tags._
 
 /**
  * Measurement only: posterasure over flat trees (`-Yflat-posterasure`). Types lose their `ErasedValueType`s in place,
- * in the type column and on the tree a row was exported from, as the tree phase sets them on its trees; the peephole
- * rewrites run as a mini-phase over the members that have one. Under `-Yflat-window7` posterasure is the window's
- * first phase, and its result must read as a fresh export, which is what lambdalift reads: a unit with a rewrite is
- * imported and exported again.
+ * on each tree as the export reaches it, so the type column is written already mapped, as the tree phase sets them on
+ * its trees; the peephole rewrites run as a mini-phase over the members that have one, in place: a rewritten
+ * application becomes a reference row to the subtree it keeps. Under `-Yflat-window7` posterasure is the window's first
+ * phase; lambdalift reads its result by row position, following the reference rows.
  */
 trait FlatPostErasure { self: PostErasure =>
   import global._
@@ -45,7 +45,7 @@ trait FlatPostErasure { self: PostErasure =>
 
   private object peStats {
     var flatUnits, fallbackUnits, rewrittenUnits, reexported, mismatches, candidates, matches, fallbackMembers = 0
-    var rows, retyped, distinct, changedTypes = 0L
+    var rows, retyped, distinct, changedTypes, refRows, copiedRows = 0L
     var exportNs, retypeNs, rewriteNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val kinds = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
@@ -54,7 +54,7 @@ trait FlatPostErasure { self: PostErasure =>
     var cWalkNs, cMapNs = 0L
     def reset(): Unit = {
       flatUnits = 0; fallbackUnits = 0; rewrittenUnits = 0; reexported = 0; mismatches = 0; candidates = 0; matches = 0; fallbackMembers = 0
-      rows = 0; retyped = 0; distinct = 0; changedTypes = 0
+      rows = 0; retyped = 0; distinct = 0; changedTypes = 0; refRows = 0; copiedRows = 0
       exportNs = 0; retypeNs = 0; rewriteNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
       reasons.clear(); kinds.clear()
       cNodes = 0; cTyped = 0; cChanged = 0; cEvt = 0; cDistinct = 0; cDistinctChanged = 0; cUnitsChanged = 0; cUnitsRewritten = 0
@@ -98,8 +98,10 @@ trait FlatPostErasure { self: PostErasure =>
     override def run(): Unit = window.runPhase(this)(super.run())
     def begin(): Unit = {
       peStats.reset()
+      compactPath = java.lang.Boolean.getBoolean("scalac.flat.pe.compact")
       if (flatPosterasureOn) window.startPhase(phaseName)
       cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
+      scanAfterExport = java.lang.Boolean.getBoolean("scalac.flat.pe.scan")
     }
     def end(): Unit = {
       cache = null; ownIn.clear(); ownStore.clear(); scratch.clear()
@@ -109,7 +111,7 @@ trait FlatPostErasure { self: PostErasure =>
       lines += s"posterasure phase ${ms(phaseNs)}"
       if (flatPosterasureOn) {
         lines += s"flat posterasure: $flatUnits units flat ($rows rows, $retyped rows retyped, $distinct distinct types met of which $changedTypes changed), $fallbackUnits units fell back; " +
-          s"$candidates candidate applications, $matches rewrites in $rewrittenUnits units, $fallbackMembers members took the tree phase, $reexported units compacted or exported again; " +
+          s"$candidates candidate applications, $matches rewrites in $rewrittenUnits units ($refRows reference rows, $copiedRows rows copied), $fallbackMembers members took the tree phase, $reexported units compacted or exported again; " +
           s"export ${ms(exportNs)}, retyping scan ${ms(retypeNs)}, rewrites ${ms(rewriteNs)}, import ${ms(importNs)}, tree phase of fallback units ${ms(fallbackNs)}" +
           (if (flatCheckOn) s"; tree posterasure for the check ${ms(treeNs)}; $mismatches mismatches" else "")
         kinds.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  rewrite: $n x $r" }
@@ -183,11 +185,17 @@ trait FlatPostErasure { self: PostErasure =>
     treeNs += t0a - t0
     var form: UnitForm = null
     var in: FlatBuf = null
+    if (asInstanceOfSym eq null) asInstanceOfSym = Object_asInstanceOf
+    val hook = if (scanAfterExport) null else new Retyper
     try {
-      if (window.seven) { form = window.formOf(unit); in = form.buf }
-      else {
+      if (window.seven) {
+        window.trees.exportHook = hook
+        try form = window.formOf(unit) finally window.trees.exportHook = null
+        in = form.buf
+      } else {
         in = ownIn; in.reset(); ownStore.reset()
-        flatTrees.exportTree(unit.body, in)
+        flatTrees.exportHook = hook
+        try flatTrees.exportTree(unit.body, in) finally flatTrees.exportHook = null
         if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
       }
     } catch {
@@ -201,9 +209,9 @@ trait FlatPostErasure { self: PostErasure =>
     }
     val t1 = System.nanoTime
     exportNs += t1 - t0a
-    if (asInstanceOfSym eq null) asInstanceOfSym = Object_asInstanceOf
 
-    val cands = retype(in)
+    // A form kept from before posterasure, if the window ever had one, was not exported through the hook.
+    val cands = if (hook != null && hook.rows > 0) { peStats.retyped += hook.retyped; hook.cands } else retype(in)
     val t2 = System.nanoTime
     retypeNs += t2 - t1
     rows += in.n
@@ -221,15 +229,17 @@ trait FlatPostErasure { self: PostErasure =>
         rewrittenUnits += 1
         val store = if (form ne null) form.store else ownStore
         val mini = new PostErasureMini(unit)
-        new Redo(in, cands.rows, nh, store, mini).structural(in, 0)
-        matches += mini.rewrites
+        val refs0 = in.refs
+        if (compactPath) new Redo(in, cands.rows, nh, store, mini).structural(in, 0)
+        else new InPlace(in, cands.rows, nh, mini).structural(in, 0)
+        matches += mini.rewrites; refRows += in.refs - refs0
         val t3 = System.nanoTime
         rewriteNs += t3 - t2
         if (form ne null) {
-          // Lambdalift reads the form as a fresh export of posterasure's result.
-          if (reexport) { unit.body = flatTrees.importTree(in, 0); form = window.formOf(unit) }
-          else { form = compacted(form); unit.body = form.buf.orig(0).asInstanceOf[Tree] }
-          reexported += 1
+          // Lambdalift reads the form as an export of posterasure's result: trees current, rows in one buffer.
+          if (reexport) { unit.body = flatTrees.importTree(in, 0); form = window.formOf(unit); reexported += 1 }
+          else if (compactPath) { form = compacted(form); unit.body = form.buf.orig(0).asInstanceOf[Tree]; reexported += 1 }
+          else { refresh(in, 0); unit.body = in.orig(0).asInstanceOf[Tree] }
         } else unit.body = flatTrees.importTree(in, 0)
         importNs += System.nanoTime - t3
       } else rewriteNs += System.nanoTime - t2
@@ -262,6 +272,12 @@ trait FlatPostErasure { self: PostErasure =>
   private[this] val reexport = java.lang.Boolean.getBoolean("scalac.flat.pe.reexport")
 
   /**
+   * Measurement only: the system property `scalac.flat.pe.compact`, read per run, redoes each member with a rewrite by
+   * copying it and, in the window, copies a unit with a rewrite into a new buffer, as before reference rows.
+   */
+  private[this] var compactPath = false
+
+  /**
    * The form `f` after a rewrite, as a fresh export of its result: the chunks the rewrite changed take their imported
    * trees, as do the classes and packages around them, and the rows are copied in pre-order into one buffer with new
    * member tables.
@@ -270,6 +286,7 @@ trait FlatPostErasure { self: PostErasure =>
     refresh(f.buf, 0)
     val out = new FlatBuf(f.buf.n + f.store.n / 2 + 16)
     copyStructural(f.buf, 0, out)
+    peStats.copiedRows += out.n
     val g = new UnitForm(out, f.store)
     f.store.clear()
     g.fromStart = f.fromStart; g.classesInMembers = f.classesInMembers
@@ -359,7 +376,75 @@ trait FlatPostErasure { self: PostErasure =>
         val at = store.n
         store.copy(scratch, 0, scratch.n)
         m.set(k, store, at)
+        peStats.copiedRows += scratch.n
       } catch { case u: Unsupported => mini.fallback(m, k, store, owner, u) }
+  }
+
+  /**
+   * Rewrites in place the members of a fresh export `in` that hold one of the `n` rows in `hits`, in ascending order:
+   * each member is scanned with the mini-phase's hooks, which replace a rewritten application by a reference row to
+   * the subtree it keeps. A member that takes the tree phase is exported at the end of `in`, and its root becomes a
+   * reference to it.
+   */
+  private final class InPlace(in: FlatBuf, hits: Array[Int], n: Int, mini: PostErasureMini) {
+    private[this] var h = 0
+    def structural(b: FlatBuf, i: Int): Unit = {
+      val owner = { val s = b.sym(i).asInstanceOf[Symbol]; if (b.tag(i) == PACKAGEDEF) s.moduleClass else s }
+      val m = Members.of(b, i)
+      var k = 0
+      while (k < m.count && h < n) {
+        val mb = m.buf(k); val s = m.start(k); val e = s + mb.size(s)
+        if (mb ne in) throw new IllegalStateException("not a fresh export")
+        while (h < n && hits(h) < s) h += 1
+        if (h < n && hits(h) < e) {
+          if (Driver.isStructural(mb, s)) structural(mb, s)
+          else {
+            val tree = mb.orig(s).asInstanceOf[Tree]
+            try {
+              mini.driver.scan(mb, s, e)
+              // A rewritten expression statement: the table names the node the reference stands for.
+              if (mb.tag(s) == REF) m.set(k, mb, mb.deref(s))
+            } catch { case u: Unsupported => mini.fallbackInPlace(m, k, tree, owner, u) }
+            while (h < n && hits(h) < e) h += 1
+          }
+        }
+        k += 1
+      }
+    }
+  }
+
+  /** Measurement only: the system property `scalac.flat.pe.scan` retypes in a scan after the export rather than during it. */
+  private[this] var scanAfterExport = false
+
+  /**
+   * During the export: sets each tree's type to `elimErasedValueType` of it before its row is written, and collects the
+   * applications whose shape a rewrite may match, as [[retype]] does after it.
+   */
+  private final class Retyper extends ExportHook {
+    val cands = new Candidates
+    var rows, retyped = 0
+    private[this] val cast = asInstanceOfSym
+    private[this] val ctor = nme.CONSTRUCTOR
+    def enter(tree: AnyRef, row: Int): Unit = {
+      val t = tree.asInstanceOf[Tree]
+      rows += 1
+      val tp = t.tpe
+      if (tp ne null) { val r = elim(tp); if (r ne tp) { t.setType(r); retyped += 1 } }
+      t match {
+        case a: Apply => a.fun match {
+          case f: TypeApply => if (f.symbol eq cast) cands.add(row)
+          case f: Select => f.qualifier match {
+            case q: Apply => q.fun match {
+              case c: Select if (c.name eq ctor) && c.qualifier.isInstanceOf[New] => cands.add(row)
+              case _ =>
+            }
+            case _ =>
+          }
+          case _ =>
+        }
+        case _ =>
+      }
+    }
   }
 
   /** Rows of applications that a rewrite may match. */
@@ -371,7 +456,7 @@ trait FlatPostErasure { self: PostErasure =>
 
   /**
    * Sets each row's type to `elimErasedValueType` of it, in the type column and on its tree, over the rows of a fresh
-   * export. Returns the applications whose shape a rewrite may match.
+   * export. Returns the applications whose shape a rewrite may match. Used when the export did not retype ([[Retyper]]).
    */
   private def retype(b: FlatBuf): Candidates = {
     val cands = new Candidates
@@ -416,7 +501,7 @@ trait FlatPostErasure { self: PostErasure =>
   /** The last child of row `i`. */
   private def lastChild(b: FlatBuf, i: Int): Int = { val e = i + b.size(i); var c = i + 1; var l = c; while (c < e) { l = c; c += b.size(c) }; l }
 
-  /** At row `a`, `new B(v)`: the row of `v`, or -1. Returns the boxed type in `boxType`. */
+  /** At row `a`, not a reference row, `new B(v)`: the row of `v`, which may be one, or -1. Returns the boxed type in `boxType`. */
   private[this] var boxType: Type = null
   private def box(b: FlatBuf, a: Int): Int =
     if (b.tag(a) != APPLY || b.tag(a + 1) != SELECT || (b.aux(a + 1) ne nme.CONSTRUCTOR) || b.tag(a + 2) != NEW) -1
@@ -430,7 +515,7 @@ trait FlatPostErasure { self: PostErasure =>
 
   /**
    * Which rewrite of the tree phase matches the application at row `i`, whose children are as the tree phase leaves
-   * them: `CAST`, `UNBOX`, `COMPARE`, or 0.
+   * them: `CAST`, `UNBOX`, `COMPARE`, or 0. Only applications are rewritten, so only an operand may be a reference row.
    */
   private def matchAt(b: FlatBuf, i: Int): Int = {
     val end = i + b.size(i)
@@ -442,10 +527,10 @@ trait FlatPostErasure { self: PostErasure =>
       if (!noArgs || b.tag(sel) != SELECT || (b.sym(sel) ne asInstanceOfSym)) return 0
       val targ = sel + b.size(sel)
       if (targ + b.size(targ) != f + b.size(f)) return 0
-      val v = sel + 1
+      val v = b.deref(sel + 1)
       if (rowType(b, v) <:< rowType(b, targ)) CAST else 0
     } else if (b.tag(f) == SELECT) {
-      val q = f + 1
+      val q = b.deref(f + 1)
       if (noArgs) {
         // (new B(v)).unbox  ==>  v
         val s = b.sym(f).asInstanceOf[Symbol]
@@ -457,15 +542,15 @@ trait FlatPostErasure { self: PostErasure =>
         if (arg + b.size(arg) != end || !((op eq Object_==) || (op eq Object_!=))) return 0
         if (box(b, q) < 0) return 0
         val t1 = boxType
-        if (box(b, arg) < 0) return 0
+        if (box(b, b.deref(arg)) < 0) return 0
         if (isValueClass(t1) && t1 =:= boxType) COMPARE else 0
       }
     } else 0
   }
 
   /**
-   * The rewrites, at each application. A comparison of boxes, which the tree phase types with the typer, sends the
-   * member to the tree phase.
+   * The rewrites, at each application: in place by a reference row in a scan in place, else by detaching and copying.
+   * A comparison of boxes, which the tree phase types with the typer, sends the member to the tree phase.
    */
   private final class PostErasureMini(unit: CompilationUnit) extends MiniPhase {
     onLeave(APPLY)
@@ -477,14 +562,34 @@ trait FlatPostErasure { self: PostErasure =>
           case 0 =>
           case CAST =>
             // The receiver follows the TypeApply and the Select.
-            val s = o.detach(i); o.copySubtree(s, 3); count("cast of a subtype")
+            if (o.frozen) o.refer(driver.root(), i, i + 3)
+            else { val s = o.detach(i); o.copySubtree(s, 3) }
+            count("cast of a subtype")
           case UNBOX =>
-            val v = box(o, i + 2) - i
-            val s = o.detach(i); o.copySubtree(s, v); count("unbox of a box")
+            val v = box(o, o.deref(i + 2))
+            if (o.frozen) o.refer(driver.root(), i, v)
+            else { val s = o.detach(i); o.copySubtree(s, v - i) }
+            count("unbox of a box")
           case _ => throw new Unsupported("comparison of boxes")
         }
 
     private def count(kind: String): Unit = { rewrites += 1; peStats.kinds(kind) += 1 }
+
+    /**
+     * Member `k` of `m`, whose tree was `tree` and whose rows a scan in place may have partly rewritten, takes the tree
+     * phase: its result is exported at the end of the member's buffer, and the member's root refers to it.
+     */
+    def fallbackInPlace(m: Members, k: Int, tree: Tree, owner: Symbol, u: Unsupported): Unit = {
+      val b = m.buf(k); val s = m.start(k)
+      val tr = new PostErasureTransformer(unit)
+      val r = tr.atOwner(owner)(tr.transform(tree))
+      val at = b.n
+      flatTrees.exportTree(r, b)
+      if (b.tag(s) == REF) b.n1(s) = at else b.refer(s, s, at)
+      m.set(k, b, at)
+      peStats.fallbackMembers += 1; peStats.reasons("member: " + u.reason) += 1
+      rewrites += 1; peStats.kinds(u.reason) += 1
+    }
 
     /** Member `k` of `m`, owned by `owner`, takes the tree phase: its tree is transformed and exported into `store`. */
     def fallback(m: Members, k: Int, store: FlatBuf, owner: Symbol, u: Unsupported): Unit = {

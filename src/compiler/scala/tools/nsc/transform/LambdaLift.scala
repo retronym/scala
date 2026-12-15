@@ -367,7 +367,10 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
      */
     private[transform] var touchedRows: Array[Byte] = null
 
-    /** `freeVarTraverser` over rows: the cases of its `traverse`, with the owners `Traverser.atOwner` would set. */
+    /**
+     * `freeVarTraverser` over rows: the cases of its `traverse`, with the owners `Traverser.atOwner` would set. A
+     * reference row is visited as its target, and a statement's bits are recorded on the row of the node it stands for.
+     */
     private final class RowFreeVars(b: scala.tools.nsc.flat.FlatBuf) {
       import scala.tools.nsc.flat.Tags._
       private[this] val tags = b.tag
@@ -384,6 +387,8 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
       private[this] var depth = 0
 
       private def sym(i: Int): Symbol = syms(i).asInstanceOf[Symbol]
+      private def deref(i: Int): Int = if (refs) b.deref(i) else i
+      private[this] val refs = b.refs > 0
       private def lem: Symbol = { if (ownerLem eq null) ownerLem = logicallyEnclosingMember(owner); ownerLem }
 
       private def push(row: Int, shift: Int): Unit = {
@@ -424,7 +429,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
       private def stats(from: Int, to: Int, exprOwner: Symbol): Unit = {
         var c = from
         while (c < to) {
-          push(c, 0)
+          push(deref(c), 0)
           if (exprOwner ne owner) visitIn(exprOwner, c) else visit(c)
           depth -= 1
           c += sizes(c)
@@ -466,7 +471,8 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
           }
           val end = i + sizes(i)
           var rhs = i + 1; while (rhs + sizes(rhs) < end) rhs += sizes(rhs)
-          if (tags(rhs) == BLOCK && sizes(rhs) == 1 + sizes(rhs + 1) && !s.isConstructor) touch(FlatLambdaLift.TOUCHED)
+          val rd = deref(rhs)
+          if (tags(rd) == BLOCK && sizes(rd) == 1 + sizes(rd + 1) && !s.isConstructor) touch(FlatLambdaLift.TOUCHED)
           if (local) push(i, FlatLambdaLift.LOCAL_SHIFT)
           val savedOwner = owner; val savedLem = ownerLem
           owner = s; ownerLem = null
@@ -505,14 +511,16 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
           val end = i + sizes(i)
           var c = i + 1
           while (c + sizes(c) < end) {
-            tags(c) match {
+            val d = deref(c)
+            tags(d) match {
               case EMPTY => touch(FlatLambdaLift.TOUCHED)
-              case VALDEF => val s = sym(c); if (s.isLazy || s.isModuleVar) touch(FlatLambdaLift.TOUCHED)
+              case VALDEF => val s = sym(d); if (s.isLazy || s.isModuleVar) touch(FlatLambdaLift.TOUCHED)
               case _ =>
             }
             c += sizes(c)
           }
           children(i + 1, end)
+        case REF => visit(b.deref(i))
         case _ =>
           children(i + 1, i + sizes(i))
       }

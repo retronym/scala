@@ -15,8 +15,8 @@ package scala.tools.nsc.flat;
 /** One phase's part of a fused scan: hooks for the node kinds it declares. */
 public abstract class MiniPhase {
   /** Bit `t` set for each tag `t` whose rows the hook is called for; the driver passes over the other rows. */
-  private int enterMask, leaveMask, scanEnterMask = -1, scanLeaveMask = -1;
-  static { if (Tags.COUNT > 32) throw new AssertionError("tags do not fit an int mask"); }
+  private long enterMask, leaveMask, scanEnterMask = -1, scanLeaveMask = -1;
+  static { if (Tags.REF >= 64) throw new AssertionError("tags do not fit a long mask"); }
 
   protected final void onEnter(byte... tags) { enterMask |= mask(tags); }
   protected final void onLeave(byte... tags) { leaveMask |= mask(tags); }
@@ -26,12 +26,16 @@ public abstract class MiniPhase {
    */
   protected final void onScan(byte[] enters, byte[] leaves) { scanEnterMask = mask(enters); scanLeaveMask = mask(leaves); }
 
-  private static int mask(byte[] tags) { int m = 0; for (byte t : tags) m |= 1 << t; return m; }
+  private static long mask(byte[] tags) {
+    long m = 0;
+    for (byte t : tags) { if (t < 0 || t >= Tags.COUNT) throw new IllegalArgumentException("not a node kind: " + t); m |= 1L << t; }
+    return m;
+  }
 
-  public final int enterMask() { return enterMask; }
-  public final int leaveMask() { return leaveMask; }
-  public final int scanEnterMask() { return scanEnterMask == -1 ? enterMask : scanEnterMask; }
-  public final int scanLeaveMask() { return scanLeaveMask == -1 ? leaveMask : scanLeaveMask; }
+  public final long enterMask() { return enterMask; }
+  public final long leaveMask() { return leaveMask; }
+  public final long scanEnterMask() { return scanEnterMask == -1 ? enterMask : scanEnterMask; }
+  public final long scanLeaveMask() { return scanLeaveMask == -1 ? leaveMask : scanLeaveMask; }
 
   /**
    * Called before each member's scan, and again before the member is redone after a hook rewrote a node in it. State
@@ -39,7 +43,10 @@ public abstract class MiniPhase {
    */
   public void startMember() {}
 
-  /** Called before row `i` of the input and its children are copied to the output. */
+  /**
+   * Called before row `i` of the input and its children are copied to the output. Row `i` is never a reference row:
+   * the driver calls the hooks on its target. A child read by offset may be one; `in.deref(c)` is the node it stands for.
+   */
   public void enter(FlatBuf in, int i) {}
 
   /**

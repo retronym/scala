@@ -216,7 +216,7 @@ trait FlatFields { self: Fields =>
       try (form.store, window.exportToStore(form, t))
       catch { case _: Unsupported => fStats.opaque += 1; (form.store, form.store.leaf(OPAQUE, null, null, null, t)) }
 
-    private[this] final val ScanMask = (1 << CLASSDEF) | (1 << VALDEF) | (1 << DEFDEF)
+    private[this] final val ScanMask = (1L << CLASSDEF) | (1L << VALDEF) | (1L << DEFDEF)
 
     /**
      * Whether the tree phase could change the member `stat` at row `s` of `b`, a statement of `clazz`: an accessor

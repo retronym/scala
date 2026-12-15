@@ -160,7 +160,7 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
 
   private[this] var ends = new Array[Int](16)
   private[this] var syms = new Array[AnyRef](16)
-  private[this] final val ScanMask = (1 << DEFDEF) | (1 << APPLY)
+  private[this] final val ScanMask = (1L << DEFDEF) | (1L << APPLY)
 
   /**
    * Whether the tree transformer could change the member in rows `[from, to)`: it holds a call to an enclosing method,
