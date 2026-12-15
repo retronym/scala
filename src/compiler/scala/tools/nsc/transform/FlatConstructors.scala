@@ -49,7 +49,7 @@ trait FlatConstructors { self: Constructors =>
   private[this] var releaseFence: Tree = null
 
   /** By class, during a run of the phase: whether it is a subclass of `DelayedInit`. */
-  private[this] val delayedInitMemo = new java.util.IdentityHashMap[Symbol, java.lang.Boolean]
+  private[this] val delayedInitKnown, delayedInitValue = new java.util.BitSet
 
   /**
    * `c isSubClass DelayedInitClass`, from the parents of `c` and its base classes. `isSubClass` reads the base type
@@ -57,13 +57,14 @@ trait FlatConstructors { self: Constructors =>
    */
   private def isDelayedInitSubclass(c: Symbol): Boolean =
     (c eq DelayedInitClass) || {
-      val known = delayedInitMemo.get(c)
-      if (known ne null) known.booleanValue
+      val id = c.id
+      if (delayedInitKnown.get(id)) delayedInitValue.get(id)
       else {
         var r = false
         var ps = c.info.parents
         while (!r && !ps.isEmpty) { r = isDelayedInitSubclass(ps.head.typeSymbol); ps = ps.tail }
-        delayedInitMemo.put(c, java.lang.Boolean.valueOf(r))
+        delayedInitKnown.set(id)
+        if (r) delayedInitValue.set(id)
         r
       }
     }
@@ -78,10 +79,10 @@ trait FlatConstructors { self: Constructors =>
     override def run(): Unit = {
       ctorStats.reset()
       releaseFence = new TypeAssigner {}.typed(gen.mkMethodCall(RuntimeStaticsModule, nme.releaseFence, Nil), WildcardType)
-      delayedInitMemo.clear()
+      delayedInitKnown.clear(); delayedInitValue.clear()
       super.run()
       releaseFence = null
-      delayedInitMemo.clear()
+      delayedInitKnown.clear(); delayedInitValue.clear()
       import ctorStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
@@ -328,48 +329,6 @@ trait FlatConstructors { self: Constructors =>
       copier.PackageDef(pd, pd.pid, stats.result())
     }
   }
-
-  /** The flat constructors of the class at row `ci` of `cb`. */
-  /**
-   * `intoConstructor`'s rewrite of references to parameter accessors into references to the constructor's parameters,
-   * over the rows that move into the constructor.
-   */
-  private final class ParamRefs extends MiniPhase {
-    var clazz: ClassEdit = null
-    onEnter(APPLY, SELECT)
-    onLeave(APPLY, SELECT)
-    // For each open APPLY or SELECT, from `enter`, the parameter that replaces it, or null.
-    private[this] var applies, selects = new Array[Symbol](16)
-    private[this] var na, ns = 0
-    // The row of the input whose SELECT is the function of an APPLY that is replaced whole.
-    private[this] var funOfReplaced = -1
-
-    override def startMember(): Unit = { na = 0; ns = 0; funOfReplaced = -1 }
-
-    override def enter(in: FlatBuf, i: Int): Unit = {
-      val p = if (in.tag(i) == SELECT && i == funOfReplaced) NoSymbol else clazz.rewrittenParam(in, i)
-      val r = if (p eq NoSymbol) null else p
-      if (in.tag(i) == APPLY) {
-        if (r ne null) funOfReplaced = i + 1
-        if (na == applies.length) applies = java.util.Arrays.copyOf(applies, na * 2)
-        applies(na) = r; na += 1
-      } else {
-        if (ns == selects.length) selects = java.util.Arrays.copyOf(selects, ns * 2)
-        selects(ns) = r; ns += 1
-      }
-    }
-
-    override def leave(out: FlatBuf, i: Int): Unit = {
-      val p = if (out.tag(i) == APPLY) { na -= 1; applies(na) } else { ns -= 1; selects(ns) }
-      if (p ne null) {
-        val pos = out.orig(i).asInstanceOf[Tree].pos
-        out.detach(i)
-        out.leaf(IDENT, p, p.tpeHK, p.name, pos)
-      }
-    }
-  }
-  private[this] lazy val paramRefs = new ParamRefs
-  private[this] lazy val paramDriver = new Driver(paramRefs)
 
   private final class ClassEdit(pass: UnitPass, cb: FlatBuf, ci: Int) {
     val clazz: Symbol = cb.sym(ci).asInstanceOf[Symbol]
@@ -634,8 +593,16 @@ trait FlatConstructors { self: Constructors =>
           j += 1
         }
       }
-      constrParamFor(params, acc)
+      var j = 0
+      while (j < nSlowParams) { if (slowAccs(j) eq acc) return slowParams(j); j += 1 }
+      val p = constrParamFor(params, acc)
+      if (nSlowParams == slowAccs.length) { slowAccs = java.util.Arrays.copyOf(slowAccs, nSlowParams * 2); slowParams = java.util.Arrays.copyOf(slowParams, nSlowParams * 2) }
+      slowAccs(nSlowParams) = acc; slowParams(nSlowParams) = p; nSlowParams += 1
+      p
     }
+    // The accessors with a `$` in their name, which `constrParamFor` matched, and their parameters.
+    private[this] var slowAccs, slowParams = new Array[Symbol](2)
+    private[this] var nSlowParams = 0
     private[this] lazy val paramArray: Array[Symbol] = params.toArray
     /** The names `constrParamNamed` compares, decoded, of the primary constructor's parameters. */
     private[this] lazy val paramKeys: Array[Name] = paramArray.map { p => val pn = p.name; if (pn.isTermName && !pn.containsChar('$')) pn else pn.decodedName }
@@ -879,12 +846,45 @@ trait FlatConstructors { self: Constructors =>
     private def intoConstructor(b: FlatBuf, i: Int, k: Int): Unit =
       if (isTrait || !needsRewrite(k)) store.copySubtree(b, i)
       else {
-        paramRefs.clazz = this
-        paramRefs.startMember()
-        val edits = store.edits
-        paramDriver.run(b, i, i + b.size(i), store)
-        ctorStats.rewrites += store.edits - edits
+        // The rewritten references, in row order. A replaced tree contains no other: it is `this.f` or `this.f()`.
+        nSites = 0
+        val e = i + b.size(i)
+        var c = i
+        while (c < e) {
+          val p = rewrittenParam(b, c)
+          if (p ne NoSymbol) {
+            if (nSites == sites.length) { sites = java.util.Arrays.copyOf(sites, nSites * 2); siteParams = java.util.Arrays.copyOf(siteParams, nSites * 2) }
+            sites(nSites) = c; siteParams(nSites) = p; nSites += 1
+            c += b.size(c)
+          } else c += 1
+        }
+        nextSite = 0
+        copyRewriting(b, i)
+        ctorStats.rewrites += nSites
       }
+
+    private[this] var sites = new Array[Int](8)
+    private[this] var siteParams = new Array[Symbol](8)
+    private[this] var nSites, nextSite = 0
+
+    /**
+     * Appends the subtree at row `c` of `b` with the references in `sites` replaced by their parameters. Subtrees
+     * without one are copied as blocks; the rows above a replacement are marked changed.
+     */
+    private def copyRewriting(b: FlatBuf, c: Int): Unit = {
+      val end = c + b.size(c)
+      if (nextSite == nSites || sites(nextSite) >= end) store.copySubtree(b, c)
+      else if (sites(nextSite) == c) {
+        val p = siteParams(nextSite); nextSite += 1
+        store.leaf(IDENT, p, p.tpeHK, p.name, b.orig(c).asInstanceOf[Tree].pos)
+      } else {
+        val o = store.row(b, c)
+        store.flags(o) = (store.flags(o) | FlatBuf.DIRTY).toByte
+        var ch = c + 1
+        while (ch < end) { copyRewriting(b, ch); ch += b.size(ch) }
+        store.size(o) = store.n - o
+      }
+    }
 
     // A new tree's position is on its root row only: the importer gives the children theirs, as `atPos` does for a
     // tree that `typedPos` types.
