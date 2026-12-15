@@ -61,6 +61,7 @@ trait FlatMixin { self: Mixin =>
         s"export ${ms(exportNs)}, member stage ${ms(memberStageNs)}, definitions built ${ms(buildNs)}, table edits and chunk export ${ms(editNs)}, import ${ms(importNs)}, tree mixin of fallback units ${ms(fallbackNs)}" +
         (if (window.checkOn) s"; tree mixin of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      locally { import mixinStats._; lines += s"mixin member stage: $genericClones forwarders from generic traits ($erasedInfos interface infos erased), $unshadowed unshadowed, $fullChecks full checks, $competingSkipped competing checks skipped" }
       window.log(lines.toList)
     }
   }

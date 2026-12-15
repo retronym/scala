@@ -68,6 +68,15 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
    */
   private val treatedClassInfos = perRunCaches.newMap[Symbol, Type]() withDefaultValue NoType
 
+  /** Per member of a generic trait: its info entering erasure, erased as the interface method's. */
+  private val erasedInterfaceInfos = perRunCaches.newMap[Symbol, Type]()
+
+  /** Measurement only: `scalac.mixin.old` selects the member stage without its shortcuts, for comparisons in one JVM. */
+  private[this] val oldMemberStage = java.lang.Boolean.getBoolean("scalac.mixin.old")
+  private[transform] object mixinStats {
+    var genericClones, erasedInfos, unshadowed, fullChecks, competingSkipped = 0
+  }
+
 
 // --------- helper functions -----------------------------------------------
 
@@ -183,7 +192,10 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       if (mixinClass.typeParams.isEmpty) mixinMember cloneSymbol clazz
       else {
         val erasureMap = erasure.erasure(mixinMember)
-        val erasedInterfaceInfo: Type = erasureMap(mixinMember.info)
+        mixinStats.genericClones += 1
+        val erasedInterfaceInfo: Type =
+          if (oldMemberStage) erasureMap(mixinMember.info)
+          else erasedInterfaceInfos.getOrElseUpdate(mixinMember, { mixinStats.erasedInfos += 1; erasureMap(mixinMember.info) })
         val specificForwardInfo       = (clazz.thisType baseType mixinClass) memberInfo mixinMember
         val forwarderInfo =
           if (erasureMap(specificForwardInfo) =:= erasedInterfaceInfo)
@@ -278,8 +290,20 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
     def mixinTraitForwarders(mixinClass: Symbol): Unit = {
       def isMemberOfClass(member: Symbol): Boolean =
         clazz.info.findMember(member.name, 0, 0L, stableOnly = false).alternatives.contains(member)
+      // The base classes of `clazz` before `mixinClass`, `clazz` first.
+      var before: List[Symbol] = null
+      // A concrete member that no class in `before` declares a member of the same name for is not overridden in `clazz`
+      // and is a member of it: the two tests below without matching any types.
+      def unshadowed(member: Symbol): Boolean = !oldMemberStage && !member.isDeferred && {
+        if (before eq null) before = clazz.baseClasses.takeWhile(_ ne mixinClass)
+        val name = member.name
+        var bcs = before
+        while (!bcs.isEmpty && (bcs.head.info.decls.lookupEntry(name) eq null)) bcs = bcs.tail
+        bcs.isEmpty
+      }
       for (member <- mixinClass.info.decls)
-        if (isImplementedStatically(member) && member.overridingSymbol(clazz) == NoSymbol && isMemberOfClass(member)) {
+        if (isImplementedStatically(member) &&
+            (unshadowed(member) && { mixinStats.unshadowed += 1; true } || { mixinStats.fullChecks += 1; member.overridingSymbol(clazz) == NoSymbol && isMemberOfClass(member) })) {
           def genForwarder(required: Boolean): Unit = {
             val owner = member.owner
             val isJavaInterface = owner.isJavaDefined && owner.isInterface
@@ -338,7 +362,13 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
             (member.name == nme.readResolve || member.name == nme.writeReplace) && member.info.paramss == ListOfNil
           }
 
-          if (existsCompetingMethod(clazz.baseClasses) || generateJUnitForwarder || generateSerializationForwarder)
+          // Whether the forwarder is required only decides whether its absence is an error, for a Java interface
+          // that `clazz` does not extend directly.
+          if (!oldMemberStage && settings.mixinForwarderChoices.isTruthy && !(member.owner.isJavaDefined && member.owner.isInterface)) {
+            mixinStats.competingSkipped += 1
+            genForwarder(required = false)
+          }
+          else if (existsCompetingMethod(clazz.baseClasses) || generateJUnitForwarder || generateSerializationForwarder)
             genForwarder(required = true)
           else if (settings.mixinForwarderChoices.isTruthy)
             genForwarder(required = false)
