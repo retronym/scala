@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 import scala.reflect.internal.settings.MutableSettings
 import scala.reflect.internal.{TreeGen => InternalTreeGen}
 import scala.reflect.io.AbstractFile
+import scala.util.control.NonFatal
 
 /** Flags that are constant per universe.
  *
@@ -468,19 +469,18 @@ abstract class SymbolTable extends macros.Universe
       cache
     }
 
+    // Held strongly: nothing else refers to them, and they are dropped once closed.
+    private[this] var closeables = List[AutoCloseable]()
+
+    /** Closes the resource at the conclusion of this Run. */
+    final def recordCloseable(closeable: AutoCloseable): Unit = closeables ::= closeable
+
     /** Closes the provided classloader at the conclusion of this Run */
     final def recordClassloader(loader: ClassLoader): loader.type = {
-      def attemptClose(loader: ClassLoader): Unit = {
-        loader match {
-          case u: URLClassLoader => debuglog("Closing classloader " + u); u.close()
-          case _ =>
-        }
+      loader match {
+        case u: URLClassLoader => recordCloseable(u)
+        case _ =>
       }
-      caches ::= new WeakReference((new Clearable {
-        def clear(): Unit = {
-          attemptClose(loader)
-        }
-      }))
       loader
     }
 
@@ -504,6 +504,13 @@ abstract class SymbolTable extends macros.Universe
 
       javaCaches foreach (_.clear())
       javaCaches = javaCaches.filter(_.isValid)
+
+      val toClose = closeables
+      closeables = Nil
+      toClose.foreach { c =>
+        debuglog("Closing " + c)
+        try c.close() catch { case NonFatal(_) => }
+      }
     }
 
     def newWeakMap[K, V]()        = recordCache(mutable.WeakHashMap.empty[K, V])
