@@ -107,6 +107,18 @@ trait FlatCleanUp { self: CleanUp =>
     }
   }
 
+  /** Measurement only: the flat phase's parts without its timers, fallback or check, for `FlatCleanUpBenchmark` in test/benchmarks. Make and use at the cleanup phase. */
+  private[nsc] final class FlatBench {
+    private[this] val mini = new CleanUpMini
+    val driver: Driver = new Driver(mini)
+    def exportTree(tree: Tree, b: FlatBuf): Unit = flatTrees.exportTree(tree, b)
+    def importTree(b: FlatBuf, i: Int): Tree = flatTrees.importTree(b, i)
+    def diff(a: Tree, b: Tree): String = flatTrees.diff(a, b)
+    def setUnit(unit: CompilationUnit): Unit = mini.unit = unit
+    def newTreeCleanup(unit: CompilationUnit): AstTransformer = newTransformer(unit)
+  }
+  private[nsc] def newFlatBench(): FlatBench = new FlatBench
+
   private final class CleanUpMini extends MiniPhase {
     var unit: CompilationUnit = null
     onEnter(APPLY)

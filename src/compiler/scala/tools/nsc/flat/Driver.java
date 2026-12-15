@@ -56,6 +56,20 @@ public final class Driver {
     return redoneMembers != before;
   }
 
+  private boolean inPlaceOnly;
+  private int wouldRedo;
+
+  /**
+   * Measurement only: as {@link #scanUnit}, but a member in which a hook replaces a node is left as it is, so neither
+   * `in` nor its member tables change. Returns the number of members that `scanUnit` would redo.
+   */
+  public int scanUnitInPlace(FlatBuf in, int root) {
+    inPlaceOnly = true; wouldRedo = 0;
+    try { scanUnit(in, root, null); }
+    finally { inPlaceOnly = false; }
+    return wouldRedo;
+  }
+
   private void structural(FlatBuf b, int i) {
     hooksInPlace(b, i, true);
     if (b.tag[i] == PACKAGEDEF && b.aux[i] instanceof Members) {
@@ -92,6 +106,7 @@ public final class Driver {
     for (MiniPhase p : phases) p.startMember();
     try { scan(b, s, e); return k; }
     catch (RuntimeException ex) { if (ex != FlatBuf.NEEDS_COPY) throw ex; }
+    if (inPlaceOnly) { wouldRedo++; return k; }
 
     long t0 = System.nanoTime();
     FlatBuf out = scratch;
