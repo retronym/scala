@@ -433,6 +433,32 @@ final class FlatCorpus(sourcesFile: String, classpath: String, stopAt: String = 
   }
 }
 
+/**
+ * Export against the reference exporter and a no-op tree walk, interleaved op by op so that a busy machine's drift
+ * falls on all three alike: `bench/Jmh/runMain scala.tools.nsc.transform.FlatExportAB <sources> <classpath> [rounds]`.
+ * Reports each op's median and the median per round of its ratio to the tree walk.
+ */
+object FlatExportAB {
+  def main(args: Array[String]): Unit = {
+    val c = new FlatCorpus(args(0), args(1))
+    val rounds = if (args.length > 2) args(2).toInt else 300
+    val ops = Vector[(String, () => Any)]("export" -> (() => c.exportAll()), "exportRef" -> (() => c.exportAllRef()), "treeWalkNoop" -> (() => c.treeWalk()))
+    def time(op: () => Any): Long = { val t0 = System.nanoTime; op(); System.nanoTime - t0 }
+    val warm = System.nanoTime + 20000000000L
+    while (System.nanoTime < warm) ops.foreach(o => time(o._2))
+    val rnd = new scala.util.Random(1)
+    val ts = Array.ofDim[Long](ops.length, rounds)
+    for (r <- 0 until rounds; k <- rnd.shuffle(ops.indices.toList)) ts(k)(r) = time(ops(k)._2)
+    def median(xs: Seq[Double]) = { val s = xs.sorted; s(s.length / 2) }
+    val walk = ops.indexWhere(_._1 == "treeWalkNoop")
+    for (k <- ops.indices) {
+      val ms = median(ts(k).toSeq.map(_ / 1e6))
+      val ratio = median((0 until rounds).map(r => ts(k)(r).toDouble / ts(walk)(r)))
+      println(f"[flatexport] ${ops(k)._1}%-14s median $ms%6.2f ms  ${ms * 1e6 / c.rows}%5.2f ns/row  ratio to treeWalkNoop $ratio%.3f")
+    }
+  }
+}
+
 /** Where the rows are at the start of each flat phase: `bench/Jmh/runMain scala.tools.nsc.transform.FlatCensus <sources> <classpath> [phase...]`. */
 object FlatCensus {
   def main(args: Array[String]): Unit = {
