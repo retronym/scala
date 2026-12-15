@@ -64,16 +64,22 @@ trait FlatCleanUp { self: CleanUp =>
   private lazy val conversions = perRunCaches.newMap[(Symbol, Name), Apply]()
   private lazy val classOfs = perRunCaches.newMap[Symbol, Tree]()
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       if (flatCleanupOn) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       flatStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       if (flatCleanupOn) { mini = new CleanUpMini; driver = new Driver(mini); driver.fallback = memberFallback }
-      super.run()
+      classified = null; par.units = 0; par.clean = 0; par.ns = 0
+      if (flatCleanupOn && window.flatThreads > 0) classifyInParallel(window.flatThreads)
+    }
+    def end(): Unit = {
       import flatStats._
+      val parLine = if (classified eq null) Nil else List(f"flat threads: cleanup classified ${par.units} units on ${window.flatThreads} threads in ${par.ns / 1e6}%.2f ms; ${par.clean} members clean, ${driver.skippedMembers} scans skipped")
+      classified = null
       mini = null; driver = null
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = new mutable.ListBuffer[String]
@@ -85,7 +91,53 @@ trait FlatCleanUp { self: CleanUp =>
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       memberReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  member fallback: $n x $r" }
       if (window.on && window.isLast(phaseName)) lines += window.report()
+      lines ++= parLine
       window.log(lines.toList)
+    }
+  }
+
+  /** Per unit with a kept form, the members its parallel classification found clean (`-Yflat-threads`), or null. */
+  private[this] var classified: java.util.IdentityHashMap[CompilationUnit, java.util.IdentityHashMap[FlatBuf, java.util.BitSet]] = null
+  private object par { var units, clean = 0; var ns = 0L }
+
+  /**
+   * Classifies the members of every unit with a kept form on `n` threads, each with its own mini-phase and driver made
+   * here, before the phase's first unit; the scan of the phase then skips the members found clean. A unit whose
+   * classification throws is scanned whole.
+   */
+  private def classifyInParallel(n: Int): Unit = {
+    val units = currentRun.units.toArray
+    val forms = units.map(window.kept)
+    val idx = units.indices.filter(i => (forms(i) ne null) && !units(i).isJava).toArray
+    // The definitions the hooks read, and the info of `List` at this phase, forced here rather than on a worker.
+    locally {
+      val rd = currentRun.runDefinitions
+      rd.isSeqApply(Ident(nme.EMPTY)); rd.isNil(NoSymbol); rd.isBox(NoSymbol)
+      rd.PreDef_primitives2Primitives; rd.primitiveWrapArrayMethod; rd.wrapVarargsRefArrayMethod; rd.genericWrapVarargsRefArrayMethod
+      SeqModuleAlias; NilModuleAlias; ListModuleAlias; Collection_SeqModule; ScalaPackageObject
+    }
+    val workers = new java.util.concurrent.ArrayBlockingQueue[(CleanUpMini, Driver)](n)
+    for (_ <- 0 until n) { val m = new CleanUpMini; m.classifyOnly = true; workers.add((m, new Driver(m))) }
+    val t0 = System.nanoTime
+    val results = window.inParallel(idx.length, i => forms(idx(i)).buf.n.toLong) { i =>
+      val (m, d) = workers.take()
+      val clean = new java.util.IdentityHashMap[FlatBuf, java.util.BitSet]
+      try {
+        m.startUnit(units(idx(i)))
+        d.classifyUnit(forms(idx(i)).buf, 0, clean)
+      } catch {
+        case e: VirtualMachineError => throw e
+        case _: Throwable => clean.clear()
+      } finally workers.put((m, d))
+      clean
+    }
+    par.ns = System.nanoTime - t0
+    classified = new java.util.IdentityHashMap
+    var i = 0
+    while (i < idx.length) {
+      classified.put(units(idx(i)), results(i)); par.units += 1
+      results(i).values.forEach(bs => par.clean += bs.cardinality)
+      i += 1
     }
   }
 
@@ -117,7 +169,8 @@ trait FlatCleanUp { self: CleanUp =>
       mini.startUnit(unit)
       val redoNs0 = driver.redoNs; val redoneRows0 = driver.redoneRows; val redone0 = driver.redoneMembers; val edits0 = driver.edits
       val fallbackNs0 = memberFallbackNs
-      val changed = driver.scanUnit(in, 0, store)
+      driver.skipClean = if (classified ne null) classified.get(unit) else null
+      val changed = try driver.scanUnit(in, 0, store) finally driver.skipClean = null
       val t2 = System.nanoTime
       val redoNs = driver.redoNs - redoNs0
       scanNs += (t2 - t1) - redoNs - (memberFallbackNs - fallbackNs0); copyNs += redoNs
@@ -263,6 +316,13 @@ trait FlatCleanUp { self: CleanUp =>
 
   private final class CleanUpMini extends MiniPhase {
     var unit: CompilationUnit = null
+    /**
+     * Classification only (`-Yflat-threads`): the scan in place decides which members need a copy, on another thread,
+     * so a hook neither types a stamp nor records an entry point, and a rewrite is reported before its body runs.
+     */
+    var classifyOnly = false
+    private def classifyGuard(): Unit = if (classifyOnly) throw FlatBuf.NEEDS_COPY
+    private def guarded(cond: => Boolean): Boolean = { classifyGuard(); cond }
     onEnter(APPLY, MATCH, CLASSDEF, TEMPLATE)
     onLeave(APPLY, CLASSDEF, APPLYDYNAMIC, LITERAL, MATCH)
     // A scan in place checks an Apply on entry (`scanApply`), so that it takes no entry on the stack of open nodes.
@@ -577,7 +637,7 @@ trait FlatCleanUp { self: CleanUp =>
           if (mark >= 0) { listLimit += mark; consList(o, n) } else if (mayRewrite(o, i)) leaveApply(o, n)
         case CLASSDEF =>
           classDepth -= 1
-          if (genBCode.codeGen.CodeGenImpl.isJavaEntryPoint(sym(n), unit, mainClass)) entryPoints += sym(n)
+          if (!classifyOnly && genBCode.codeGen.CodeGenImpl.isJavaEntryPoint(sym(n), unit, mainClass)) entryPoints += sym(n)
         case APPLYDYNAMIC =>
           if (sym(n).owner.isRefinementClass) throw new Unsupported("reflective call")
         case LITERAL =>
@@ -592,12 +652,14 @@ trait FlatCleanUp { self: CleanUp =>
     private def leaveApply(o: FlatBuf, tree0: Node)(implicit b: FlatBuf): Unit = tree0 match {
       // scala.Nil  ~>  a direct reference to the Nil module
       case FApply(sel @ FSelect(qual), Args0()) if (sel.name eq nme.Nil) && (qual.symbol eq ScalaPackageObject) =>
+        classifyGuard()
         val pos = tree(tree0).pos
         o.detach(tree0.i)
         o.leaf(FRESH, NilModule, null, nilRef, pos)
 
       // Drop the TypeApply that erasure left around `synchronized`
       case FApply(FTypeApply(sync, _), args) if sync.symbol eq Object_synchronized =>
+        classifyGuard()
         val base = tree0.i; val as = args.start - base; val ae = args.end - base; val f = sync.i - base
         val s = o.detach(base)
         o.reopen(s, 0); o.copySubtree(s, f); o.copy(s, as, ae); o.close()
@@ -606,8 +668,10 @@ trait FlatCleanUp { self: CleanUp =>
       case FApply(appMeth @ FSelect(q), Args2(elem0, FApply(wrap, Args1(rest @ FArrayValue(elemtpt, elems)))))
       if (sym(appMeth).owner eq arrayModuleClass) && {
         val tp = elemtpt.tpe.asInstanceOf[Type]
-        (sym(wrap) eq wrapVarargsArrayMethod(tp)) && (sym(appMeth) eq ArrayModule_apply(tp)) && treeInfo.isQualifierSafeToElide(tree(q))
+        // A member lookup (`wrapVarargsArrayMethod`) and an array type (`ArrayModule_apply`): not on another thread.
+        guarded(sym(wrap) eq wrapVarargsArrayMethod(tp)) && (sym(appMeth) eq ArrayModule_apply(tp)) && treeInfo.isQualifierSafeToElide(tree(q))
       } =>
+        classifyGuard()
         val base = tree0.i; val r = rest.i - base; val e0 = elem0.i - base; val es = elems.start - base; val ee = elems.end - base
         val s = o.detach(base)
         o.reopen(s, r); o.copySubtree(s, r + 1); o.copySubtree(s, e0); o.copy(s, es, ee); o.close()
@@ -615,6 +679,7 @@ trait FlatCleanUp { self: CleanUp =>
       // Seq()  ~>  Nil
       // The tree cleanup positions an enclosing rewrite before this one, so the Nil keeps no position of its own.
       case FApply(fun @ FSelect(_), Args1(nil)) if rd.isNil(sym(nil)) && rd.isSeqApply(tree(fun)) =>
+        classifyGuard()
         val pos = origTree(tree0).pos
         o.detach(tree0.i)
         o.leaf(FRESH, NilModule, null, nilRef, new TransientPos(pos))
@@ -626,6 +691,7 @@ trait FlatCleanUp { self: CleanUp =>
           case FArrayValue(elemtpt, _) => val ts = elemtpt.tpe.asInstanceOf[Type].typeSymbol; !ts.isBottomClass && !ts.isPrimitiveValueClass
           case _ => false
         }) =>
+        classifyGuard()
         val materialized = origTree(evidence).attachments.get[analyzer.MacroExpansionAttachment] match {
           case Some(att) => att.expandee.symbol.name == nme.materializeClassTag && origTree(tree0).isInstanceOf[ApplyToImplicitArgs]
           case _ => false
@@ -639,6 +705,7 @@ trait FlatCleanUp { self: CleanUp =>
       case FApply(appMeth @ FSelect(q), Args2(FApply(wrap, Args1(arg)), _))
       if (sym(appMeth) eq genericArrayApply) && treeInfo.isQualifierSafeToElide(tree(q)) &&
         rd.primitiveWrapArrayMethod.contains(sym(wrap)) && stripCast(arg).tag == ARRAYVALUE =>
+        classifyGuard()
         val av = stripCast(arg); val elemtpt = av.first
         val tp = origTree(elemtpt).tpe; val pos = origTree(elemtpt).pos
         val base = tree0.i; val es = new Rest(av.i).start - base; val ee = av.end - base
@@ -649,8 +716,9 @@ trait FlatCleanUp { self: CleanUp =>
       case FApply(appMeth @ FSelect(q), Args2(elem, nil))
       if (sym(nil) eq NilModule) && (sym(appMeth).owner eq arrayModuleClass) && (nil.tag == IDENT || nil.tag == SELECT) && {
         val tp = origTree(elem).tpe
-        (sym(appMeth) eq ArrayModule_apply(tp.widen)) && treeInfo.isExprSafeToInline(tree(nil)) && treeInfo.isQualifierSafeToElide(tree(q))
+        guarded(sym(appMeth) eq ArrayModule_apply(tp.widen)) && treeInfo.isExprSafeToInline(tree(nil)) && treeInfo.isQualifierSafeToElide(tree(q))
       } =>
+        classifyGuard()
         val tp = origTree(elem).tpe; val pos = origTree(elem).pos
         val e = elem.i - tree0.i
         val s = o.detach(tree0.i)
@@ -660,6 +728,7 @@ trait FlatCleanUp { self: CleanUp =>
       case FApply(sel @ FSelect(FApply(boxing @ FSelect(qual), Args1(arg))), Args0())
       if rd.PreDef_primitives2Primitives.contains(sym(boxing)) && allPrimitiveMethodsToRewrite.contains(sel.name.asInstanceOf[Name]) &&
         treeInfo.isExprSafeToInline(tree(qual)) =>
+        classifyGuard()
         val name = sel.name.asInstanceOf[Name]
         if (doubleAndFloatRedirectMethods.contains(name)) {
           val cls = if (sym(boxing) eq rd.Predef_double2Double) BoxedDoubleClass else BoxedFloatClass
@@ -679,6 +748,7 @@ trait FlatCleanUp { self: CleanUp =>
       // scala.Int.box(x).hashCode()  ~>  java.lang.Integer.hashCode(x)
       case FApply(sel @ FSelect(FApply(box @ FSelect(boxer), Args1(arg))), Args0())
       if objectMethods.contains(sel.name.asInstanceOf[Name]) && rd.isBox(sym(box)) && treeInfo.isExprSafeToInline(tree(boxer)) =>
+        classifyGuard()
         val target = boxedClass(sym(boxer).companion)
         staticCall(o, tree0, arg, target.companionModule.info.decl(sel.name.asInstanceOf[Name]))
 
@@ -686,6 +756,7 @@ trait FlatCleanUp { self: CleanUp =>
       case FApply(fun @ FSelect(qual), Args1(arg))
       if (sym(fun) eq symbolApply) && arg.tag == LITERAL && arg.name.asInstanceOf[Constant].value.isInstanceOf[String] &&
         !currentClass.isTrait && treeInfo.isQualifierSafeToElide(tree(qual)) =>
+        classifyGuard()
         val funPos = origTree(fun).pos; val orig = origTree(tree0)
         val a = arg.i - tree0.i
         val s = o.detach(tree0.i)
@@ -710,6 +781,7 @@ trait FlatCleanUp { self: CleanUp =>
 
     /** `classOf[Int]`  ~>  `java.lang.Integer.TYPE` */
     private def classOfPrimitive(o: FlatBuf, i: Int, cls: Symbol): Unit = {
+      classifyGuard()
       val stamp = classOfs.getOrElseUpdate(cls, typer.typed(
         if (cls == UnitClass) gen.mkAttributedRef(BoxedUnit_TYPE) else Select(gen.mkAttributedRef(boxedModule(cls)), nme.TYPE_)))
       val pos = origTree(new Node(i))(o).pos

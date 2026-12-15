@@ -15,7 +15,7 @@ package transform
 
 import scala.annotation.switch
 import scala.collection.mutable
-import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, PosAttachment, UnitForm, Unsupported}
+import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, FusedPhase, Members, MiniPhase, PosAttachment, UnitForm, Unsupported}
 import scala.tools.nsc.flat.Tags._
 import symtab.Flags._
 
@@ -87,17 +87,23 @@ trait FlatDelambdafy { self: Delambdafy =>
     }
   }
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       flatApply(unit, this)
       dlStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       dlStats.reset()
       sams.clear()
-      super.run()
+      prepared = null; par.units = 0; par.ns = 0; par.mainThread = 0
+      if (window.flatThreads > 0) prescanInParallel(window.flatThreads)
+    }
+    def end(): Unit = {
       sams.clear()
+      val parLine = if (prepared eq null) Nil else List(f"flat threads: delambdafy pre-scanned ${par.units} units on ${window.flatThreads} threads in ${par.ns / 1e6}%.2f ms; ${par.mainThread} left to the phase (an outer argument without a tree)")
+      prepared = null
       import dlStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = new mutable.ListBuffer[String]
@@ -110,7 +116,45 @@ trait FlatDelambdafy { self: Delambdafy =>
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       lines += (s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows ($bridgedRowLambdas with a boxing bridge built by scalac)" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
       if (window.on && window.isLast(phaseName)) lines += window.report()
+      lines ++= parLine
       window.log(lines.toList)
+    }
+  }
+
+  /** Per unit with a kept form, its pass with the pre-scan made (`-Yflat-threads`); null when not pre-scanned in parallel. */
+  private[this] var prepared: java.util.IdentityHashMap[CompilationUnit, UnitPass] = null
+  private object par { var units, mainThread = 0; var ns = 0L }
+
+  /**
+   * Makes the pass of every unit with a kept form here and runs its pre-scan on `n` threads, before the phase's first
+   * unit. The pre-scan reads rows and symbols and writes only its pass; one that would import a row (an outer argument
+   * without a tree) is left to the phase, as is one that throws.
+   */
+  private def prescanInParallel(n: Int): Unit = {
+    val units = currentRun.units.toArray
+    val todo = mutable.ArrayBuffer.empty[(CompilationUnit, mutable.ArrayBuffer[(Members, Int)], UnitPass, Long)]
+    units.foreach { u =>
+      val f = window.kept(u)
+      if ((f ne null) && !u.isJava && f.classesInMembers == 0) {
+        val classRows = mutable.ArrayBuffer.empty[(Members, Int)]
+        try { collectClasses(f.buf, 0, classRows); todo += ((u, classRows, new UnitPass(u, checkOn), f.buf.n.toLong)) }
+        catch { case _: Unsupported => }
+      }
+    }
+    val t0 = System.nanoTime
+    val ok = window.inParallel(todo.length, i => todo(i)._4) { i =>
+      val (_, classRows, pass, _) = todo(i)
+      pass.parallel = true
+      try { pass.prescan(classRows); true }
+      catch { case e: VirtualMachineError => throw e case _: Throwable => false }
+      finally pass.parallel = false
+    }
+    par.ns = System.nanoTime - t0
+    prepared = new java.util.IdentityHashMap
+    var i = 0
+    while (i < todo.length) {
+      if (ok(i)) { prepared.put(todo(i)._1, todo(i)._3); par.units += 1 } else par.mainThread += 1
+      i += 1
     }
   }
 
@@ -150,8 +194,9 @@ trait FlatDelambdafy { self: Delambdafy =>
     // Under the check the tree phase runs first and makes the symbol writes; the flat pass then compares its own with them.
     val check = checkOn
     val firstId = global.getCurrentSymbolIdCount + 1
-    val pass = new UnitPass(unit, check)
-    try pass.prescan(classRows)
+    val ready = if (prepared ne null) prepared.remove(unit) else null
+    val pass = if (ready ne null) ready else new UnitPass(unit, check)
+    try { if (ready eq null) pass.prescan(classRows); pass.flushPrescanStats() }
     catch {
       case u: Unsupported =>
         fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
@@ -259,15 +304,20 @@ trait FlatDelambdafy { self: Delambdafy =>
             else if (kind != 0) cur = d
           }
           scanMember(mb, s, cur)
-          if (idx(j) != nSites) membersWithSites += 1
+          if (idx(j) != nSites) prescanSites += 1
           j += 1
         }
         idx(n) = nSites
         siteIndexes += idx; memberKinds += kinds
-        members += n
+        prescanMembers += n
       }
-      visitedRows += visited
     }
+
+    private[this] var prescanSites, prescanMembers = 0
+    /** While the pre-scan runs on another thread: it may not import a row. */
+    var parallel = false
+    /** Adds the pre-scan's counts to the phase's, on the phase's thread. */
+    def flushPrescanStats(): Unit = { membersWithSites += prescanSites; members += prescanMembers; visitedRows += visited }
 
     /**
      * A constructor call `APPLY(SELECT(q, <init>), ...)` is found at its qualifier `q`, a `NEW`, `SUPER` or `THIS`, and
@@ -336,7 +386,9 @@ trait FlatDelambdafy { self: Delambdafy =>
     }
     private def outerTree(b: FlatBuf, a: Int): Tree = b.orig(a) match {
       case t: Tree if (b.flags(a) & FlatBuf.DIRTY) == 0 => t
-      case _ => flatTrees.importTree(b, a)
+      case _ =>
+        if (parallel) throw new Unsupported("pre-scan on another thread would import a row")
+        flatTrees.importTree(b, a)
     }
 
     // ---- Symbol writes, made in the tree phase's order, or under the check recorded and compared ----

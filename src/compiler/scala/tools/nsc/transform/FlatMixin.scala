@@ -108,14 +108,15 @@ trait FlatMixin { self: Mixin =>
   /** Per run: whether a trait declares a parameter accessor or an early definition, which the tree phase rewrites references to. */
   private[this] val traitHasFieldLike = perRunCaches.newMap[Symbol, Boolean]()
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       flatApply(unit, this)
       flatStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
-      super.run()
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = ()
+    def end(): Unit = {
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = mutable.ListBuffer(s"mixin phase ${ms(phaseNs)}")

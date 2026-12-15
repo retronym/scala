@@ -104,6 +104,9 @@ abstract class FlatWindow {
   /** Rows per source character over the exports so far, to size each unit's buffer so it seldom grows. */
   private[this] var rowsPerChar = 0.06
 
+  /** Each kept form, for measurement. */
+  def foreachForm(f: UnitForm => Unit): Unit = forms.valuesIterator.foreach(f)
+
   /** The form of `unit` kept by an earlier phase of the window, or null. */
   def kept(unit: CompilationUnit): UnitForm = forms.getOrElse(unit, null)
 

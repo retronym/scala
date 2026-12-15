@@ -37,20 +37,22 @@ trait FlatFlatten { self: Flatten =>
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
   }
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       if (flatOn) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       flatStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       if (flatOn) lifts = new Lifts({ sym =>
         val t = System.nanoTime
         val s = sym.asInstanceOf[Symbol]
         if (s.sourceModule.isStaticModule) removeSymbolInCurrentScope(s.sourceModule)
         flatStats.unlinkNs += System.nanoTime - t
       })
-      super.run()
+    }
+    def end(): Unit = {
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = mutable.ListBuffer(s"flatten phase ${ms(phaseNs)}")
