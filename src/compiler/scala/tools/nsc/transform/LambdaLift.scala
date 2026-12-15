@@ -58,7 +58,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     new LambdaLifter(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatLambdalift.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (flatLambdaliftOn) new FlatPhase(prev) else super.newPhase(prev)
 
   class LambdaLifter(unit: CompilationUnit) extends explicitOuter.OuterPathTransformer(unit) {
 
@@ -204,7 +204,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
      * the statement. The rewrite leaves the inside of a statement not listed as it is.
      */
     private[transform] val touchedIn: java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] =
-      if (settings.YflatLambdalift.value) new java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] else null
+      if (flatLambdaliftOn) new java.util.IdentityHashMap[Tree, FlatLambdaLift.Touched] else null
     /** For the flat rewrite: the same for local definitions, by definition. */
     private[transform] val touchedLocals: java.util.IdentityHashMap[Tree, Integer] =
       if (touchedIn eq null) null else new java.util.IdentityHashMap[Tree, Integer]
