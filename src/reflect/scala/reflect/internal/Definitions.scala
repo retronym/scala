@@ -421,6 +421,9 @@ trait Definitions extends api.StandardDefinitions {
     lazy val JavaUtilMap             = requiredClass[java.util.Map[_, _]]
     lazy val JavaUtilHashMap         = requiredClass[java.util.HashMap[_, _]]
     lazy val JavaRecordClass         = getClassIfDefined("java.lang.Record")
+    /** Interfaces that boxed primitives implement since JDK 12, absent on older JDKs and under `-release 11`. */
+    lazy val JavaConstantInterfaces: List[Symbol] =
+      List("java.lang.constant.Constable", "java.lang.constant.ConstantDesc").map(getClassIfDefined(_)).filter(_ != NoSymbol)
     // JEP 390. ct.sym (`-release`) lacks the class, its classfiles refer to `jdk.internal.ValueBased+Annotation`
     // instead. Like javac, use a synthetic symbol in that case.
     lazy val JdkValueBasedAnnot: ClassSymbol = getClassIfDefined("jdk.internal.ValueBased") match {

@@ -299,6 +299,7 @@ trait JavaUniverseForce { self: runtime.JavaUniverse  =>
     definitions.JavaUtilMap
     definitions.JavaUtilHashMap
     definitions.JavaRecordClass
+    definitions.JavaConstantInterfaces
     definitions.JdkValueBasedAnnot
     definitions.ByNameParamClass
     definitions.JavaRepeatedParamClass

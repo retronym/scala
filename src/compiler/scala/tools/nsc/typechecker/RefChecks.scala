@@ -1114,8 +1114,10 @@ abstract class RefChecks extends Transform {
       def erasedClass(tp: Type) = erasure.javaErasure(tp).typeSymbol
 
       /* Symbols which limit the warnings we can issue since they may be value types */
-      val couldBeAnything = Set[Symbol](ObjectClass, ComparableClass, SerializableClass)
+      val couldBeAnything = Set[Symbol](ObjectClass, ComparableClass, SerializableClass) ++ JavaConstantInterfaces
       def isMaybeValue(sym: Symbol): Boolean = couldBeAnything(erasedClass(sym.tpe))
+      // BoxedUnit implements none of the JDK 12 constant interfaces
+      def isMaybeUnit(sym: Symbol): Boolean = isMaybeValue(sym) && !JavaConstantInterfaces.contains(erasedClass(sym.tpe))
 
       // Whether def equals(other: Any) has known behavior: it is the default
       // inherited from java.lang.Object, or it is a synthetically generated
@@ -1213,7 +1215,7 @@ abstract class RefChecks extends Transform {
       else if (isUnit(receiver)) {
         if (isUnit(actual)) // () == ()
           nonSensiblyEq()
-        else if (!isUnit(actual) && !isMaybeValue(actual))  // () == "abc"
+        else if (!isUnit(actual) && !isMaybeUnit(actual))   // () == "abc"
           nonSensiblyNeq()
       }
       else if (isNumeric(receiver)) {

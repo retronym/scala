@@ -59,6 +59,7 @@ trait JavaPlatform extends Platform {
     (sym == ObjectClass) ||
     (sym == SerializableClass) ||
     (sym == ComparableClass) ||
+    JavaConstantInterfaces.contains(sym) ||
     (sym isNonBottomSubClass BoxedNumberClass) ||
     (sym isNonBottomSubClass BoxedCharacterClass) ||
     (sym isNonBottomSubClass BoxedBooleanClass)
