@@ -29,6 +29,9 @@ final class TransientPos(val pos: AnyRef)
 /** The `orig` of a row built in place of `tree`: the new tree takes `tree`'s attributes, as a tree copier's would. */
 final class AttrsOf(val tree: AnyRef)
 
+/** The `orig` of a new `DEFDEF` or `VALDEF` row: the definition's modifiers, and the position `atPos` gives it, or null. */
+final class NewDef(val mods: AnyRef, val pos: AnyRef)
+
 /** Conversion between scalac's trees and a [[FlatBuf]], for a window of flat phases between two tree phases. */
 abstract class FlatTrees {
   val global: Global
@@ -263,7 +266,11 @@ abstract class FlatTrees {
     def child(c: Int) = importTree(b, c)
     val c1 = i + 1
     def name = b.aux(i) match { case n: Name => n case _ => b.sym(i).asInstanceOf[Symbol].name }
-    val t: Tree = (b.tag(i): @annotation.switch) match {
+    val o = b.orig(i)
+    val tag = b.tag(i)
+    if ((tag == VALDEF || tag == DEFDEF) && !o.isInstanceOf[NewDef]) return null
+    def mods = o.asInstanceOf[NewDef].mods.asInstanceOf[Modifiers]
+    val t: Tree = (tag: @annotation.switch) match {
       case EMPTY        => return EmptyTree
       case APPLY        => Apply(child(c1), kids(next(c1), end))
       case SELECT       => Select(child(c1), name)
@@ -283,9 +290,13 @@ abstract class FlatTrees {
       case TYPED        => Typed(child(c1), child(next(c1)))
       case ARRAYVALUE   => ArrayValue(child(c1), kids(next(c1), end))
       case APPLYDYNAMIC => ApplyDynamic(child(c1), kids(next(c1), end))
+      case SUPER        => Super(child(c1), b.aux(i) match { case n: TypeName => n case _ => tpnme.EMPTY })
+      case VALDEF       => val m = mods; ValDef(m, name.toTermName, child(c1), child(next(c1)))
+      case DEFDEF       =>
+        val m = mods; val l = last
+        DefDef(m, name.toTermName, Nil, kids(next(c1), l).asInstanceOf[List[ValDef]] :: Nil, child(c1), child(l))
       case _            => return null
     }
-    val o = b.orig(i)
     o match {
       case a: AttrsOf => t.copyAttrs(a.tree.asInstanceOf[Tree])
       case p: TransientPos => t.setPos(p.pos.asInstanceOf[Position]); transient += t
@@ -293,7 +304,11 @@ abstract class FlatTrees {
     }
     if (b.sym(i) != null && t.hasSymbolField) t.setSymbol(b.sym(i).asInstanceOf[Symbol])
     if (b.tpe(i) != null) t.setType(b.tpe(i).asInstanceOf[Type])
-    o match { case pos: Position => atPos(pos)(t) case _ => t }
+    o match {
+      case pos: Position => atPos(pos)(t)
+      case d: NewDef if d.pos != null => atPos(d.pos.asInstanceOf[Position])(t)
+      case _ => t
+    }
   }
 
   private[this] val transient = new ListBuffer[Tree]

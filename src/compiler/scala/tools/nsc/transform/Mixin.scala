@@ -602,12 +602,18 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       newDefs ::: stats1.filter(_ ne null)
     }
 
+    private class MixinAccessorSynth(clazz: Symbol) extends UncheckedAccessorSynth(clazz) {
+      /** Adds a definition made elsewhere, typed, in its place among the new definitions. */
+      def addMade(tree: Tree): Unit = _newDefs += tree
+    }
+
     /**
      * The steps of `addNewDefs`, reported against `stats`: the definitions to prepend, and for each statement its
-     * replacement, the same tree when unchanged, or null when it is dropped.
+     * replacement, the same tree when unchanged, or null when it is dropped. `forwarder`, if given, is asked first
+     * for each forwarder's definition, and the tree phase's is built where it gives null.
      */
-    private[transform] def templateEdits(clazz: Symbol, stats: List[Tree]): (List[Tree], List[Tree]) = {
-      val accessorSynth = new UncheckedAccessorSynth(clazz)
+    private[transform] def templateEdits(clazz: Symbol, stats: List[Tree], forwarder: Symbol => Tree = null): (List[Tree], List[Tree]) = {
+      val accessorSynth = new MixinAccessorSynth(clazz)
       import accessorSynth._
 
       // for all symbols `sym` in the class definition, which are mixed in by mixinTraitMembers
@@ -626,7 +632,9 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
         else if (!sym.isMacro) { // forwarder
           assert(sym.alias != NoSymbol, (sym, sym.debugFlagString, clazz))
           // debuglog("New forwarder: " + sym.defString + " => " + sym.alias.defString)
-          addDefDef(sym, Apply(SuperSelect(clazz, sym.alias), sym.paramss.head.map(Ident(_))))
+          val made = if (forwarder eq null) null else forwarder(sym)
+          if (made ne null) addMade(made)
+          else addDefDef(sym, Apply(SuperSelect(clazz, sym.alias), sym.paramss.head.map(Ident(_))))
         }
       }
 
