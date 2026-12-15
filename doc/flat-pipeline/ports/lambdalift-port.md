@@ -26,6 +26,10 @@ In the same check compile, flat pass and import take 0.45 to 0.5 of the tree rew
 
 A CPU profile of the flat phase, warm, per compile: analysis 39%, export 15%, tree rewrite of the fallback classes 11%, and of the flat pass itself the rewrite of touched members 5 ms (a quarter of it the block copy of unchanged subtrees, a fifth symbol-table work the tree rewrite does as well: method infos at the phase, cloned parameters, proxy `ValDef`s), the classifying scan 3.5 ms, retyping 3 ms (an identity-cache lookup per row of a member with a local class), import 2 ms.
 
+## Result on partest
+
+`pos`, `run` and `jvm` with `-Dscalac.flat.lambdalift=true -Dscalac.flat.check=true` (set on the test JVM, confirmed by its statistics file): every test passes, 0 tree mismatches, 0 differing symbol writes. Of 19,829 top-level classes, 19,653 are flat (15,831 untouched) and 176 take the tree rewrite: 110 for a captured variable, 32 for a local trait, 4 for both, 23 for an outer path, 7 for a method lifted out of a constructor call. 11 units take the tree rewrite whole for a `ReferenceToBoxed`, which the exporter does not take. `DelayedInit` subclasses are flat: the rewrite asks the analysis's `logicallyEnclosingMember`, which already maps their template statements to the `delayedInit` placeholder.
+
 ## What stays scalac's
 
 - The analysis, run once per unit before export, including its symbol writes (renames, `CAPTURED`, `PrivateLocal | FINAL`, proxy symbols entered in `decls`).
@@ -65,6 +69,6 @@ While the analysis traverses a unit it lists, for each package and template body
 ## TODO
 
 - Outer paths (19 classes) and captured variables (12): `outerPath` and the `*Ref` boxing, both typer calls in scalac.
-- Trait proxies, `DelayedInit` in a touched class, `STATIC` lifts from constructor calls, `ReferenceToBoxed`: none on Pekko; fall back.
+- Local traits (36 partest classes), `STATIC` lifts from constructor calls (7), trait proxies, `ReferenceToBoxed` (11 units): none on Pekko; fall back.
 - The analysis as a flat scan, then a per-class overlay for its symbol writes.
 - A hole row kind in the kernel, so that a method that only loses lifted subtrees stays in place.

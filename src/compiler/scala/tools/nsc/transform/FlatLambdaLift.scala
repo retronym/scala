@@ -272,12 +272,12 @@ trait FlatLambdaLift { self: LambdaLift =>
      * Marks the rows in `[from, to)` that the flat rewrite changes, and returns what in them it does not handle,
      * joined by `+`; empty if none.
      */
-    private[this] var localClass, captured, castAssign, emptyStat, delayedInit = false
-    private def resetReasons(): Unit = { localClass = false; captured = false; castAssign = false; emptyStat = false; delayedInit = false }
+    private[this] var localClass, captured, castAssign, emptyStat = false
+    private def resetReasons(): Unit = { localClass = false; captured = false; castAssign = false; emptyStat = false }
     private def reasonString(i: Int): String = {
       val sb = new StringBuilder
       def add(c: Boolean, r: String) = if (c) { if (sb.nonEmpty) sb += '+'; sb ++= r }
-      add(localClass, "local trait"); add(captured, "captured variable"); add(delayedInit, "DelayedInit")
+      add(localClass, "local trait"); add(captured, "captured variable")
       add(emptyStat, "EmptyTree statement"); add(castAssign, "assignment to a cast")
       sb.toString
     }
@@ -339,7 +339,6 @@ trait FlatLambdaLift { self: LambdaLift =>
           case CLASSDEF =>
             val s = sym(b, i)
             if (s.isLocalToBlock) { mark(i); if (s.isTrait) localClass = true; skip = touchedLocal(b, i) == 0 }
-            if (s.isSubClass(definitions.DelayedInitClass)) delayedInit = true
           case VALDEF =>
             if (sym(b, i).isCapturedVariable) captured = true
           case IDENT =>
