@@ -20,6 +20,12 @@ import Tags._
 /** Thrown when a compilation unit holds something the flat window does not handle; the unit then takes scalac's own phase. */
 final class Unsupported(val reason: String) extends ControlThrowable
 
+/**
+ * The `orig` of a row whose new tree has position `pos` only while its ancestors are imported, and none after
+ * [[FlatTrees.dropTransientPositions]]: a rewrite the tree phase makes after positioning the tree around it.
+ */
+final class TransientPos(val pos: AnyRef)
+
 /** The `orig` of a row built in place of `tree`: the new tree takes `tree`'s attributes, as a tree copier's would. */
 final class AttrsOf(val tree: AnyRef)
 
@@ -218,11 +224,19 @@ abstract class FlatTrees {
       case _            => throw new IllegalStateException("flat import: no new tree for tag " + b.tag(i))
     }
     val o = b.orig(i)
-    o match { case a: AttrsOf => t.copyAttrs(a.tree.asInstanceOf[Tree]) case _ => }
+    o match {
+      case a: AttrsOf => t.copyAttrs(a.tree.asInstanceOf[Tree])
+      case p: TransientPos => t.setPos(p.pos.asInstanceOf[Position]); transient += t
+      case _ =>
+    }
     if (b.sym(i) != null && t.hasSymbolField) t.setSymbol(b.sym(i).asInstanceOf[Symbol])
     if (b.tpe(i) != null) t.setType(b.tpe(i).asInstanceOf[Type])
     o match { case pos: Position => atPos(pos)(t) case _ => t }
   }
+
+  private[this] val transient = new ListBuffer[Tree]
+  /** Clears the positions of the trees imported from rows with a [[TransientPos]]. */
+  def dropTransientPositions(): Unit = { transient.foreach(_.setPos(NoPosition)); transient.clear() }
 
   /** Null when `a` and `b` are the same tree up to object identity of the nodes, or a description of the first difference. */
   def diff(a: Tree, b: Tree): String =

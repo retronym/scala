@@ -85,7 +85,8 @@ trait FlatCleanUp { self: CleanUp =>
       if (statsFile == null) lines.foreach(reporter.echo(_))
       else {
         val w = new java.io.FileWriter(statsFile, true)
-        try lines.foreach(l => w.write(s"${currentRun.units.map(_.source.path).take(1).mkString} | $l\n")) finally w.close()
+        val src = currentRun.units.map(_.source.path).take(1).mkString
+        try w.write(lines.map(l => s"$src | $l\n").mkString) finally w.close()
       }
     }
   }
@@ -112,7 +113,7 @@ trait FlatCleanUp { self: CleanUp =>
       copiedRows += driver.redoneRows - redoneRows0; copiedMembers += driver.redoneMembers - redone0; rewrites += driver.edits - edits0
       val result =
         if (!changed) { sharedUnits += 1; unit.body }
-        else { val r = flatTrees.importTree(in, 0); importNs += System.nanoTime - t2; r }
+        else { val r = flatTrees.importTree(in, 0); flatTrees.dropTransientPositions(); importNs += System.nanoTime - t2; r }
       flatUnits += 1; flatRows += in.n
       if (flatCheckOn) {
         // The tree cleanup draws the same fresh names as the flat one did, and leaves the counters where it found them.
@@ -534,9 +535,11 @@ trait FlatCleanUp { self: CleanUp =>
         o.reopen(s, r); o.copySubtree(s, r + 1); o.copySubtree(s, e0); o.copy(s, es, ee); o.close()
 
       // Seq()  ~>  Nil
+      // The tree cleanup positions an enclosing rewrite before this one, so the Nil keeps no position of its own.
       case FApply(fun @ FSelect(_), Args1(nil)) if rd.isNil(sym(nil)) && rd.isSeqApply(tree(fun)) =>
+        val pos = origTree(tree0).pos
         o.detach(tree0.i)
-        o.leaf(FRESH, NilModule, null, nilRef, null)
+        o.leaf(FRESH, NilModule, null, nilRef, new TransientPos(pos))
 
       // Array.apply[T](wrapRefArray(xs), <materialized class tag>)  ~>  xs
       case FApply(appMeth @ FSelect(q), Args2(FApply(wrap, Args1(arg)), evidence))
