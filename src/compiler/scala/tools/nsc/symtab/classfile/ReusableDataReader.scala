@@ -74,7 +74,7 @@ final class ReusableDataReader() extends DataReader {
           while (!endOfInput) {
             val remaining = data.length - size
             if (remaining == 0) {
-              data = java.util.Arrays.copyOf(data, nextPositivePowerOfTwo(size))
+              data = java.util.Arrays.copyOf(data, nextPositivePowerOfTwo(size + 1))
             }
             val read = input.read(data, this.size, data.length - this.size)
             if (read < 0) endOfInput = true
