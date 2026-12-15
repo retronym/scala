@@ -423,7 +423,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
     new MixinTransformer(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatMixin.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (settings.YflatMixin.value || global.flatWindow.on) new FlatPhase(prev) else super.newPhase(prev)
 
   class MixinTransformer(unit : CompilationUnit) extends TypeAssigner with AccessorTreeSynthesis {
     /** The rootContext used for typing */

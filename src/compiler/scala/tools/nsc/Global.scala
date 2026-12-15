@@ -1227,8 +1227,6 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
 
     val profiler: Profiler = Profiler(settings)
     keepPhaseStack = settings.log.isSetByUser
-    // Measurement only: test runners that do not pass options through turn the flat window on with a system property.
-    if (java.lang.Boolean.getBoolean("scalac.flat.window") && !settings.YflatWindow.value) settings.YflatWindow.value = true
 
     val isScala3: Boolean = settings.isScala3: @nowarn
 

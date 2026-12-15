@@ -32,7 +32,7 @@ abstract class Constructors extends Statics with Transform with TypingTransforme
   protected def newTransformer(unit: CompilationUnit): AstTransformer = new ConstructorTransformer(unit)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatConstructors.value || settings.YflatCheck.value) new FlatConstructorsPhase(prev) else super.newPhase(prev)
+    if (settings.YflatConstructors.value || settings.YflatCheck.value || global.flatWindow.on) new FlatConstructorsPhase(prev) else super.newPhase(prev)
 
   private val guardedCtorStats: mutable.Map[Symbol, List[Tree]] = perRunCaches.newMap[Symbol, List[Tree]]()
   private val ctorParams: mutable.Map[Symbol, List[Symbol]] = perRunCaches.newMap[Symbol, List[Symbol]]()

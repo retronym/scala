@@ -55,7 +55,7 @@ trait FlatCleanUp { self: CleanUp =>
   }
 
   /** `-Yflat-cleanup` and `-Yflat-check`, or the system properties `scalac.flat.cleanup` and `scalac.flat.check` for test runners that do not pass options through. */
-  protected def flatCleanupOn: Boolean = settings.YflatCleanup.value || java.lang.Boolean.getBoolean("scalac.flat.cleanup")
+  protected def flatCleanupOn: Boolean = settings.YflatCleanup.value || java.lang.Boolean.getBoolean("scalac.flat.cleanup") || window.on
   protected def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
 
   // Typed once per run and stamped out: calls of a static method, primitive conversions, classOf a primitive.

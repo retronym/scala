@@ -55,7 +55,7 @@ trait FlatConstructors { self: Constructors =>
   class FlatConstructorsPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      if (settings.YflatConstructors.value && !settings.checkInit.value) flatApply(unit, this)
+      if (flatOn && !settings.checkInit.value) flatApply(unit, this)
       else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       ctorStats.phaseNs += System.nanoTime - t0
     }
@@ -68,7 +68,7 @@ trait FlatConstructors { self: Constructors =>
       import ctorStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = mutable.ListBuffer(s"constructors phase ${ms(phaseNs)}")
-      if (settings.YflatConstructors.value) {
+      if (flatOn) {
         lines += (s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
           s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import with symbol-table writes ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
           (if (checkOn) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
@@ -80,6 +80,7 @@ trait FlatConstructors { self: Constructors =>
   }
 
   private def checkOn = window.checkOn
+  private def flatOn = settings.YflatConstructors.value || window.on
 
   private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import ctorStats._

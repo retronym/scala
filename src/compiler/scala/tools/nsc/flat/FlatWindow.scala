@@ -42,7 +42,8 @@ abstract class FlatWindow {
   /** The phases of the window, in order. */
   val phaseNames: List[String] = List("constructors", "flatten", "mixin", "cleanup")
 
-  def on: Boolean = settings.YflatWindow.value
+  /** `-Yflat-window`, or the system property `scalac.flat.window` for test runners that do not pass options through. */
+  def on: Boolean = settings.YflatWindow.value || FlatWindow.sysprop
 
   /** `-Yflat-check`, or the system property `scalac.flat.check` with the window on, for test runners. */
   def checkOn: Boolean = settings.YflatCheck.value || on && java.lang.Boolean.getBoolean("scalac.flat.check")
@@ -193,6 +194,7 @@ abstract class FlatWindow {
 }
 
 object FlatWindow {
+  private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.window")
   private val statsFile = System.getProperty("scalac.flat.log")
   def log(echo: String => Unit, lines: Seq[String], src: => String): Unit =
     if (statsFile == null) lines.foreach(echo)

@@ -62,7 +62,7 @@ abstract class Flatten extends InfoTransform with FlatFlatten {
   }
 
   // After erasure, type comparison and the back end ignore the prefix of a class type.
-  private def skipTypes = settings.YflattenSkipTypes.value || settings.YflatFlatten.value
+  private def skipTypes = settings.YflattenSkipTypes.value || settings.YflatFlatten.value || global.flatWindow.on
 
   private val flattened = new TypeMap {
     def apply(tp: Type): Type = tp match {
@@ -120,7 +120,7 @@ abstract class Flatten extends InfoTransform with FlatFlatten {
   def transformInfo(sym: Symbol, tp: Type): Type = flattened(tp)
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
-    if (settings.YflatFlatten.value || settings.YflatCheck.value) new FlatPhase(prev) else super.newPhase(prev)
+    if (settings.YflatFlatten.value || settings.YflatCheck.value || global.flatWindow.on) new FlatPhase(prev) else super.newPhase(prev)
 
   protected def newTransformer(unit: CompilationUnit): AstTransformer = new Flattener
 

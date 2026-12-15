@@ -28,6 +28,7 @@ trait FlatFlatten { self: Flatten =>
   private[this] val ownIn = new FlatBuf(1 << 14)
   private[this] var lifts: Lifts = null
   private[this] lazy val window: global.flatWindow.type = global.flatWindow
+  private def flatOn = settings.YflatFlatten.value || window.on
 
   private object flatStats {
     var flatUnits, sharedUnits, fallbackUnits, mismatches = 0
@@ -39,11 +40,11 @@ trait FlatFlatten { self: Flatten =>
   class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      if (settings.YflatFlatten.value) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
+      if (flatOn) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       flatStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
-      if (settings.YflatFlatten.value) lifts = new Lifts({ sym =>
+      if (flatOn) lifts = new Lifts({ sym =>
         val t = System.nanoTime
         val s = sym.asInstanceOf[Symbol]
         if (s.sourceModule.isStaticModule) removeSymbolInCurrentScope(s.sourceModule)
@@ -53,7 +54,7 @@ trait FlatFlatten { self: Flatten =>
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = mutable.ListBuffer(s"flatten phase ${ms(phaseNs)}")
-      if (settings.YflatFlatten.value) {
+      if (flatOn) {
         lines += (s"flat flatten: $flatUnits units ($flatRows rows, ${lifts.lifted} classes lifted, ${lifts.visited} table entries read, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
           s"export ${ms(exportNs)}, table edits ${ms(passNs)}, static-module unlinks ${ms(unlinkNs)}, import ${ms(importNs)}, tree flatten of fallback units ${ms(fallbackNs)}" +
           (if (window.checkOn) s"; tree flatten of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
