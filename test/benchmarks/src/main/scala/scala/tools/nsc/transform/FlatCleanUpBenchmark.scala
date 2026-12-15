@@ -43,6 +43,7 @@ class FlatCleanUpBenchmark {
 
   @Benchmark def export(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAll() }
   @Benchmark def exportRef(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAllRef() }
+  @Benchmark def exportHeaders(n: FlatNodes): Int = { n.nodes += c.rows; c.exportAllHeaders() }
   @Benchmark def scanInPlace(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.bench.driver) }
   @Benchmark def scanNoHooks(n: FlatNodes): Int = { n.nodes += c.rows; c.scanInPlace(c.noHooks) }
   @Benchmark def rewrite(s: FlatRewriteState, n: FlatNodes): Int = { n.nodes += c.rows; c.rewrite(s.store) }
@@ -207,6 +208,44 @@ final class FlatCorpus(sourcesFile: String, classpath: String, stopAt: String = 
   def exportAllRef(): Int = {
     var sum = 0; var u = 0
     while (u < units.length) { exportBuf.n = 0; exportRef(units(u).body, exportBuf); sum += exportBuf.n; u += 1 }
+    sum
+  }
+
+  /**
+   * What an export that leaves member bodies for later would cost: packages, classes and templates as `exportTree`
+   * writes them, and each other member as one row standing for its tree.
+   */
+  def exportHeaders(tree: Tree, b: FlatBuf): Unit = {
+    import scala.tools.nsc.flat.Tags._
+    def table(i: Int, ts: List[Tree]): Unit = {
+      val m = new Members(8); b.aux(i) = m
+      var l = ts
+      while (!l.isEmpty) {
+        val s = l.head; m.init(b, b.n)
+        s match {
+          case _: ClassDef | _: PackageDef => hdr(s)
+          case d: MemberDef => b.leaf(OPAQUE, d.symbol, d.tpe, d.name, d)
+          case _ => b.leaf(OPAQUE, null, s.tpe, null, s)
+        }
+        l = l.tail
+      }
+    }
+    def hdr(t: Tree): Unit = t match {
+      case p: PackageDef =>
+        val i = b.leaf(PACKAGEDEF, p.symbol, p.tpe, null, p); bench.exportTree(p.pid, b); table(i, p.stats); b.size(i) = b.n - i
+      case c: ClassDef =>
+        val i = b.leaf(CLASSDEF, c.symbol, c.tpe, c.name, c); val m = c.impl
+        val ti = b.leaf(TEMPLATE, m.symbol, m.tpe, null, m)
+        var l = m.parents; while (!l.isEmpty) { bench.exportTree(l.head, b); b.n1(ti) += 1; l = l.tail }
+        bench.exportTree(m.self, b); table(ti, m.body)
+        b.size(ti) = b.n - ti; b.size(i) = b.n - i
+    }
+    hdr(tree)
+  }
+
+  def exportAllHeaders(): Int = {
+    var sum = 0; var u = 0
+    while (u < units.length) { exportBuf.n = 0; exportHeaders(units(u).body, exportBuf); sum += exportBuf.n; u += 1 }
     sum
   }
 
@@ -442,7 +481,7 @@ object FlatExportAB {
   def main(args: Array[String]): Unit = {
     val c = new FlatCorpus(args(0), args(1))
     val rounds = if (args.length > 2) args(2).toInt else 300
-    val ops = Vector[(String, () => Any)]("export" -> (() => c.exportAll()), "exportRef" -> (() => c.exportAllRef()), "treeWalkNoop" -> (() => c.treeWalk()))
+    val ops = Vector[(String, () => Any)]("export" -> (() => c.exportAll()), "exportRef" -> (() => c.exportAllRef()), "exportHeaders" -> (() => c.exportAllHeaders()), "treeWalkNoop" -> (() => c.treeWalk()))
     def time(op: () => Any): Long = { val t0 = System.nanoTime; op(); System.nanoTime - t0 }
     val warm = System.nanoTime + 20000000000L
     while (System.nanoTime < warm) ops.foreach(o => time(o._2))
