@@ -4,6 +4,8 @@ Status: ported behind `-Yflat-constructors`; with `-Yflat-check` the tree phase 
 
 Every class of Pekko takes the flat pass, and the classfiles are byte-identical to scalac's with and without `-Yflat-check`. On the standard library sources the classfiles are also identical; the classes there that fall back are the ones the survey said would.
 
+partest's `run`, `jvm`, `pos` and `neg` categories pass with `-Yflat-constructors`. They were not run with `-Yflat-check`, so on partest only the tests' own checks hold, not tree equality.
+
 ## What is ported
 
 The phase is a set of member-table edits per class, plus new rows where scalac builds new trees. All six steps of the survey's port order are in:
