@@ -88,23 +88,6 @@ public final class Driver {
   private boolean inPlaceOnly;
   private int wouldRedo;
 
-  /** While classifying: the start rows, per buffer, of the members whose hooks neither rewrite nor throw. */
-  private java.util.IdentityHashMap<FlatBuf, java.util.BitSet> classifying;
-  /** Members a classification found clean, whose scan {@link #scanUnit} skips; null to scan all. */
-  public java.util.IdentityHashMap<FlatBuf, java.util.BitSet> skipClean;
-  public int skippedMembers;
-
-  /**
-   * Measurement only: scans the members of the tree at row `root` in place, as {@link #scanUnit} does, and records in
-   * `clean` each member whose hooks neither rewrite nor throw. Changes neither `in` nor its member tables. A member with a
-   * rewrite or an exception is left for {@link #scanUnit}.
-   */
-  public void classifyUnit(FlatBuf in, int root, java.util.IdentityHashMap<FlatBuf, java.util.BitSet> clean) {
-    classifying = clean; inPlaceOnly = true;
-    try { if (isStructural(in, root)) structural(in, root); }
-    finally { classifying = null; inPlaceOnly = false; }
-  }
-
   /**
    * Measurement only: as {@link #scanUnit}, but a member in which a hook replaces a node is left as it is, so neither
    * `in` nor its member tables change. Returns the number of members that `scanUnit` would redo.
@@ -148,22 +131,6 @@ public final class Driver {
 
   /** Scans member `k` of `m`, or hands it to {@link #fallback}. Returns the index of the last member it became. */
   private int member(Members m, int k) {
-    if (classifying != null || skipClean != null) {
-      FlatBuf b = m.buf(k); int s = m.start(k);
-      if (classifying != null) {
-        for (MiniPhase p : phases) p.startMember();
-        try {
-          scan(b, s, s + b.size[s]);
-          classifying.computeIfAbsent(b, x -> new java.util.BitSet()).set(s);
-        } catch (Throwable ex) {
-          // A rewrite or an exception (`Unsupported`, a control throwable): left for the scan.
-          if (ex instanceof Error) throw (Error) ex;
-        }
-        return k;
-      }
-      java.util.BitSet bs = skipClean.get(b);
-      if (bs != null && bs.get(s)) { skippedMembers++; return k; }
-    }
     if (fallback == null) return member0(m, k);
     try { return member0(m, k); }
     catch (Throwable t) {

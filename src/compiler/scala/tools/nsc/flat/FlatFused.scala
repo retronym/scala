@@ -18,8 +18,6 @@ trait FusedPhase {
   def begin(): Unit
   /** What the phase does after its last unit: its statistics. */
   def end(): Unit
-  /** Work for `units` that runs on threads (`-Yflat-threads`), before the phase's pass over them. */
-  def prepare(units: Array[scala.tools.nsc.Global#CompilationUnit]): Unit = ()
 }
 
 /**
@@ -56,9 +54,9 @@ trait FlatFused { self: FlatWindow =>
       fusing = fusedRequested && phaseNames.init.forall(n => !endsAfter(currentRun.phaseNamed(n))) &&
         phaseNames.forall(n => currentRun.phaseNamed(n).isInstanceOf[FusedPhase])
     }
-    if (!fusing) { p.begin(); if (flatThreads > 0) p.prepare(currentRun.units.toArray[scala.tools.nsc.Global#CompilationUnit]); phaseMajor; sampleLive(); p.end() }
+    if (!fusing) { p.begin(); phaseMajor; sampleLive(); p.end() }
     else if (first) runFused()
-    if (on && (if (fusing) first else p.name == phaseNames.last)) log(liveReport() :: Nil)
+    if (on && (if (fusing) first else p.name == phaseNames.last)) log(List(liveReport()))
   }
 
   private def runFused(): Unit = {
@@ -69,10 +67,8 @@ trait FlatFused { self: FlatWindow =>
       try op finally { globalPhase = g0; phase = p0 }
     }
     ps.foreach(p => at(p)(p.begin()))
-    val threads = flatThreads > 0
     currentRun.units.grouped(fusedBatch).foreach { us =>
-      val batch = us.toArray[scala.tools.nsc.Global#CompilationUnit]
-      ps.foreach { p => at(p) { if (threads) p.prepare(batch); us.foreach(p.applyPhase) }; sampleLive() }
+      ps.foreach { p => at(p)(us.foreach(p.applyPhase)); sampleLive() }
     }
     ps.foreach(p => at(p)(p.end()))
   }
@@ -80,40 +76,10 @@ trait FlatFused { self: FlatWindow =>
   /** `-Yflat-fused-batch`, or the system property `scalac.flat.fused.batch`: units taken through each phase before the next phase. */
   def fusedBatch: Int = math.max(1, math.max(settings.YflatFusedBatch.value, FlatFused.batchProp))
 
-  /** `-Yflat-threads`, or the system property `scalac.flat.threads`: threads for the parts that run units in parallel; 0 for none. */
-  def flatThreads: Int = if (!on || checkOn) 0 else math.max(settings.YflatThreads.value, FlatFused.threadsProp)
-
-  /**
-   * Runs `task(0)` to `task(n - 1)` on [[flatThreads]] threads, the largest by `size` first, and returns their results in
-   * task order. The calling thread waits; an exception of a task is thrown here.
-   */
-  def inParallel[T: scala.reflect.ClassTag](n: Int, size: Int => Long)(task: Int => T): Array[T] = {
-    val pool = FlatFused.pool(flatThreads)
-    val order = (0 until n).sortBy(i => -size(i))
-    val futures = new Array[java.util.concurrent.Future[T]](n)
-    order.foreach(i => futures(i) = pool.submit(new java.util.concurrent.Callable[T] { def call(): T = task(i) }))
-    val result = new Array[T](n)
-    var i = 0
-    while (i < n) {
-      try result(i) = futures(i).get()
-      catch { case e: java.util.concurrent.ExecutionException => throw e.getCause }
-      i += 1
-    }
-    result
-  }
-
   def liveReport(): String = s"flat live: ${if (fusing) "unit-major" else "phase-major"}, peak ${live.peakCapacity} rows allocated, ${live.peakRows} written in kept forms"
 }
 
 object FlatFused {
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.fused")
-  private val threadsProp = Integer.getInteger("scalac.flat.threads", 0)
   private val batchProp = Integer.getInteger("scalac.flat.fused.batch", 0)
-
-  private[this] val pools = new java.util.concurrent.ConcurrentHashMap[Integer, java.util.concurrent.ExecutorService]
-  /** A pool of `n` daemon threads, kept for the JVM's life, so that a warm measurement does not start threads. */
-  def pool(n: Int): java.util.concurrent.ExecutorService = pools.computeIfAbsent(n, _ =>
-    java.util.concurrent.Executors.newFixedThreadPool(n, { (r: Runnable) =>
-      val t = new Thread(r, "scalac-flat-worker"); t.setDaemon(true); t
-    }))
 }
