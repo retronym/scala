@@ -294,6 +294,7 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YstrictCopyIn   = StringSetting     ("-Ystrict-copy-in", "phase", "Measurement only: <phase>'s tree transformers copy every tree they walk.", "")
   val YflatCleanup    = BooleanSetting    ("-Yflat-cleanup", "Measurement only: run cleanup over flat trees where it can.")
   val YflatCheck      = BooleanSetting    ("-Yflat-check", "Measurement only: with -Yflat-cleanup, also run the tree cleanup and compare.")
+  val YflatConstructors = BooleanSetting  ("-Yflat-constructors", "Measurement only: run constructors over flat trees where it can; with -Yflat-check, also run the tree constructors and compare.")
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")
                          .withPostSetHook { s => if (s.value) {
