@@ -17,6 +17,8 @@ Every op covers all the flat units. The secondary result `nodes` is the rows per
 | Benchmark | What one op is |
 |---|---|
 | `export` | `FlatTrees.exportTree` of every unit into one reused buffer, member tables included. |
+| `exportRef` | The same with the exporter as first written, a plain `match` over the tree classes, kept as the reference `export` must agree with. |
+| `exportHeaders` | Packages, classes and templates as `export` writes them, and one row per other member: what an export that leaves member bodies for later would cost. |
 | `scanInPlace` | The driver's walk with cleanup's hooks over the retained buffers (`Driver.scanUnitInPlace`). A member in which a hook would replace a node is abandoned at that node, as in the phase, but not redone. |
 | `scanNoHooks` | The same walk with a mini-phase that handles no tag: the driver's floor. |
 | `rewrite` | The flat cleanup without export and import: `Driver.scanUnit` with cleanup's hooks, including the redo of the 275 members with a rewrite into a chunk store. |
@@ -56,7 +58,11 @@ Build with `bench/Jmh/compile`. The parameters `sources` (a file listing the sou
 ```
 sbt> bench/Jmh/run -p sources=<pk-srcs.txt> -p classpath=<deps dir> -p layout=natural -f 1 -wi 8 -w 1s -i 5 -r 1s FlatCleanUpBenchmark
 sbt> bench/Jmh/runMain scala.tools.nsc.transform.FlatCleanUpCheck <pk-srcs.txt> <deps dir>
+sbt> bench/Jmh/runMain scala.tools.nsc.transform.FlatExportAB <pk-srcs.txt> <deps dir>
+sbt> bench/Jmh/runMain scala.tools.nsc.transform.FlatCensus <pk-srcs.txt> <deps dir>
 ```
+
+`FlatCleanUpCheck` also checks that `export` writes the same rows as `exportRef`, every column and member table. `FlatExportAB` runs the export benchmarks and `treeWalkNoop` interleaved op by op, so that a busy machine's drift falls on all of them alike, and reports the median of each op's ratio to the walk. `FlatCensus` counts where the exported rows are at the start of each flat phase.
 
 The forks get `-Xms4G -Xmx4G -Xss4M` from `@Fork`; the compile needs the 4M stack. Each fork compiles the corpus in setup, about 30 s for Pekko.
 
@@ -83,6 +89,32 @@ Every benchmark is flat from its first or second warmup iteration except `treeCl
 - The tree baselines move by 5 to 9% from natural to gcShuffled, within the error of one fork and of the clock difference between the two cells.
 
 `nodes` is the exported rows, the same denominator for the flat and the tree benchmarks; for `importTrees` it is the rows of the 88 units imported.
+
+## Export cost
+
+Measured locally on the laptop (M-series, patched JDK 26, the lab's heap settings, a non-release build), Pekko at cleanup with 423 flat units and 1,003,804 rows. The machine was busy, so JMH's runs of one benchmark after another drifted by more than the differences; the figures are `FlatExportAB` medians and cycles counted per op with async-profiler's kperf events, interleaved, two runs agreeing within 1%:
+
+| Op | ns/row | cycles vs `treeWalkNoop` | instructions vs `treeWalkNoop` |
+|---|---|---|---|
+| `exportRef` | 20.4 | 1.88 to 1.93 | 2.42 |
+| `export` | 15.7 | 1.56 | 2.04 |
+| `exportHeaders` | 4.4 | 0.39 | 0.22 |
+| `treeWalkNoop` | 7.9 | 1 | 1 |
+
+Interleaved, each op starts with the others' data in the caches, as an export does in a compile; run back to back in JMH, `export` was 1.42 times the walk and `exportRef` 1.83.
+
+Export now dispatches on the tree classes in order of frequency, has no closures, reads symbols from the fields of the classes that have them, and takes the symbol of an `Apply`, `TypeApply` or `Super` from its first child's row rather than through the chain of `symbol` calls. Its remaining cost is the walk's own pointer chasing, with twice the instructions per node: most of the instructions are the row writes in `FlatBuf.leaf` (eight array stores, four with G1 barriers), which C2 does not inline into the exporter: each call site is cold, and `leaf` is already compiled larger than C2 inlines at a cold site. Variants that each removed part of the row's work saved at most 4% of cycles each: no symbol column, no type column, no `aux` and `orig`, all rows written into a 64-row sink, `leaf` inlined by a compiler directive (18% fewer instructions), the row written in one place after its children. The symbol of a `TypeTree` (`tpe.typeSymbol`, a dereference of the type) is 4%; dropping it would change what the column holds.
+
+What would bring export under a walk is exporting less. Where the rows are at the start of each phase (`FlatCensus`):
+
+| Phase | Rows | Package and class headers | Constructors | Other methods | Vals | Other statements | Members with a nested method, class or function |
+|---|---|---|---|---|---|---|---|
+| lambdalift | 884k | 2.6% | 5.0% | 86.1% | 5.6% | 0.7% | 48.4% |
+| constructors | 901k | 3.5% | 7.2% | 81.9% | 5.5% | 1.9% | 13.4% |
+| flatten, mixin | 930k | 3.4% | 15.0% | 78.9% | 2.5% | 0.1% | 14.1% |
+| cleanup | 1,004k | 3.2% | 13.9% | 80.4% | 2.4% | 0.2% | 13.1% |
+
+A member left unexported is one row standing for its tree, which imports as that tree when nothing marked it changed. `exportHeaders` costs a quarter of `export`, mostly in reading each member once. Flatten and mixin, which read no member bodies, would export that; constructors the headers plus its constructors, vals and statements (about 18% of rows), if the question of which parameter accessors a method uses were answered without the method's rows; lambdalift the members with a nested method, class or function (about half the rows). Cleanup reads every body. A window that ends in cleanup exports every body once anyway, so the saving is for phases that run outside such a window, or for windows without cleanup.
 
 ## Under perflab
 
