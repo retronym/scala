@@ -105,6 +105,20 @@ public final class Members {
     changed = true;
   }
 
+  /** A copy of this table, to {@link #restore} it from. */
+  public Members copy() {
+    Members c = new Members(n);
+    System.arraycopy(buf, 0, c.buf, 0, n); System.arraycopy(start, 0, c.start, 0, n);
+    c.n = n; c.changed = changed;
+    return c;
+  }
+
+  /** Makes this table what `c`, a {@link #copy} of it, was. */
+  public void restore(Members c) {
+    buf = Arrays.copyOf(c.buf, Math.max(c.n, 1)); start = Arrays.copyOf(c.start, Math.max(c.n, 1));
+    n = c.n; changed = c.changed;
+  }
+
   private void insert0(int k, FlatBuf b, int s) {
     if (n == buf.length) { buf = Arrays.copyOf(buf, n * 2); start = Arrays.copyOf(start, n * 2); }
     System.arraycopy(buf, k, buf, k + 1, n - k); System.arraycopy(start, k, start, k + 1, n - k);

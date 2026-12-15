@@ -27,9 +27,13 @@ trait FlatConstructors { self: Constructors =>
 
   private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
 
-  private[this] val in = new FlatBuf(1 << 14)
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  private[this] val ownStore = new FlatBuf(1 << 12)
+  /** The unit's rows; under `-Yflat-window` its kept form's export. */
+  private[this] var in = ownIn
   /** Chunks of the members the flat pass rebuilt, and placeholders for classes that take the tree phase. */
-  private[this] val store = new FlatBuf(1 << 12)
+  private[this] var store = ownStore
+  private[this] lazy val window: global.flatWindow.type = global.flatWindow
 
   private object ctorStats {
     var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges, rewrites, omitted = 0
@@ -51,35 +55,46 @@ trait FlatConstructors { self: Constructors =>
   class FlatConstructorsPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      if (settings.YflatConstructors.value && !settings.checkInit.value) flatApply(unit)
-      else newTransformer(unit).transformUnit(unit)
+      if (settings.YflatConstructors.value && !settings.checkInit.value) flatApply(unit, this)
+      else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       ctorStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
       ctorStats.reset()
+      window.stats.reset()
       releaseFence = new TypeAssigner {}.typed(gen.mkMethodCall(RuntimeStaticsModule, nme.releaseFence, Nil), WildcardType)
       super.run()
       releaseFence = null
       import ctorStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"constructors phase ${ms(phaseNs)}")
+      val lines = mutable.ListBuffer(s"constructors phase ${ms(phaseNs)}")
       if (settings.YflatConstructors.value) {
-        reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
+        lines += (s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
           s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import with symbol-table writes ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
-          (if (settings.YflatCheck.value) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
-        classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
-        unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  unit fallback: $n x $r") }
+          (if (checkOn) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
+        classReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  class fallback: $n x $r" }
+        unitReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  unit fallback: $n x $r" }
       }
+      window.log(lines.toList)
     }
   }
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  private def checkOn = window.checkOn
+
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import ctorStats._
-    in.n = 0; store.n = 0
     val t0 = System.nanoTime
+    var form: UnitForm = null
     try {
-      flatTrees.exportTree(unit.body, in)
-      if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
+      if (window.on) {
+        form = window.formOf(unit)
+        in = form.buf; store = form.store
+      } else {
+        in = ownIn; store = ownStore
+        in.n = 0; store.n = 0
+        flatTrees.exportTree(unit.body, in)
+        if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
+      }
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; unitReasons(u.reason) += 1
@@ -97,26 +112,32 @@ trait FlatConstructors { self: Constructors =>
     val t2 = System.nanoTime
     passNs += t2 - t1
 
-    val check = settings.YflatCheck.value
+    val check = checkOn
     val expected = if (check) newTransformer(unit).transform(unit.body) else null
     val t3 = System.nanoTime
     treeNs += t3 - t2
 
     // Classes that take the tree phase: under the check their trees come from the whole-unit run, which has already
     // made the phase's symbol-table writes for them; otherwise from a run of the tree phase on each.
+    var windowed = form ne null
     if (pass.fallbacks.nonEmpty) {
       val bySym = if (check) expected.collect { case cd: ClassDef => cd.symbol -> (cd: Tree) }.toMap else null
-      pass.fallbacks.foreach { f =>
-        val tree = if (check) bySym(f.cd.symbol) else f.run()
-        if (f.topRow >= 0) pass.topReplaced(f.topRow) = tree else store.orig(f.storeRow) = tree
-      }
+      val trees = pass.fallbacks.map(f => if (check) bySym(f.cd.symbol) else f.run())
+      // In the window each class's tree is exported again, so the later phases see its rows and its member table. If one
+      // cannot be exported, the unit leaves the window here, and the later phases export it again or take their tree phase.
+      if (windowed)
+        try pass.fallbacks.lazyZip(trees).foreach((f, t) => f.outer.set(f.k, store, window.exportToStore(form, t)))
+        catch { case _: Unsupported => windowed = false; pass.fallbacks.foreach(f => f.outer.set(f.k, store, f.storeRow)) }
+      if (!windowed) pass.fallbacks.lazyZip(trees).foreach((f, t) => store.orig(f.storeRow) = t)
     }
     if (!check) pass.checkReads()
     val t4 = System.nanoTime
     fallbackNs += t4 - t3 - pass.readsNs; readsNs += pass.readsNs
 
     pass.applySymbolWrites()
-    val result = pass.importPackage(in, 0)
+    val result =
+      if (windowed) window.finish(unit, form, ph)
+      else { if (form ne null) window.drop(unit); flatTrees.importTree(in, 0) }
     importNs += System.nanoTime - t4
 
     if (pass.fallbacks.isEmpty) flatUnits += 1
@@ -127,11 +148,11 @@ trait FlatConstructors { self: Constructors =>
       val d = flatTrees.diff(result, expected)
       if (d != null) { mismatches += 1; reporter.echo(s"flat constructors mismatch in ${unit.source}: $d") }
     }
-    unit.body = result
+    if (result ne null) unit.body = result
   }
 
   /** A class that takes the tree phase, with the owners the tree phase would have entered to reach it. */
-  private final class Fallback(val unit: CompilationUnit, val cd: ClassDef, frames: List[(Tree, Symbol)], val topRow: Int, val storeRow: Int) {
+  private final class Fallback(val unit: CompilationUnit, val cd: ClassDef, frames: List[(Tree, Symbol)], val outer: Members, val k: Int, val storeRow: Int) {
     def run(): Tree = {
       val ct = new ConstructorTransformer(unit)
       def go(fs: List[(Tree, Symbol)]): Tree = fs match {
@@ -144,8 +165,6 @@ trait FlatConstructors { self: Constructors =>
 
   private final class UnitPass(unit: CompilationUnit) {
     val fallbacks = mutable.ArrayBuffer.empty[Fallback]
-    /** Rows of top-level classes in `in` that took the tree phase, and their trees. */
-    val topReplaced = mutable.HashMap.empty[Int, Tree]
     private[this] val flatClassDefs = mutable.ArrayBuffer.empty[ClassDef]
     var flatCount = 0
     var readsNs = 0L
@@ -200,37 +219,38 @@ trait FlatConstructors { self: Constructors =>
     def pkg(b: FlatBuf, i: Int, frames: List[(Tree, Symbol)]): Unit = {
       val pd = b.orig(i).asInstanceOf[PackageDef]
       val fr = frames :+ ((pd, pd.symbol))
-      val end = i + b.size(i)
-      var c = i + 1 + b.size(i + 1)
-      while (c < end) {
-        if (b.tag(c) == PACKAGEDEF) pkg(b, c, fr)
-        else if (Driver.isStructural(b, c)) viaTransformer(b, c, fr, c, null, -1)
-        c += b.size(c)
+      val m = Members.of(b, i)
+      var k = 0
+      while (k < m.count) {
+        val mb = m.buf(k); val s = m.start(k)
+        if (mb.tag(s) == PACKAGEDEF) pkg(mb, s, fr)
+        else if (Driver.isStructural(mb, s)) viaTransformer(mb, s, fr, m, k)
+        k += 1
       }
     }
 
     /**
      * A class reached as `ConstructorTransformer.transform` reaches it: from a package, from a class without a
      * constructor, or as a class nested in a template being transformed. `frames` are the owners entered on the way.
-     * The class is member `k` of `outer`, or the top-level class at row `top` of `in`.
+     * The class is member `k` of `outer`, a package's or a class's table.
      */
-    private def viaTransformer(b: FlatBuf, i: Int, frames: List[(Tree, Symbol)], top: Int, outer: Members, k: Int): Unit = {
+    private def viaTransformer(b: FlatBuf, i: Int, frames: List[(Tree, Symbol)], outer: Members, k: Int): Unit = {
       val clazz = classOf(b, i)
       if (!isPrimitiveValueClass(clazz) && clazz.primaryConstructor != NoSymbol) {
-        if (clazz ne AnyValClass) template(b, i, frames, top, outer, k)
+        if (clazz ne AnyValClass) template(b, i, frames, outer, k)
       } else {
         val cd = b.orig(i).asInstanceOf[ClassDef]
         val fr = frames :+ ((cd, clazz)) :+ ((cd.impl, clazz))
         val m = members(b, i)
         var j = 0
         while (j < m.count) {
-          if (Driver.isStructural(m.buf(j), m.start(j))) viaTransformer(m.buf(j), m.start(j), fr, -1, m, j)
+          if (Driver.isStructural(m.buf(j), m.start(j))) viaTransformer(m.buf(j), m.start(j), fr, m, j)
           j += 1
         }
       }
     }
 
-    private def template(b: FlatBuf, i: Int, frames: List[(Tree, Symbol)], top: Int, outer: Members, k: Int): Unit = {
+    private def template(b: FlatBuf, i: Int, frames: List[(Tree, Symbol)], outer: Members, k: Int): Unit = {
       val cd = b.orig(i).asInstanceOf[ClassDef]
       val c = new ClassEdit(this, b, i)
       val reasons = c.classify()
@@ -240,8 +260,9 @@ trait FlatConstructors { self: Constructors =>
         val nested = countNested(b, i)
         ctorStats.treeClassCount += nested
         if (nested > 0) ctorStats.classReasons("nested in a class that falls back") += nested
-        val storeRow = if (top >= 0) -1 else { val r = store.leaf(OPAQUE, null, null, null, null); outer.set(k, store, r); r }
-        fallbacks += new Fallback(unit, cd, frames, top, storeRow)
+        val storeRow = store.leaf(OPAQUE, null, null, null, null)
+        outer.set(k, store, storeRow)
+        fallbacks += new Fallback(unit, cd, frames, outer, k, storeRow)
       } else {
         c.edit()
         ctorStats.flatClassCount += 1; flatCount += 1
@@ -251,7 +272,7 @@ trait FlatConstructors { self: Constructors =>
         var j = 0
         while (j < m.count) {
           val mb = m.buf(j); val s = m.start(j)
-          if (Driver.isStructural(mb, s) && !classOf(mb, s).isInterface) viaTransformer(mb, s, Nil, -1, m, j)
+          if (Driver.isStructural(mb, s) && !classOf(mb, s).isInterface) viaTransformer(mb, s, Nil, m, j)
           j += 1
         }
       }
@@ -285,24 +306,6 @@ trait FlatConstructors { self: Constructors =>
       val ct = new ConstructorTransformer(unit)
       flatClassDefs.foreach(ct.checkUninitializedReads)
       readsNs += System.nanoTime - t
-    }
-
-    private[this] lazy val copier = newLazyTreeCopier
-
-    /** The package at row `i` of `b`, with the trees of top-level classes that took the tree phase. */
-    def importPackage(b: FlatBuf, i: Int): Tree = {
-      val pd = b.orig(i).asInstanceOf[PackageDef]
-      val end = i + b.size(i)
-      val stats = List.newBuilder[Tree]
-      var c = i + 1 + b.size(i + 1)
-      while (c < end) {
-        stats += (topReplaced.get(c) match {
-          case Some(t) => t
-          case None => if (b.tag(c) == PACKAGEDEF) importPackage(b, c) else flatTrees.importTree(b, c)
-        })
-        c += b.size(c)
-      }
-      copier.PackageDef(pd, pd.pid, stats.result())
     }
   }
 
@@ -625,7 +628,7 @@ trait FlatConstructors { self: Constructors =>
           if (to.isSetter) {
             store.open(APPLY, null, clazz.thisType.memberType(to).resultType, null, to.pos)
             store.open(SELECT, to, clazz.thisType.memberType(to), to.name, null)
-            store.leaf(THIS, clazz, clazz.thisType, null, null)
+            store.leaf(THIS, clazz, clazz.thisType, clazz.name, null)
             store.close()
             intoConstructor(b, rhs)
             store.close()
@@ -687,7 +690,7 @@ trait FlatConstructors { self: Constructors =>
     private def assign(field: Symbol, pos: Position)(writeRhs: => Unit): Unit = {
       store.open(ASSIGN, null, UnitTpe, null, pos)
       store.open(SELECT, field, clazz.thisType.memberType(field), field.name, null)
-      store.leaf(THIS, clazz, clazz.thisType, null, null)
+      store.leaf(THIS, clazz, clazz.thisType, clazz.name, null)
       store.close()
       writeRhs
       store.close()

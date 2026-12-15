@@ -115,6 +115,24 @@ abstract class FlatTrees {
    * no member changed.
    */
   def importTree(b: FlatBuf, i: Int): Tree = {
+    val t = importTree0(b, i)
+    if (adopting) { b.orig(i) = t; b.flags(i) = (b.flags(i) & ~FlatBuf.DIRTY).toByte }
+    t
+  }
+
+  private[this] var adopting = false
+
+  /**
+   * As `importTree` for the member chunk at row `i`, and each of its rows takes the tree imported for it as the tree it
+   * was exported from: the rows then read as a fresh export of the result, and a later import returns the same trees.
+   */
+  def adoptTree(b: FlatBuf, i: Int): Tree = {
+    if (Driver.isStructural(b, i)) throw new IllegalArgumentException("not a member chunk: tag " + b.tag(i))
+    adopting = true
+    try importTree(b, i) finally adopting = false
+  }
+
+  private def importTree0(b: FlatBuf, i: Int): Tree = {
     val o = b.orig(i)
     if ((b.flags(i) & FlatBuf.DIRTY) == 0 && o.isInstanceOf[Tree] && !Driver.isStructural(b, i) && !b.aux(i).isInstanceOf[Members]) return o.asInstanceOf[Tree]
     if (!o.isInstanceOf[Tree]) { val t = importNew(b, i); if (t ne null) return t }
@@ -227,7 +245,7 @@ abstract class FlatTrees {
       case APPLY        => Apply(child(c1), kids(next(c1), end))
       case SELECT       => Select(child(c1), name)
       case IDENT        => Ident(name)
-      case THIS         => This(b.sym(i).asInstanceOf[Symbol].name.toTypeName)
+      case THIS         => This(name.toTypeName)
       case ASSIGN       => Assign(child(c1), child(next(c1)))
       case LITERAL      => Literal(b.aux(i).asInstanceOf[Constant])
       case NEW          => New(child(c1))

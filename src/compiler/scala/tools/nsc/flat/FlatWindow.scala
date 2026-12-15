@@ -1,0 +1,203 @@
+/*
+ * Scala (https://www.scala-lang.org)
+ *
+ * Copyright EPFL and Lightbend, Inc. dba Akka
+ *
+ * Licensed under Apache License 2.0
+ * (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ */
+
+package scala.tools.nsc.flat
+
+import scala.collection.mutable
+import scala.tools.nsc.Global
+
+/**
+ * The flat form of one compilation unit, kept from the first phase of the window to the last. `buf` holds the export;
+ * `store` the chunks the phases add or rebuild.
+ */
+final class UnitForm(val buf: FlatBuf, val store: FlatBuf) {
+  /** Classes the exports into this form found inside member chunks. */
+  var classesInMembers = 0
+}
+
+/**
+ * Measurement only (`-Yflat-window`): one export per unit before the first flat phase of the window and one import after
+ * the last, with the flat form kept between them. Each flat phase still runs in its own phase slot, over all units, so
+ * symbol reads see the phase they see today.
+ *
+ * Between the phases of the window `unit.body` is the tree from before the window. The flat form is imported at a
+ * boundary when something outside the window could read the tree there (see [[endsAfter]]), and then the next phase
+ * exports again.
+ */
+abstract class FlatWindow {
+  val global: Global
+  import global._
+
+  object trees extends FlatTrees { val global: FlatWindow.this.global.type = FlatWindow.this.global }
+
+  /** The phases of the window, in order. */
+  val phaseNames: List[String] = List("constructors", "flatten", "mixin", "cleanup")
+
+  def on: Boolean = settings.YflatWindow.value
+
+  /** `-Yflat-check`, or the system property `scalac.flat.check` with the window on, for test runners. */
+  def checkOn: Boolean = settings.YflatCheck.value || on && java.lang.Boolean.getBoolean("scalac.flat.check")
+
+  private[this] val forms = perRunCaches.newMap[CompilationUnit, UnitForm]()
+
+  object stats {
+    var exports, imports, adopted, restores, released, dropped = 0
+    var exportRows, capacityRows, adoptedRows, storeRows = 0L
+    var exportNs, importNs, adoptNs, snapshotNs = 0L
+    def reset(): Unit = {
+      exports = 0; imports = 0; adopted = 0; restores = 0; released = 0; dropped = 0
+      exportRows = 0; capacityRows = 0; adoptedRows = 0; storeRows = 0
+      exportNs = 0; importNs = 0; adoptNs = 0; snapshotNs = 0
+    }
+  }
+
+  /** Rows per source character over the exports so far, to size each unit's buffer so it seldom grows. */
+  private[this] var rowsPerChar = 0.06
+
+  /** The form of `unit` kept by an earlier phase of the window, or null. */
+  def kept(unit: CompilationUnit): UnitForm = forms.getOrElse(unit, null)
+
+  /** The form of `unit`: kept by an earlier phase, or exported from `unit.body` now. Throws [[Unsupported]] if the export fails. */
+  def formOf(unit: CompilationUnit): UnitForm = {
+    val f = kept(unit)
+    if (f ne null) f else exportUnit(unit)
+  }
+
+  private def exportUnit(unit: CompilationUnit): UnitForm = {
+    val t0 = System.nanoTime
+    val chars = unit.source.content.length
+    val buf = new FlatBuf(math.max(256, (chars * rowsPerChar * 1.15).toInt))
+    trees.exportTree(unit.body, buf)
+    if (!Driver.isStructural(buf, 0) || buf.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
+    val f = new UnitForm(buf, new FlatBuf(256))
+    f.classesInMembers = trees.classesInMembers
+    stats.exports += 1; stats.exportRows += buf.n; stats.capacityRows += buf.tag.length
+    if (chars > 0) rowsPerChar = rowsPerChar * 0.9 + (buf.n.toDouble / chars) * 0.1
+    stats.exportNs += System.nanoTime - t0
+    f
+  }
+
+  /** Exports `tree` into the form's store, returning its row there: a class that took a tree phase inside the window. */
+  def exportToStore(f: UnitForm, tree: Tree): Int = {
+    val t0 = System.nanoTime
+    val at = f.store.n
+    trees.exportTree(tree, f.store)
+    f.classesInMembers += trees.classesInMembers
+    stats.exportRows += f.store.n - at
+    stats.exportNs += System.nanoTime - t0
+    at
+  }
+
+  /**
+   * Whether the window ends after phase `ph`: it is the last phase of the window, the next phase is not the window's
+   * next, or something outside the window reads the trees at the boundary after it (`-Vprint`, `-Ycheck`, `-Vbrowse`,
+   * `-Yvalidate-pos`, `-Yshow-syms`, an error that stops the run).
+   */
+  def endsAfter(ph: scala.tools.nsc.Phase): Boolean = {
+    val i = phaseNames.indexOf(ph.name)
+    i < 0 || i == phaseNames.length - 1 || ph.next.name != phaseNames(i + 1) ||
+      settings.Xprint.containsPhase(ph) || settings.check.containsPhase(ph) || settings.browse.containsPhase(ph) ||
+      settings.Yvalidatepos.containsPhase(ph) || settings.Yshowsyms.value || reporter.hasErrors
+  }
+
+  /**
+   * At the end of phase `ph` for `unit`: keeps the form for the next phase, or imports it if the window ends here. Returns
+   * the tree for `unit.body`, which the caller assigns; null when `unit.body` stays the tree from before the window.
+   * Under `-Yflat-check` the form is imported at every boundary for the comparison, and kept.
+   */
+  def finish(unit: CompilationUnit, f: UnitForm, ph: scala.tools.nsc.Phase): Tree =
+    if (endsAfter(ph)) { forms.remove(unit); importForm(f) }
+    else {
+      forms(unit) = f
+      if (checkOn) importForm(f) else null
+    }
+
+  /** Before a tree phase runs on `unit`: imports the kept form, if any, into `unit.body` and drops it. */
+  def release(unit: CompilationUnit): Unit = {
+    val f = kept(unit)
+    if (f ne null) { forms.remove(unit); unit.body = importForm(f); stats.released += 1 }
+  }
+
+  /** Drops the kept form of `unit`, which the caller has imported itself. */
+  def drop(unit: CompilationUnit): Unit = { forms.remove(unit); stats.dropped += 1 }
+
+  private def importForm(f: UnitForm): Tree = {
+    val t0 = System.nanoTime
+    val t = trees.importTree(f.buf, 0)
+    stats.imports += 1; stats.storeRows += f.store.n
+    stats.importNs += System.nanoTime - t0
+    t
+  }
+
+  /**
+   * The current tree of the member chunk at row `s` of `b`. A chunk that an earlier phase of the window rebuilt is
+   * imported, and its rows take the imported trees as theirs, so the window's last import reuses them.
+   */
+  def currentTree(b: FlatBuf, s: Int): Tree = b.orig(s) match {
+    case t: Tree if (b.flags(s) & FlatBuf.DIRTY) == 0 => t
+    case _ =>
+      val t0 = System.nanoTime
+      val t = trees.adoptTree(b, s)
+      stats.adopted += 1; stats.adoptedRows += b.size(s)
+      stats.adoptNs += System.nanoTime - t0
+      t
+  }
+
+  /** The member tables under the package at row 0 of `f.buf`, with their contents, to undo a phase that falls back midway. */
+  final class Snapshot(f: UnitForm) {
+    private[this] val tables = mutable.ArrayBuffer.empty[(Members, Members)]
+    private[this] val rows = mutable.ArrayBuffer.empty[(FlatBuf, Int, AnyRef, AnyRef, Byte)]
+    locally {
+      val t0 = System.nanoTime
+      def walk(m: Members): Unit = {
+        tables += ((m, m.copy()))
+        var k = 0
+        while (k < m.count) {
+          val mb = m.buf(k); val s = m.start(k)
+          if (Driver.isStructural(mb, s)) walk(Members.of(mb, s))
+          k += 1
+        }
+      }
+      walk(Members.of(f.buf, 0))
+      stats.snapshotNs += System.nanoTime - t0
+    }
+    /** Records row `i` of `b` before a phase writes its type, tree or flags in place. */
+    def row(b: FlatBuf, i: Int): Unit = rows += ((b, i, b.tpe(i), b.orig(i), b.flags(i)))
+    def restore(): Unit = {
+      tables.foreach { case (m, c) => m.restore(c) }
+      rows.reverseIterator.foreach { case (b, i, tp, o, fl) => b.tpe(i) = tp; b.orig(i) = o; b.flags(i) = fl }
+      stats.restores += 1
+    }
+  }
+
+  /** The statistics of the run so far, for the log of the window's last phase. */
+  def report(): String = {
+    import stats._
+    def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
+    s"flat window: $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
+      s"$adopted chunks imported for a later phase ($adoptedRows rows), $restores units restored and $released imported for a tree phase, $dropped left the window early; " +
+      s"export ${ms(exportNs)}, import ${ms(importNs)}, chunk imports ${ms(adoptNs)}, snapshots ${ms(snapshotNs)}"
+  }
+
+  /** Statistics lines go to the file named by the system property `scalac.flat.log`, else to the console. */
+  def log(lines: Seq[String]): Unit = FlatWindow.log(reporter.echo(_), lines, currentRun.units.map(_.source.path).take(1).mkString)
+}
+
+object FlatWindow {
+  private val statsFile = System.getProperty("scalac.flat.log")
+  def log(echo: String => Unit, lines: Seq[String], src: => String): Unit =
+    if (statsFile == null) lines.foreach(echo)
+    else {
+      val w = new java.io.FileWriter(statsFile, true)
+      try w.write(lines.map(l => s"$src | $l\n").mkString) finally w.close()
+    }
+}

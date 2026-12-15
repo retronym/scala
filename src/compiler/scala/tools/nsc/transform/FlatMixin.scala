@@ -27,7 +27,12 @@ trait FlatMixin { self: Mixin =>
 
   private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
 
-  private[this] val in = new FlatBuf(1 << 14)
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  /** The unit's rows, and where new chunks go: the same buffer, or under `-Yflat-window` the kept form's export and store. */
+  private[this] var in, out = ownIn
+  /** Under `-Yflat-window`: the unit's tables and the rows written in place, to undo the edits if the unit falls back. */
+  private[this] var undo: global.flatWindow.Snapshot = null
+  private[this] lazy val window: global.flatWindow.type = global.flatWindow
 
   private object flatStats {
     var flatUnits, fallbackUnits, mismatches, classes = 0
@@ -43,54 +48,68 @@ trait FlatMixin { self: Mixin =>
   class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      flatApply(unit)
+      flatApply(unit, this)
       flatStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
       super.run()
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
-      reporter.echo(s"mixin phase ${ms(phaseNs)}")
-      reporter.echo(s"flat mixin: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
+      val lines = mutable.ListBuffer(s"mixin phase ${ms(phaseNs)}")
+      lines += (s"flat mixin: $flatUnits units ($flatRows rows, $classes classes) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"$inserted definitions inserted ($newRows rows), $replaced replaced ($lazyRedone $$lzycompute), $removed removed, $parentsSet parent rows set, $entriesRead table entries read; " +
         s"export ${ms(exportNs)}, member stage ${ms(memberStageNs)}, definitions built ${ms(buildNs)}, table edits and chunk export ${ms(editNs)}, import ${ms(importNs)}, tree mixin of fallback units ${ms(fallbackNs)}" +
-        (if (settings.YflatCheck.value) s"; tree mixin of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
-      reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
+        (if (window.checkOn) s"; tree mixin of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
+      reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      window.log(lines.toList)
     }
   }
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import flatStats._
-    in.n = 0
     val t0 = System.nanoTime
+    var form: UnitForm = null
+    undo = null
     try {
-      flatTrees.exportTree(unit.body, in)
-      if (Members.of(in, 0) == null || in.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
-      if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member body")
+      if (window.on) {
+        form = window.formOf(unit); in = form.buf; out = form.store
+        if (form.classesInMembers > 0) throw new Unsupported("class inside a member body")
+      } else {
+        in = ownIn; out = ownIn
+        in.n = 0
+        flatTrees.exportTree(unit.body, in)
+        if (Members.of(in, 0) == null || in.tag(0) != Tags.PACKAGEDEF) throw new Unsupported("unit is not a package")
+        if (flatTrees.classesInMembers > 0) throw new Unsupported("class inside a member body")
+      }
       exportNs += System.nanoTime - t0
-      val exported = in.n
+      val exportedRows = in.n; val exported = out.n
       val classRows = mutable.ArrayBuffer.empty[(Members, Int)]
       collectClasses(in, 0, classRows)
       classRows.foreach { case (pkg, k) => guard(pkg.buf(k), pkg.start(k)) }
+      if (form ne null) undo = new window.Snapshot(form)
       val tr = new MixinTransformer(unit)
       classRows.foreach { case (pkg, k) => flatClass(tr, pkg.buf(k), pkg.start(k)) }
       classes += classRows.length
       val t2 = System.nanoTime
-      val result = flatTrees.importTree(in, 0)
+      val result = if (form ne null) window.finish(unit, form, ph) else flatTrees.importTree(in, 0)
       importNs += System.nanoTime - t2
-      flatUnits += 1; flatRows += exported; newRows += in.n - exported
-      if (settings.YflatCheck.value) {
+      flatUnits += 1; flatRows += exportedRows; newRows += out.n - exported
+      if (window.checkOn) {
         val t4 = System.nanoTime
         val expected = newTransformer(unit).transform(unit.body)
         treeNs += System.nanoTime - t4
         val d = flatTrees.diff(result, expected)
         if (d != null) { mismatches += 1; reporter.echo(s"flat mixin mismatch in ${unit.source}: $d") }
       }
-      unit.body = result
+      if (result ne null) unit.body = result
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; fallbackRows += in.n; reasons(u.reason) += 1
         val t = System.nanoTime
+        if (window.on) {
+          if (undo ne null) undo.restore()
+          window.release(unit)
+        }
         newTransformer(unit).transformUnit(unit)
         fallbackNs += System.nanoTime - t
     }
@@ -136,9 +155,13 @@ trait FlatMixin { self: Mixin =>
     val tmpl = s + 1
     val templ = b.orig(tmpl).asInstanceOf[Template]
     val m = Members.of(b, s)
-    def current(k: Int): Tree = { entriesRead += 1; m.buf(k).orig(m.start(k)).asInstanceOf[Tree] }
+    // Under the window a chunk an earlier phase rebuilt is imported here, at its first read.
+    def current(k: Int): Tree = {
+      entriesRead += 1
+      if (undo ne null) window.currentTree(m.buf(k), m.start(k)) else m.buf(k).orig(m.start(k)).asInstanceOf[Tree]
+    }
     def stats: List[Tree] = List.tabulate(m.count)(current)
-    def exportChunk(t: Tree): Int = { val at = in.n; flatTrees.exportTree(t, in); at }
+    def exportChunk(t: Tree): Int = { val at = out.n; flatTrees.exportTree(t, out); at }
     tr.atOwner(clazz) {
       val depth = tr.typersDepth
       try {
@@ -152,7 +175,7 @@ trait FlatMixin { self: Mixin =>
             current(k) match {
               case dd: DefDef if dd.symbol.name.endsWith(nme.LAZY_SLOW_SUFFIX) =>
                 val r = tr.nullLazyFields(dd)
-                if (r ne dd) { m.set(k, in, exportChunk(r)); lazyRedone += 1; replaced += 1 }
+                if (r ne dd) { m.set(k, out, exportChunk(r)); lazyRedone += 1; replaced += 1 }
               case _ =>
             }
             k += 1
@@ -165,6 +188,7 @@ trait FlatMixin { self: Mixin =>
           var c = tmpl + 1
           ps.foreach { p =>
             if (b.tag(c) != Tags.TYPETREE) throw new Unsupported("parent is not a TypeTree")
+            if (undo ne null) undo.row(b, c)
             b.tpe(c) = p; b.orig(c) = templ.pos; b.flags(c) = (b.flags(c) | FlatBuf.DIRTY).toByte
             parentsSet += 1
             c += 1
@@ -178,11 +202,11 @@ trait FlatMixin { self: Mixin =>
           while (k >= 0) {
             val a = as.head; val o = os.head
             if (a eq null) { m.remove(k); removed += 1 }
-            else if (a ne o) { m.set(k, in, exportChunk(a)); replaced += 1 }
+            else if (a ne o) { m.set(k, out, exportChunk(a)); replaced += 1 }
             as = as.tail; os = os.tail; k -= 1
           }
           var j = 0
-          newDefs.foreach { d => m.insert(j, in, exportChunk(d)); j += 1 }
+          newDefs.foreach { d => m.insert(j, out, exportChunk(d)); j += 1 }
           inserted += j
           if (clazz.isTrait) markStaticImpls(newDefs ::: aligned.filter(_ ne null))
           editNs += System.nanoTime - t3
