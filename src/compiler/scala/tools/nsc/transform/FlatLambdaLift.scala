@@ -25,32 +25,18 @@ import Tags._
 trait FlatLambdaLift { self: LambdaLift =>
   import global._
 
-  private object flatTrees extends FlatTrees {
-    val global: self.global.type = self.global
-    /**
-     * As the tree rewrite's `setType(lifted(tree.tpe))`: a row whose type column differs from its tree's gives the tree
-     * that type, in place when the tree is reused. A leaf marked changed only for its type is its own tree.
-     */
-    override def importTree(b: FlatBuf, i: Int): Tree = {
-      val o = b.orig(i)
-      val t = o match {
-        case ot: Tree if b.size(i) == 1 && (b.flags(i) & FlatBuf.DIRTY) != 0 && retypedLeaf(b.tag(i)) => ot
-        case _ => super.importTree(b, i)
-      }
-      b.tpe(i) match {
-        case tp: Type if (t.tpe ne tp) && (t ne EmptyTree) => t.setType(tp)
-        case _ =>
-      }
-      t
-    }
-    private def retypedLeaf(t: Byte) = t == IDENT || t == THIS || t == LITERAL || t == TYPETREE
-  }
+  /** As the tree rewrite's `setType(lifted(tree.tpe))`. */
+  private object flatTrees extends RetypingTrees { val global: self.global.type = self.global }
 
-  private[this] val in = new FlatBuf(1 << 14)
-  /** Chunks of the members the flat rewrite copied. */
-  private[this] val store = new FlatBuf(1 << 12)
-  /** Chunks of lifted definitions the flat rewrite copied. */
-  private[this] val liftStore = new FlatBuf(1 << 12)
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  private[this] val ownStore = new FlatBuf(1 << 12)
+  private[this] val ownLiftStore = new FlatBuf(1 << 12)
+  /** The unit's rows; under `-Yflat-window6` the kept form's export. */
+  private[this] var in = ownIn
+  /** Chunks of the members the flat rewrite copied; under `-Yflat-window6` the kept form's store. */
+  private[this] var store = ownStore
+  /** Chunks of lifted definitions the flat rewrite copied; under `-Yflat-window6` one buffer per unit, kept with the form. */
+  private[this] var liftStore = ownLiftStore
 
   private object llStats {
     var flatUnits, mixedUnits, fallbackUnits, flatClassCount, untouchedClasses, treeClasses, mismatches, retypeBugs, writeMismatches = 0
@@ -76,11 +62,12 @@ trait FlatLambdaLift { self: LambdaLift =>
   class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      flatApply(unit)
+      flatApply(unit, this)
       llStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
       llStats.reset()
+      window.startPhase(phaseName)
       super.run()
       import llStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
@@ -95,17 +82,24 @@ trait FlatLambdaLift { self: LambdaLift =>
     }
   }
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import llStats._
     val lifter = new LambdaLifter(unit)
     val t0 = System.nanoTime
     lifter.computeFreeVars()
     val t1 = System.nanoTime
     analysisNs += t1 - t0
-    in.clear()
+    var form: UnitForm = null
     try {
-      flatTrees.exportTree(unit.body, in)
-      if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
+      if (window.six) {
+        form = window.formOf(unit)
+        in = form.buf; store = form.store; liftStore = new FlatBuf(256)
+      } else {
+        in = ownIn; store = ownStore; liftStore = ownLiftStore
+        in.clear(); store.clear(); liftStore.clear()
+        flatTrees.exportTree(unit.body, in)
+        if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
+      }
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; unitReasons(u.reason) += 1
@@ -118,7 +112,6 @@ trait FlatLambdaLift { self: LambdaLift =>
     val t2 = System.nanoTime
     exportNs += t2 - t1
 
-    store.clear(); liftStore.clear()
     val pass = new UnitPass(lifter)
     afterOwnPhase(pass.pkg(in, 0, Nil))
     rowsWritten += store.n + liftStore.n
@@ -142,7 +135,9 @@ trait FlatLambdaLift { self: LambdaLift =>
     // The tree rewrite consumes the lifted-definition buffer of each class it reaches; the flat classes' are empty.
     if (!check) lifter.liftedDefs --= pass.flatClassSyms
     pass.applySymbolWrites(check)
-    val result = pass.importPackage(in, 0)
+    val result =
+      if ((form ne null) && window.afterLambdaLift(form, pass.topReplaced)) window.finish(unit, form, ph)
+      else { if (form ne null) window.drop(unit); pass.importPackage(in, 0) }
     importNs += System.nanoTime - t5
     lifter.checkLiftedDefsEmpty()
 
@@ -154,7 +149,7 @@ trait FlatLambdaLift { self: LambdaLift =>
       val d = flatTrees.diff(result, expected)
       if (d != null) { mismatches += 1; reporter.echo(s"flat lambdalift mismatch in ${unit.source}: $d") }
     }
-    unit.body = result
+    if (result ne null) unit.body = result
   }
 
   /** A top-level class that takes scalac's rewrite: its tree, the packages around it, and its row in `in`. */

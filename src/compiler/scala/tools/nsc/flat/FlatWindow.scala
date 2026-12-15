@@ -25,6 +25,29 @@ final class UnitForm(val buf: FlatBuf, val store: FlatBuf) {
 }
 
 /**
+ * As lambdalift's tree rewrite, which gives each tree `lifted` of its type: a row whose type column differs from its
+ * tree's gives the tree that type, in place when the tree is reused. A leaf marked changed only for its type is its own
+ * tree, and is no longer marked once imported.
+ */
+abstract class RetypingTrees extends FlatTrees {
+  import global._
+  override def importTree(b: FlatBuf, i: Int): Tree = {
+    val t = b.orig(i) match {
+      case ot: Tree if b.size(i) == 1 && (b.flags(i) & FlatBuf.DIRTY) != 0 && retypedLeaf(b.tag(i)) =>
+        b.flags(i) = (b.flags(i) & ~FlatBuf.DIRTY).toByte
+        ot
+      case _ => super.importTree(b, i)
+    }
+    b.tpe(i) match {
+      case tp: Type if (t.tpe ne tp) && (t ne EmptyTree) => t.setType(tp)
+      case _ =>
+    }
+    t
+  }
+  private def retypedLeaf(t: Byte) = t == Tags.IDENT || t == Tags.THIS || t == Tags.LITERAL || t == Tags.TYPETREE
+}
+
+/**
  * Measurement only (`-Yflat-window`): one export per unit before the first flat phase of the window and one import after
  * the last, with the flat form kept between them. Each flat phase still runs in its own phase slot, over all units, so
  * symbol reads see the phase they see today.
@@ -40,10 +63,13 @@ abstract class FlatWindow {
   object trees extends FlatTrees { val global: FlatWindow.this.global.type = FlatWindow.this.global }
 
   /**
-   * The phases of the window, in order: constructors to cleanup, or under [[six]] also delambdafy, which runs only when
-   * lambdas are compiled to methods (`-Ydelambdafy:method`).
+   * The phases of the window, in order: constructors to cleanup, or under [[six]] lambdalift to cleanup and delambdafy,
+   * which runs only when lambdas are compiled to methods (`-Ydelambdafy:method`).
    */
-  def phaseNames: List[String] = if (six && settings.Ydelambdafy.value == "method") FlatWindow.sixPhases else FlatWindow.fourPhases
+  def phaseNames: List[String] =
+    if (!six) FlatWindow.fourPhases
+    else if (settings.Ydelambdafy.value == "method") FlatWindow.sixPhases
+    else FlatWindow.fivePhases
 
   /** `-Yflat-window6`, or the system property `scalac.flat.window6`: the window reaches from lambdalift to delambdafy. */
   def six: Boolean = settings.YflatWindow6.value || FlatWindow.sysprop6
@@ -63,13 +89,13 @@ abstract class FlatWindow {
   private[this] val forms = perRunCaches.newMap[CompilationUnit, UnitForm]()
 
   object stats {
-    var exports, imports, adopted, restores, released, dropped = 0
-    var exportRows, capacityRows, adoptedRows, storeRows = 0L
-    var exportNs, importNs, adoptNs, snapshotNs = 0L
+    var exports, imports, adopted, restores, released, dropped, refreshed, reexported = 0
+    var exportRows, capacityRows, adoptedRows, storeRows, refreshedRows = 0L
+    var exportNs, importNs, adoptNs, snapshotNs, refreshNs = 0L
     def reset(): Unit = {
-      exports = 0; imports = 0; adopted = 0; restores = 0; released = 0; dropped = 0
-      exportRows = 0; capacityRows = 0; adoptedRows = 0; storeRows = 0
-      exportNs = 0; importNs = 0; adoptNs = 0; snapshotNs = 0
+      exports = 0; imports = 0; adopted = 0; restores = 0; released = 0; dropped = 0; refreshed = 0; reexported = 0
+      exportRows = 0; capacityRows = 0; adoptedRows = 0; storeRows = 0; refreshedRows = 0
+      exportNs = 0; importNs = 0; adoptNs = 0; snapshotNs = 0; refreshNs = 0
     }
   }
 
@@ -169,6 +195,96 @@ abstract class FlatWindow {
       t
   }
 
+  private[this] lazy val retyping = new RetypingTrees { val global: FlatWindow.this.global.type = FlatWindow.this.global }
+
+  /**
+   * At the end of lambdalift for the form `f`: the top-level classes that took the tree rewrite, `replaced` by their row in
+   * `f.buf`, are exported into the store, and every chunk the flat rewrite changed is imported as lambdalift's importer
+   * imports it and adopted, as are the classes and packages around it. The form then reads as a fresh export of
+   * lambdalift's result, which is what constructors and the uninitialised-read check read. Returns false, with the form's
+   * rows as they were, if a replaced class cannot be exported; the unit then leaves the window.
+   */
+  def afterLambdaLift(f: UnitForm, replaced: collection.Map[Int, Tree]): Boolean = {
+    val t0 = System.nanoTime
+    f.classesInMembers = 0
+    if (replaced.nonEmpty) {
+      val sets = mutable.ArrayBuffer.empty[(Members, Int, Int)]
+      try replaced.foreach { case (row, t) => val (m, k) = entryOf(f.buf, 0, row); sets += ((m, k, exportToStore(f, t))) }
+      catch { case _: Unsupported => return false }
+      sets.foreach { case (m, k, s) => m.set(k, f.store, s) }
+    }
+    refresh(f, f.buf, 0)
+    stats.refreshNs += System.nanoTime - t0
+    true
+  }
+
+  /** The table and index of the entry for row `row` of `b` among the package tables under the package at row `i` of `b`. */
+  private def entryOf(b: FlatBuf, i: Int, row: Int): (Members, Int) = {
+    val m = Members.of(b, i)
+    var k = 0
+    while (k < m.count) {
+      val mb = m.buf(k); val s = m.start(k)
+      if ((mb eq b) && s == row) return (m, k)
+      if (mb.tag(s) == Tags.PACKAGEDEF) { val r = entryOf(mb, s, row); if (r ne null) return r }
+      k += 1
+    }
+    null
+  }
+
+  private def stale(b: FlatBuf, i: Int): Boolean = (b.flags(i) & FlatBuf.DIRTY) != 0 || !b.orig(i).isInstanceOf[Tree]
+
+  private def adopt(b: FlatBuf, i: Int): Unit = { retyping.adoptTree(b, i); stats.refreshed += 1; stats.refreshedRows += b.size(i) }
+
+  /**
+   * Member `k` of `m`, a chunk lambdalift changed: adopted, or if lambdalift carried a tree as an opaque row (a proxy
+   * parameter or field, a static qualifier), imported and exported again into the store, as the later phases read those
+   * rows' symbols.
+   */
+  private def refreshMember(f: UnitForm, m: Members, k: Int): Unit = {
+    val b = m.buf(k); val s = m.start(k); val e = s + b.size(s)
+    var r = s
+    while (r < e && b.tag(r) != Tags.OPAQUE) r += 1
+    if (r == e) adopt(b, s)
+    else {
+      val t = retyping.importTree(b, s)
+      stats.refreshed += 1; stats.refreshedRows += b.size(s); stats.reexported += 1
+      m.set(k, f.store, exportToStore(f, t))
+    }
+  }
+
+  /**
+   * Adopts the stale chunks of the package or class at row `i` of `b` and of what it contains, then the package or class
+   * itself if anything in it changed. Returns whether it did.
+   */
+  private def refresh(f: UnitForm, b: FlatBuf, i: Int): Boolean = {
+    val m = Members.of(b, i)
+    var changed = m.changed || (b.flags(i) & FlatBuf.DIRTY) != 0
+    if (b.tag(i) == Tags.CLASSDEF) {
+      val t = i + 1
+      if ((b.flags(t) & FlatBuf.DIRTY) != 0) changed = true
+      // The parents and the self definition.
+      var c = t + 1; var n = b.n1(t) + 1
+      while (n > 0) { if (stale(b, c)) { adopt(b, c); changed = true }; c += b.size(c); n -= 1 }
+    }
+    var k = 0
+    while (k < m.count) {
+      val mb = m.buf(k); val s = m.start(k)
+      if (Driver.isStructural(mb, s)) { if (refresh(f, mb, s)) changed = true }
+      // A proxy field is an opaque row with its tree as `orig`.
+      else if (stale(mb, s) || mb.tag(s) == Tags.OPAQUE) { refreshMember(f, m, k); changed = true }
+      k += 1
+    }
+    if (changed) {
+      val t = retyping.importTree(b, i)
+      b.orig(i) = t; b.flags(i) = (b.flags(i) & ~FlatBuf.DIRTY).toByte
+      t match {
+        case cd: ClassDef => b.orig(i + 1) = cd.impl; b.flags(i + 1) = (b.flags(i + 1) & ~FlatBuf.DIRTY).toByte
+        case _ =>
+      }
+    }
+    changed
+  }
+
   /** The member tables under the package at row 0 of `f.buf`, with their contents, to undo a phase that falls back midway. */
   final class Snapshot(f: UnitForm) {
     private[this] val tables = mutable.ArrayBuffer.empty[(Members, Members)]
@@ -201,8 +317,8 @@ abstract class FlatWindow {
     import stats._
     def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
     s"flat window: $exports exports ($exportRows rows written, $capacityRows rows allocated for exports, $storeRows rows in stores at import), $imports imports, " +
-      s"$adopted chunks imported for a later phase ($adoptedRows rows), $restores units restored and $released imported for a tree phase, $dropped left the window early; " +
-      s"export ${ms(exportNs)}, import ${ms(importNs)}, chunk imports ${ms(adoptNs)}, snapshots ${ms(snapshotNs)}"
+      s"$adopted chunks imported for a later phase ($adoptedRows rows), $refreshed chunks imported after lambdalift ($refreshedRows rows, $reexported of them exported again), $restores units restored and $released imported for a tree phase, $dropped left the window early; " +
+      s"export ${ms(exportNs)}, import ${ms(importNs)}, chunk imports ${ms(adoptNs)}, imports after lambdalift ${ms(refreshNs)}, snapshots ${ms(snapshotNs)}"
   }
 
   /** Statistics lines go to the file named by the system property `scalac.flat.log`, else to the console. */
@@ -211,7 +327,8 @@ abstract class FlatWindow {
 
 object FlatWindow {
   private val fourPhases = List("constructors", "flatten", "mixin", "cleanup")
-  private val sixPhases = fourPhases :+ "delambdafy"
+  private val fivePhases = "lambdalift" :: fourPhases
+  private val sixPhases = fivePhases :+ "delambdafy"
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.window")
   private val sysprop6 = java.lang.Boolean.getBoolean("scalac.flat.window6")
   private val statsFile = System.getProperty("scalac.flat.log")

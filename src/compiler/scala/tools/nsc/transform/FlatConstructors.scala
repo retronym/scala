@@ -534,6 +534,16 @@ trait FlatConstructors { self: Constructors =>
           i += 1
         }
       }
+      // A class's rows hold its members only in a fresh export; under `-Yflat-window6` lambdalift has moved them.
+      def scanClass(b: FlatBuf, s: Int): Unit = Members.of(b, s) match {
+        case null => scan(b, s, s + b.size(s))
+        case cm =>
+          val t = s + 1; var c = t + 1; var n = b.n1(t) + 1
+          while (n > 0) { c += b.size(c); n -= 1 }
+          scan(b, s, c)
+          var j = 0
+          while (j < cm.count) { val mb = cm.buf(j); val ms = cm.start(j); if (Driver.isStructural(mb, ms)) scanClass(mb, ms) else scan(mb, ms, ms + mb.size(ms)); j += 1 }
+      }
       k = 0
       while (k < m.count && omittables.nonEmpty) {
         val b = m.buf(k); val s = m.start(k)
@@ -543,7 +553,7 @@ trait FlatConstructors { self: Constructors =>
             // The primary constructor and moved trait accessor bodies are not read; an omittable outer accessor's body
             // is read only if the accessor is used.
             if (k != primary && !outerBodies.contains(ms) && !movesTraitAccessor(b, s)) scan(b, s, s + b.size(s))
-          case CLASSDEF => scan(b, s, s + b.size(s))
+          case CLASSDEF => scanClass(b, s)
           case _ => // fields keep no initialiser, other statements move into the constructor
         }
         k += 1
