@@ -606,7 +606,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
     }
   } // class LambdaLifter
 
-  private def addFree[A](sym: Symbol, free: List[A], original: List[A]): List[A] = {
+  private[transform] def addFree[A](sym: Symbol, free: List[A], original: List[A]): List[A] = {
     val prependFree = (
          !sym.isConstructor // this condition is redundant for now. It will be needed if we remove the second condition in 2.12.x
       && (settings.Ydelambdafy.value == "method" && sym.isDelambdafyTarget) // scala/bug#8359 Makes the lambda body a viable as the target MethodHandle for a call to LambdaMetafactory
