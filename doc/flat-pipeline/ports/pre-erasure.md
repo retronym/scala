@@ -1,6 +1,6 @@
 # The phases before erasure: a second flat window
 
-Status: survey of uncurry, fields, tailcalls and explicitouter on Pekko, and tailcalls ported as a standalone flat pass (`-Yflat-tailcalls`). Specialization is out of scope: every measurement here is taken with `-no-specialization` on both sides, and specialize is left out of the window. Erasure and posterasure are studied elsewhere and not touched.
+Status: survey of uncurry, fields, tailcalls and explicitouter on Pekko; tailcalls ported as a standalone flat pass (`-Yflat-tailcalls`); `-Yflat-window-pre` runs fields, tailcalls and explicitouter over one export per unit, byte-identical on the four corpora and 29 ms faster at the median than the three tree phases on Pekko (laptop), with nothing visible in the whole compile. Specialization is out of scope: every measurement here is taken with `-no-specialization` on both sides; with specialization on, the window ends after tailcalls and explicitouter runs on trees. Erasure and posterasure are studied elsewhere and not touched.
 
 The question is structural: in a window of flat phases before erasure, where would trees still be built, walked and exported, and how much of each phase's time is walking and rebuilding trees, which rows replace, rather than scalac's symbol and typer work, which they do not.
 
@@ -126,9 +126,41 @@ The pass without its export (scan, redo, import: about 14 ms) is a quarter of th
 
 For a window over fields, tailcalls and explicitouter to pay, one export and import (about 25 ms on the laptop for these rows) must cost less than the three passes save between them; tailcalls alone saves about that much.
 
+## The window
+
+`-Yflat-window-pre` (system property `scalac.flat.windowpre`) exports each unit at fields' start and imports it at the end of the window, before erasure. Under `-no-specialization` the window passes over specialize, whose transform does nothing then, and ends after explicitouter; otherwise it ends after tailcalls. It composes with `-Yflat-window7` and `-Yflat-fused`.
+
+- **Exporter.** An object is a class row whose symbol is the module until fields turns it into its module class's; nested objects are structural, like classes.
+- **fields.** Scalac's transformer walks packages and classes, so the fields, accessors, bitmaps and module accessors a class gains are scalac's own, appended to the member table; the `ValDef`s that become fields leave the table. A member goes through the transformer only if it is an accessor or a constant-typed val that fields rewrites, or a masked scan finds a local class, a lazy val or an accessor in it. On Pekko 965 of 31.5k members are kept and 416 rewritten; 888 members are added and 117 removed; 1,206 objects become classes.
+- **tailcalls.** As the standalone port, reading the window's form instead of its own export.
+- **explicitouter.** The transformer walks the form's current structure, imported as a skeleton whose trees the rows then take as theirs. A member is redone by the transformer if a masked scan finds a reference to an outer class's `this`, an inner class's constructor or a call to one, the pattern matcher's outer test, a type argument the outer type map changes, a class, or a tree carried whole; every other member keeps its rows, and a second scan makes the phase's flag writes (not private at a selection from another class or an `@inline` method, not protected at a selection without a super qualifier from a subclass, both at every tree with a type symbol) through the transformer's own methods for them. On Pekko 1,070 of 32.3k members are kept (603 for a local or anonymous class, 126 for an inner constructor call, 124 for an outer `this`, 97 inner constructors), 889 rewritten, 183 outer fields and accessors added; the flag scan reads 555k of 806k rows, but does work only for private or protected symbols.
+- **Unit-major order** (`-Yflat-fused`) covers fields and tailcalls; explicitouter runs phase-major over the kept forms. Explicitouter makes a private member public by expanding its name, and fields in another unit names the module var it clones from a trait's object after that object's name, so explicitouter may only start once every unit is through fields.
+
+`-Yflat-check` compares each phase node by node with the tree phase run on the same input, and the symbol writes: fields' flag writes are recorded under a mask of the bits the tree transform writes and restored around the tree run; explicitouter's flag decisions are recorded on both sides through the transformer's two flag methods and compared as sets. The node comparison treats an outer field that overloads its parent's as equal when the overloaded alternatives are the same, since each lookup makes a fresh overloaded symbol and type.
+
+Correctness: with `-no-specialization`, Pekko, library, reflect and compiler classfiles are identical to the tree build with the window alone, with `-Yflat-check` (0 mismatches, 0 decisions that differ), with `-Yflat-window7`, with `-Yflat-fused`, and with all three; with specialization on, the window (ending after tailcalls) is byte-identical to the cached baseline with and without the check. `FlatWindowPreTest` compares bytecode of a sample with outer references, objects, lazy vals and private and protected members. partest has not been run with it.
+
+Timing, warm, one JVM, Pekko to posterasure 14 times per setting alternating, compiles 3 to 14, `-no-specialization` on both sides, laptop load averages 10 to 20 (indicative), wall ms, median (min to max):
+
+| | tree | window |
+|---|---|---|
+| fields slot | 32.8 (28.2 to 43.2) | 38.9 (33.9 to 52.1) |
+| of which export | | 13.9 |
+| of which the pass | | 22.6, of which members added 10.1 and redo of kept members 8.2 |
+| tailcalls slot | 36.1 (31.4 to 52.1) | 9.4 (8.5 to 13.0): scan 3.4, redo 4.6 |
+| specialize slot (no-op) | 4.2 | 3.8 |
+| explicitouter slot | 58.3 (53.7 to 63.8) | 49.0 (45.2 to 101.6) |
+| of which structure, keep scan, flag scan | | 1.9, 3.2, 5.5 |
+| of which redo of kept members and added definitions | | 31.2 |
+| of which import before erasure | | 0.6 |
+| the four slots | 133.4 (116.8 to 192.5) | 104.5 (91.3 to 156.1) |
+| compile to posterasure | 2,163 | 2,139 |
+
+The window allocates 121 MB in these slots against 66 for the tree phases; the export alone is about 17 ms of the window's 104. Tailcalls gives the most back (27 ms), largely because the tree phase's eager labels are not made for members it does not keep. Fields is slower in the window by its export. Explicitouter saves 9 ms: its redo is three fifths of the slot, and over half the kept members are kept for a local or anonymous class, whose enclosing member is redone whole. Walking into such a class as structure, as packages and classes are walked, would leave only the members with an outer reference to redo. Uncurry, erasure and posterasure are unchanged.
+
 ## What would fall back
 
 - uncurry: everything, at the exporter (`ModuleDef`, curried `DefDef`s).
-- fields: units with a `ModuleDef` (330 of 423) until the exporter takes it.
+- fields: nothing on the four corpora; a member the exporter does not take after the transformer is carried as a tree.
 - tailcalls: nothing on Pekko or the compiler's own sources.
-- explicitouter: nothing at the exporter; in a pass, the outer tests of the pattern matcher and the type-argument map are rare (not counted separately) and could take the tree transformer per member, as tailcalls' kept members do.
+- explicitouter: nothing at the exporter; outer tests of the pattern matcher (7 members on Pekko) and type arguments with an outer `this` (50) take the tree transformer per member.
