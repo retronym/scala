@@ -31,7 +31,9 @@ trait FlatCleanUp { self: CleanUp =>
   private[this] var driver: Driver = null
 
   private object flatStats {
-    var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites, copiedMembers = 0
+    var flatUnits, sharedUnits, fallbackUnits, mismatches, rewrites, copiedMembers, fallbackMembers = 0
+    var memberFallbackNs = 0L
+    val memberReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     var flatRows, fallbackRows = 0L
     var exportNs, scanNs, copyNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     var copiedRows = 0L
@@ -67,7 +69,7 @@ trait FlatCleanUp { self: CleanUp =>
       flatStats.phaseNs += System.nanoTime - t0
     }
     override def run(): Unit = {
-      if (flatCleanupOn) { mini = new CleanUpMini; driver = new Driver(mini) }
+      if (flatCleanupOn) { mini = new CleanUpMini; driver = new Driver(mini); driver.fallback = memberFallback }
       super.run()
       import flatStats._
       mini = null; driver = null
@@ -77,7 +79,9 @@ trait FlatCleanUp { self: CleanUp =>
       if (flatCleanupOn) lines += s"flat cleanup: $flatUnits units ($flatRows rows, $rewrites rewrites, $sharedUnits units unchanged) flat, $fallbackUnits units ($fallbackRows rows) fell back; " +
         s"export ${ms(exportNs)}, scan in place ${ms(scanNs)}, copying scan of $copiedMembers members ($copiedRows rows) ${ms(copyNs)}, import ${ms(importNs)}, tree cleanup of fallback units ${ms(fallbackNs)}" +
         (if (flatCheckOn) s"; tree cleanup of the flat units ${ms(treeNs)}; $mismatches mismatches" else "")
+      if (flatCleanupOn) lines += s"flat cleanup: $fallbackMembers members of flat units took the tree cleanup, ${ms(memberFallbackNs)}"
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      memberReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  member fallback: $n x $r" }
       if (statsFile == null) lines.foreach(reporter.echo(_))
       else {
         val w = new java.io.FileWriter(statsFile, true)
@@ -98,12 +102,13 @@ trait FlatCleanUp { self: CleanUp =>
       val t1 = System.nanoTime
       exportNs += t1 - t0
       // Members are scanned in place; only a member in which a hook replaces a node is copied.
-      mini.unit = unit
+      mini.startUnit(unit)
       val redoNs0 = driver.redoNs; val redoneRows0 = driver.redoneRows; val redone0 = driver.redoneMembers; val edits0 = driver.edits
+      val fallbackNs0 = memberFallbackNs
       val changed = driver.scanUnit(in, 0, store)
       val t2 = System.nanoTime
       val redoNs = driver.redoNs - redoNs0
-      scanNs += (t2 - t1) - redoNs; copyNs += redoNs
+      scanNs += (t2 - t1) - redoNs - (memberFallbackNs - fallbackNs0); copyNs += redoNs
       copiedRows += driver.redoneRows - redoneRows0; copiedMembers += driver.redoneMembers - redone0; rewrites += driver.edits - edits0
       val result =
         if (!changed) { sharedUnits += 1; unit.body }
@@ -137,6 +142,39 @@ trait FlatCleanUp { self: CleanUp =>
 
   private val verbose = System.getProperty("scalac.flat.verbose") != null
 
+  /**
+   * A member whose hooks throw `Unsupported` takes the tree cleanup alone: it is transformed as the tree cleanup would
+   * transform it in its class, and the static members that adds go to the front of the class, in the order they were
+   * added. A member of a nested class, or one that adds static initialisers, sends the unit to the tree cleanup.
+   */
+  private object memberFallback extends Driver.Fallback {
+    def member(m: Members, k: Int, store: FlatBuf, t: Throwable): Int = t match {
+      case u: Unsupported =>
+        import flatStats._
+        val templ = mini.templates.get(m)
+        val orig = m.buf(k).orig(m.start(k))
+        if (templ == null || !templ.symbol.owner.owner.isPackageClass || !orig.isInstanceOf[Tree]) return -1
+        val t0 = System.nanoTime
+        if (mini.memberCounters != null) setFreshCounters(mini.unit, mini.memberCounters)
+        val (t1, statics, inits) = newTransformer(mini.unit).asInstanceOf[CleanUpTransformer].transformMember(templ, orig.asInstanceOf[Tree])
+        if (inits.nonEmpty) throw new Unsupported("static initialiser")
+        var at = store.n
+        flatTrees.exportTree(t1, store)
+        m.set(k, store, at)
+        var front: Int = mini.staticsAdded.getOrDefault(m, 0)
+        for (st <- statics) {
+          at = store.n; flatTrees.exportTree(st, store)
+          m.insert(front, store, at); front += 1
+        }
+        mini.staticsAdded.put(m, front)
+        fallbackMembers += 1; memberReasons(u.reason) += 1
+        if (verbose) reporter.echo(s"flat cleanup member fallback in ${mini.unit.source}: ${u.reason}")
+        memberFallbackNs += System.nanoTime - t0
+        k + statics.length
+      case _ => -1
+    }
+  }
+
   private lazy val countersMethod = {
     val m = classOf[scala.reflect.internal.util.FreshNameCreator].getDeclaredMethod("counters")
     m.setAccessible(true); m
@@ -161,7 +199,12 @@ trait FlatCleanUp { self: CleanUp =>
         map(x) = y
         x.name == y.name && x.flags == y.flags && sameSym(x.owner, y.owner) && sameType(x.info, y.info) && x.pos == y.pos
     })
-    def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && (x =:= y)
+    def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && ((x =:= y) || ((x, y) match {
+      case (ConstantType(c), ConstantType(d)) => sameConstant(c, d)
+      case _ => false
+    }))
+    /** A type constant may hold a method type with fresh parameters (the reflective call's `dummyMethodType`). */
+    def sameConstant(c: Constant, d: Constant): Boolean = c == d || c.tag == ClazzTag && d.tag == ClazzTag && sameType(c.typeValue, d.typeValue)
     def diff(a: Tree, b: Tree): String =
       if (a eq b) null
       else if (a.getClass ne b.getClass) s"${a.shortClass} vs ${b.shortClass}: $a vs $b"
@@ -170,7 +213,7 @@ trait FlatCleanUp { self: CleanUp =>
       else if (a.pos != b.pos) s"position of ${a.shortClass}: ${a.pos} vs ${b.pos} in $a"
       else {
         val same = (a, b) match {
-          case (Literal(x), Literal(y)) => x == y
+          case (Literal(x), Literal(y)) => sameConstant(x, y)
           case (x: NameTree, y: NameTree) => x.name == y.name
           case _ => true
         }
@@ -189,7 +232,7 @@ trait FlatCleanUp { self: CleanUp =>
 
   private final class CleanUpMini extends MiniPhase {
     var unit: CompilationUnit = null
-    onEnter(APPLY, MATCH)
+    onEnter(APPLY, MATCH, CLASSDEF, TEMPLATE)
     onLeave(APPLY, CLASSDEF, APPLYDYNAMIC, LITERAL, MATCH)
 
     private[this] val rd = currentRun.runDefinitions
@@ -231,10 +274,34 @@ trait FlatCleanUp { self: CleanUp =>
       case _ => -1
     }
 
-    override def startMember(): Unit = { depth = 0; listLimit = 8; inner = -1; plans.clear(); switchDepth = 0 }
+    override def startMember(): Unit = {
+      depth = 0; listLimit = 8; inner = -1; plans.clear(); switchDepth = 0; memberCounters = null
+      while (classDepth > 0 && !structural(classDepth - 1)) classDepth -= 1
+    }
 
-    override def enter(in: FlatBuf, i: Int): Unit =
-      if (in.tag(i) == MATCH) enterMatch(in, i) else enterApply(in, i)
+    override def enter(in: FlatBuf, i: Int): Unit = (in.tag(i): @annotation.switch) match {
+      case APPLY    => enterApply(in, i)
+      case MATCH    => enterMatch(in, i)
+      case CLASSDEF =>
+        if (classDepth == classes.length) { classes = java.util.Arrays.copyOf(classes, classDepth * 2); structural = java.util.Arrays.copyOf(structural, classDepth * 2) }
+        classes(classDepth) = in.sym(i).asInstanceOf[Symbol]; structural(classDepth) = Driver.isStructural(in, i); classDepth += 1
+      case TEMPLATE =>
+        in.aux(i) match { case m: Members => templates.put(m, in.orig(i).asInstanceOf[Template]) case _ => }
+      case _ =>
+    }
+
+    // The enclosing classes, innermost last, and whether each has a member table.
+    private[this] var classes = new Array[Symbol](8)
+    private[this] var structural = new Array[Boolean](8)
+    private[this] var classDepth = 0
+    private def currentClass: Symbol = classes(classDepth - 1)
+    def startUnit(u: CompilationUnit): Unit = { unit = u; classDepth = 0; templates.clear(); staticsAdded.clear() }
+    /** The number of static members added to the front of each member table by falling back. */
+    val staticsAdded = new java.util.IdentityHashMap[Members, Integer]
+    /** The template of each member table, for falling back one member at a time. */
+    val templates = new java.util.IdentityHashMap[Members, Template]
+    /** Fresh-name counters before the current member drew a name, or null. */
+    var memberCounters: Map[String, Long] = null
 
     // ---- String switches ----
 
@@ -315,6 +382,7 @@ trait FlatCleanUp { self: CleanUp =>
         case _ => throw new Unsupported("String switch on a tree with tag " + b.tag(x))
       }
       val cs = new SwitchCases(b, m)
+      if (memberCounters == null) memberCounters = freshCounters(unit)
       val defaultName = unit.freshTermName("defaultCase")
       val endName = unit.freshTermName("matchEnd")
       val caseNames = Array.fill(cs.rows.length)(unit.freshTermName("case"))
@@ -429,6 +497,7 @@ trait FlatCleanUp { self: CleanUp =>
           val mark = marks(depth)
           if (mark >= 0) { listLimit += mark; consList(o, n) } else leaveApply(o, n)
         case CLASSDEF =>
+          classDepth -= 1
           if (genBCode.codeGen.CodeGenImpl.isJavaEntryPoint(sym(n), unit, mainClass)) entryPoints += sym(n)
         case APPLYDYNAMIC =>
           if (sym(n).owner.isRefinementClass) throw new Unsupported("reflective call")
@@ -532,9 +601,18 @@ trait FlatCleanUp { self: CleanUp =>
         val target = boxedClass(sym(boxer).companion)
         staticCall(o, tree0, arg, target.companionModule.info.decl(sel.name.asInstanceOf[Name]))
 
-      // The case below needs a new member: the unit takes the tree cleanup.
-      case FApply(fun, _) if sym(fun) eq symbolApply =>
-        throw new Unsupported("Symbol literal")
+      // Symbol("a")  ~>  an invokedynamic call site for the symbol
+      case FApply(fun @ FSelect(qual), Args1(arg))
+      if (sym(fun) eq symbolApply) && arg.tag == LITERAL && arg.name.asInstanceOf[Constant].value.isInstanceOf[String] &&
+        !currentClass.isTrait && treeInfo.isQualifierSafeToElide(tree(qual)) =>
+        val funPos = origTree(fun).pos; val orig = origTree(tree0)
+        val a = arg.i - tree0.i
+        val s = o.detach(tree0.i)
+        o.open(APPLYDYNAMIC, null, null, null, new AttrsOf(orig))
+        o.leaf(IDENT, SymbolLiteral_dummy, SymbolLiteral_dummy.info, SymbolLiteral_dummy.name, funPos)
+        o.leaf(LITERAL, null, null, Constant(SymbolLiteral_bootstrap), null)
+        o.copySubtree(s, a)
+        o.close()
       case _ =>
     }
 

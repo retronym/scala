@@ -63,6 +63,23 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL with Flat
         else deriveTemplate(templ)(body => staticConstructor(body, localTyper, templ.pos)(newStaticInits.toList) :: body)
       finally clearStatics()
     }
+    /**
+     * `member` of the template `templ` of a top-level class, transformed as `transformTemplate` would transform it,
+     * and the static members it adds to the class, transformed. For a flat cleanup that falls back one member at a time.
+     */
+    private[transform] def transformMember(templ: Template, member: Tree): (Tree, List[Tree], List[Tree]) = {
+      val cls = templ.symbol.owner
+      atOwner(cls) {
+        val saved = typers.depth
+        typers.enter(templ, cls)
+        try {
+          clearStatics()
+          val t = transform(member)
+          (t, transformTrees(newStaticMembers.toList), newStaticInits.toList)
+        } finally { typers.depth = saved; clearStatics() }
+      }
+    }
+
     private def mkTerm(prefix: String): TermName = unit.freshTermName(prefix)
 
     // A typer for the template being transformed, made when `localTyper` is next read.
