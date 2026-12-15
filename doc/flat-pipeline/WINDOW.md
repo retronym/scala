@@ -28,7 +28,7 @@ Each flat phase alone exports `unit.body` and imports its result, and export cos
 
 ## Seven phases: `-Yflat-window7`
 
-`-Yflat-window7` (system property `scalac.flat.window7`) implies `-Yflat-posterasure` and `-Yflat-window6`, and exports each unit at the start of posterasure. Lambdalift reads its input by row position, so posterasure leaves a fresh export of its result: it retypes rows and their trees in place, and a unit with a rewrite has its rewritten chunks adopted and its rows copied into one new buffer. Under `-Xasync` the async phase sits between posterasure and lambdalift and the window ends after posterasure.
+`-Yflat-window7` (system property `scalac.flat.window7`) implies `-Yflat-posterasure` and `-Yflat-window6`, and exports each unit at the start of posterasure. Lambdalift reads its input by row position, so posterasure leaves a fresh export of its result: it retypes trees as the export reaches them, so their rows are written with posterasure's types, and a unit with a rewrite has its rewritten chunks adopted and its rows copied into one new buffer. Under `-Xasync` the async phase sits between posterasure and lambdalift and the window ends after posterasure.
 
 ## `unit.body` between the phases
 

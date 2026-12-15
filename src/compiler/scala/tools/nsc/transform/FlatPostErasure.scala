@@ -19,7 +19,7 @@ import Tags._
 
 /**
  * Measurement only: posterasure over flat trees (`-Yflat-posterasure`). Types lose their `ErasedValueType`s in place,
- * in the type column and on the tree a row was exported from, as the tree phase sets them on its trees; the peephole
+ * on each tree as the export reaches it, so the type column is written already mapped, as the tree phase sets them on its trees; the peephole
  * rewrites run as a mini-phase over the members that have one. Under `-Yflat-window7` posterasure is the window's
  * first phase, and its result must read as a fresh export, which is what lambdalift reads: a unit with a rewrite is
  * imported and exported again.
@@ -100,6 +100,7 @@ trait FlatPostErasure { self: PostErasure =>
       peStats.reset()
       if (flatPosterasureOn) window.startPhase(phaseName)
       cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
+      scanAfterExport = java.lang.Boolean.getBoolean("scalac.flat.pe.scan")
     }
     def end(): Unit = {
       cache = null; ownIn.clear(); ownStore.clear(); scratch.clear()
@@ -183,11 +184,17 @@ trait FlatPostErasure { self: PostErasure =>
     treeNs += t0a - t0
     var form: UnitForm = null
     var in: FlatBuf = null
+    if (asInstanceOfSym eq null) asInstanceOfSym = Object_asInstanceOf
+    val hook = if (scanAfterExport) null else new Retyper
     try {
-      if (window.seven) { form = window.formOf(unit); in = form.buf }
-      else {
+      if (window.seven) {
+        window.trees.exportHook = hook
+        try form = window.formOf(unit) finally window.trees.exportHook = null
+        in = form.buf
+      } else {
         in = ownIn; in.reset(); ownStore.reset()
-        flatTrees.exportTree(unit.body, in)
+        flatTrees.exportHook = hook
+        try flatTrees.exportTree(unit.body, in) finally flatTrees.exportHook = null
         if (!Driver.isStructural(in, 0) || in.tag(0) != PACKAGEDEF) throw new Unsupported("unit is not a package")
       }
     } catch {
@@ -201,9 +208,9 @@ trait FlatPostErasure { self: PostErasure =>
     }
     val t1 = System.nanoTime
     exportNs += t1 - t0a
-    if (asInstanceOfSym eq null) asInstanceOfSym = Object_asInstanceOf
 
-    val cands = retype(in)
+    // A form kept from before posterasure, if the window ever had one, was not exported through the hook.
+    val cands = if (hook != null && hook.rows > 0) { peStats.retyped += hook.retyped; hook.cands } else retype(in)
     val t2 = System.nanoTime
     retypeNs += t2 - t1
     rows += in.n
@@ -362,6 +369,40 @@ trait FlatPostErasure { self: PostErasure =>
       } catch { case u: Unsupported => mini.fallback(m, k, store, owner, u) }
   }
 
+  /** Measurement only: the system property `scalac.flat.pe.scan` retypes in a scan after the export rather than during it. */
+  private[this] var scanAfterExport = false
+
+  /**
+   * During the export: sets each tree's type to `elimErasedValueType` of it before its row is written, and collects the
+   * applications whose shape a rewrite may match, as [[retype]] does after it.
+   */
+  private final class Retyper extends ExportHook {
+    val cands = new Candidates
+    var rows, retyped = 0
+    private[this] val cast = asInstanceOfSym
+    private[this] val ctor = nme.CONSTRUCTOR
+    def enter(tree: AnyRef, row: Int): Unit = {
+      val t = tree.asInstanceOf[Tree]
+      rows += 1
+      val tp = t.tpe
+      if (tp ne null) { val r = elim(tp); if (r ne tp) { t.setType(r); retyped += 1 } }
+      t match {
+        case a: Apply => a.fun match {
+          case f: TypeApply => if (f.symbol eq cast) cands.add(row)
+          case f: Select => f.qualifier match {
+            case q: Apply => q.fun match {
+              case c: Select if (c.name eq ctor) && c.qualifier.isInstanceOf[New] => cands.add(row)
+              case _ =>
+            }
+            case _ =>
+          }
+          case _ =>
+        }
+        case _ =>
+      }
+    }
+  }
+
   /** Rows of applications that a rewrite may match. */
   private final class Candidates {
     var rows = new Array[Int](16)
@@ -371,7 +412,7 @@ trait FlatPostErasure { self: PostErasure =>
 
   /**
    * Sets each row's type to `elimErasedValueType` of it, in the type column and on its tree, over the rows of a fresh
-   * export. Returns the applications whose shape a rewrite may match.
+   * export. Returns the applications whose shape a rewrite may match. Used when the export did not retype ([[Retyper]]).
    */
   private def retype(b: FlatBuf): Candidates = {
     val cands = new Candidates
