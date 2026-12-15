@@ -34,23 +34,6 @@ trait FlatLambdaLift { self: LambdaLift =>
 
   private object flatTrees extends FlatTrees {
     val global: self.global.type = self.global
-    /**
-     * As the tree rewrite's `setType(lifted(tree.tpe))`: a row whose type column differs from its tree's gives the tree
-     * that type, in place when the tree is reused. A leaf marked changed only for its type is its own tree.
-     */
-    override def importTree(b: FlatBuf, i: Int): Tree = {
-      val o = b.orig(i)
-      val t = o match {
-        case ot: Tree if b.size(i) == 1 && (b.flags(i) & FlatBuf.DIRTY) != 0 && retypedLeaf(b.tag(i)) => ot
-        case _ => super.importTree(b, i)
-      }
-      b.tpe(i) match {
-        case tp: Type if (t.tpe ne tp) && (t ne EmptyTree) => t.setType(tp)
-        case _ =>
-      }
-      t
-    }
-    private def retypedLeaf(t: Byte) = t == IDENT || t == THIS || t == LITERAL || t == TYPETREE
   }
 
   private[this] val in = new FlatBuf(1 << 14)
@@ -370,6 +353,7 @@ trait FlatLambdaLift { self: LambdaLift =>
     /** `lifted(tp)`. A reference to a class with a `this` prefix and no arguments, the commonest type, is its own result. */
     private def liftedCached(tp: Type): Type = tp match {
       case tr: TypeRef if tr.args.isEmpty && tr.pre.isInstanceOf[ThisType] => tp
+      case NoType => tp
       case _ =>
         val c = liftedCache.get(tp)
         if (c ne null) c else { val l = lifted(tp); liftedCache.put(tp, l); l }
@@ -695,34 +679,29 @@ trait FlatLambdaLift { self: LambdaLift =>
         hdr
       }
 
-      private[this] var retypeStack = new Array[Int](64)
       /** Whether the member being rewritten defines a local class, so that `lifted` can change a type in it. */
       private[this] var retypeOn = true
 
-      /** `setType(lifted(tpe))` on rows `[from, to)` of `rb`, marking each changed row and its ancestors in the range. */
+      /**
+       * `setType(lifted(tpe))` on rows `[from, to)` of `rb`: in the type column, and in place on the trees the rows
+       * were exported from, which the importer reuses or copies. Rows whose only change is a type stay unchanged.
+       */
       private def retype(rb: FlatBuf, from: Int, to: Int): Unit = {
         if (!retypeOn) {
           // No local class is defined in the member, so no type in it names one.
           if (verifyRetype && retypes(rb, from, to)) llStats.retypeBugs += 1
           return
         }
-        var sp = 0; var r = from
+        var r = from
         while (r < to) {
-          while (sp > 0 && retypeStack(sp - 1) + rb.size(retypeStack(sp - 1)) <= r) sp -= 1
           rb.tpe(r) match {
             case tp: Type =>
               val nt = liftedCached(tp)
               if (nt ne tp) {
                 rb.tpe(r) = nt; retyped += 1
-                rb.flags(r) = (rb.flags(r) | FlatBuf.DIRTY).toByte
-                var k = sp - 1
-                while (k >= 0) { rb.flags(retypeStack(k)) = (rb.flags(retypeStack(k)) | FlatBuf.DIRTY).toByte; k -= 1 }
+                rb.orig(r) match { case t: Tree => t.setType(nt) case _ => }
               }
             case _ =>
-          }
-          if (rb.size(r) > 1) {
-            if (sp == retypeStack.length) retypeStack = java.util.Arrays.copyOf(retypeStack, sp * 2)
-            retypeStack(sp) = r; sp += 1
           }
           r += 1
         }
