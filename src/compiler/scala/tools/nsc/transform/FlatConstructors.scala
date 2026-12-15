@@ -32,14 +32,14 @@ trait FlatConstructors { self: Constructors =>
   private[this] val store = new FlatBuf(1 << 12)
 
   private object ctorStats {
-    var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges, rewrites = 0
+    var flatUnits, fallbackUnits, mixedUnits, flatClassCount, treeClassCount, mismatches, reordered, paramCopies, moved, fences, ownerChanges, rewrites, omitted = 0
     var flatRows = 0L
     var exportNs, passNs, fallbackNs, importNs, readsNs, treeNs, phaseNs = 0L
     /** Classes that took the tree phase, by the parts of the phase they needed. */
     val classReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val unitReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
-      flatUnits = 0; fallbackUnits = 0; mixedUnits = 0; flatClassCount = 0; treeClassCount = 0; mismatches = 0; reordered = 0; paramCopies = 0; moved = 0; fences = 0; ownerChanges = 0; rewrites = 0
+      flatUnits = 0; fallbackUnits = 0; mixedUnits = 0; flatClassCount = 0; treeClassCount = 0; mismatches = 0; reordered = 0; paramCopies = 0; moved = 0; fences = 0; ownerChanges = 0; rewrites = 0; omitted = 0
       flatRows = 0; exportNs = 0; passNs = 0; fallbackNs = 0; importNs = 0; readsNs = 0; treeNs = 0; phaseNs = 0
       classReasons.clear(); unitReasons.clear()
     }
@@ -64,7 +64,7 @@ trait FlatConstructors { self: Constructors =>
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       reporter.echo(s"constructors phase ${ms(phaseNs)}")
       if (settings.YflatConstructors.value) {
-        reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
+        reporter.echo(s"flat constructors: classes $flatClassCount flat, $treeClassCount tree ($reordered reordered, $paramCopies parameter copies, $moved trees moved, $fences fences, $ownerChanges owner changes, $rewrites references to parameters, $omitted accessors omitted); units $flatUnits all flat, $mixedUnits mixed, $fallbackUnits all tree ($flatRows rows exported); " +
           s"export ${ms(exportNs)}, flat pass ${ms(passNs)}, import ${ms(importNs)}, uninitialised-read check ${ms(readsNs)}, tree constructors of fallback classes ${ms(fallbackNs)}" +
           (if (settings.YflatCheck.value) s"; tree constructors of whole units for the check ${ms(treeNs)}; $mismatches mismatches" else ""))
         classReasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  class fallback: $n x $r") }
@@ -112,7 +112,7 @@ trait FlatConstructors { self: Constructors =>
       }
     }
     if (!check) pass.checkReads()
-    pass.applyOwnerChanges()
+    pass.applySymbolWrites()
     val t4 = System.nanoTime
     fallbackNs += t4 - t3 - pass.readsNs; readsNs += pass.readsNs
 
@@ -155,7 +155,22 @@ trait FlatConstructors { self: Constructors =>
     def changeOwner(b: FlatBuf, from: Int, to: Int, oldOwner: Symbol, newOwner: Symbol): Unit = ownerChanges += ((b, from, to, oldOwner, newOwner))
 
     /** `changeOwner` on the symbols of the moved rows, as the tree phase applies it to the moved trees. */
-    def applyOwnerChanges(): Unit = ownerChanges.foreach { case (b, from, to, oldOwner, newOwner) =>
+    private[this] val unlinks = mutable.ArrayBuffer.empty[(Symbol, collection.Set[Symbol])]
+    private[this] val elidedOuterArgs = mutable.ArrayBuffer.empty[Symbol]
+    def unlink(clazz: Symbol, syms: collection.Set[Symbol]): Unit = unlinks += ((clazz, syms))
+    def elideOuterArg(ctor: Symbol): Unit = elidedOuterArgs += ctor
+
+    /** The phase's writes to the symbol table for the flat classes: owner changes, unlinks and attachments. */
+    def applySymbolWrites(): Unit = {
+      applyOwnerChanges()
+      unlinks.foreach { case (clazz, syms) =>
+        val decls = clazz.info.decls
+        decls.toList.filter(syms).foreach(decls.unlink)
+      }
+      elidedOuterArgs.foreach(_.updateAttachment(OuterArgCanBeElided))
+    }
+
+    private def applyOwnerChanges(): Unit = ownerChanges.foreach { case (b, from, to, oldOwner, newOwner) =>
       var changed: mutable.Set[Symbol] = null
       def change(s: Symbol): Unit = if ((s ne null) && s != NoSymbol && s.owner == oldOwner) {
         if (changed eq null) changed = mutable.Set.empty[Symbol]
@@ -390,14 +405,14 @@ trait FlatConstructors { self: Constructors =>
         k += 1
       }
       if (primary < 0) return (reasons += "no primary constructor with a block").mkString("+")
-      if (omitted().nonEmpty) reasons += "omitted accessors"
+      omittable = omitted()
       val paramAccessors =
         if (clazz.isTrait) clazz.info.decls.toList.filter(sym => sym.hasAllFlags(symtab.Flags.STABLE | symtab.Flags.PARAMACCESSOR))
         else clazz.constrParamAccessors
       if (paramAccessors.nonEmpty) {
         if (clazz.isTrait) reasons += "trait parameter copies"
         else {
-          paramAccessors.foreach { acc =>
+          paramAccessors.filterNot(omittable).foreach { acc =>
             if (clazz.info.decl(acc.name.localName).filter(_ ne acc) ne NoSymbol) reasons += "parameter conflicts with a field"
             val param = constrParamFor(params, acc)
             if (!conforms(NoPrefix.memberType(param), clazz.thisType.memberType(acc))) reasons += "parameter copy needs adaptation"
@@ -410,6 +425,8 @@ trait FlatConstructors { self: Constructors =>
     }
 
     private[this] val localDummy = cb.sym(ci + 1).asInstanceOf[Symbol]
+    /** The fields and outer accessors that nothing refers to: their definitions go, and they leave the class's decls. */
+    private[this] var omittable: collection.Set[Symbol] = Set.empty
     /** Members whose initialiser or whole statement moves into the constructor, in template order. */
     private[this] val moves = mutable.ArrayBuilder.make[Int]
     private[this] var fence = false
@@ -531,7 +548,12 @@ trait FlatConstructors { self: Constructors =>
         val b = m.buf(k); val s = m.start(k)
         val isMoved = mv < moved.length && moved(mv) == k
         if (isMoved) mv += 1
-        if (!(b.tag(s) == DEFDEF && sym(b, s).isConstructor) && !(isMoved && b.tag(s) != VALDEF)) { order(n) = k; n += 1 }
+        val keep = b.tag(s) match {
+          case DEFDEF => val ds = sym(b, s); !ds.isConstructor && !omittable(ds)
+          case VALDEF => !omittable(sym(b, s))
+          case _      => !isMoved
+        }
+        if (keep) { order(n) = k; n += 1 }
         k += 1
       }
       order(n) = primary; n += 1
@@ -543,7 +565,15 @@ trait FlatConstructors { self: Constructors =>
       }
       var same = n == m.count; k = 0
       while (k < n) { if (order(k) != k) same = false; k += 1 }
+      val ctor = clazz.primaryConstructor
       if (copies.nonEmpty || moved.length > 0 || fence) rebuildPrimary(moved)
+      else { val pb = m.buf(primary); val blk = lastChild(pb, m.start(primary)); statsBuf = pb; statsFrom = blk + 1; statsTo = lastChild(pb, blk) }
+      if (omittable.nonEmpty) {
+        pass.unlink(clazz, omittable)
+        ctorStats.omitted += omittable.size
+        if ((exitingPickler(clazz.isAnonymousClass) || clazz.originalOwner.isTerm) && omittable.exists(_.isOuterField) && !refersToOuterParam)
+          pass.elideOuterArg(ctor)
+      }
       if (!same) { m.select(order, n); ctorStats.reordered += 1 }
     }
 
@@ -560,6 +590,7 @@ trait FlatConstructors { self: Constructors =>
       store.copy(pb, ps + 1, blk)
       store.reopen(pb, blk)
       copies.foreach { case (acc, param) => copyParam(acc, param) }
+      statsBuf = store; statsFrom = store.n
       store.copy(pb, blk + 1, expr)
       var j = 0
       while (j < moved.length) {
@@ -576,6 +607,7 @@ trait FlatConstructors { self: Constructors =>
         }
         j += 1
       }
+      statsTo = store.n
       if (fence) { store.leaf(FRESH, null, null, releaseFence, ctor.pos); ctorStats.fences += 1 }
       store.copySubtree(pb, expr)
       store.close()
@@ -593,6 +625,20 @@ trait FlatConstructors { self: Constructors =>
         j += 1
       }
       ctorStats.paramCopies += copies.length; ctorStats.moved += moved.length
+    }
+
+    // The constructor's statements other than the parameter copies and the fence: rows `[statsFrom, statsTo)` of `statsBuf`.
+    private[this] var statsBuf: FlatBuf = null
+    private[this] var statsFrom, statsTo = 0
+
+    /** Whether the constructor's statements, other than the parameter copies, refer to an outer parameter. */
+    private def refersToOuterParam: Boolean = {
+      var i = statsFrom
+      while (i < statsTo) {
+        if (statsBuf.tag(i) == IDENT && sym(statsBuf, i).isOuterParam) return true
+        i += 1
+      }
+      false
     }
 
     /** Copies the subtree at row `i` of `b` to the store, with `intoConstructor`'s rewrites, unless it is a trait's. */
