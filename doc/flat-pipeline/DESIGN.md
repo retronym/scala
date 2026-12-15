@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), phase by phase or unit by unit (`-Yflat-fused`, `PARALLEL.md`). Classes in parallel are parked until scalac's symbol table is thread-safe.
+Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), unit by unit, or phase by phase under `-Yflat-phase-major` (`PARALLEL.md`). Classes in parallel are parked until scalac's symbol table is thread-safe.
 
 ## Problem
 
@@ -296,10 +296,10 @@ Each step ends byte-identical on Pekko and committed.
 - TODO Export buffers sized exactly.
 - DONE Mixin's forwarders written as rows rather than built, typed and exported (`ports/mixin-port.md`).
 - DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases, partest with the check; factory calls written as rows, scalac still builds each boxing bridge.
-- DONE Posterasure as the window's first phase (`-Yflat-posterasure`, `-Yflat-window7`, `ports/posterasure-port.md`): types mapped in place through a per-type cache, casts and unboxes removed in the members that have one; byte-identical on Pekko, the library and the compiler; the export moves from lambdalift's slot to posterasure's, which stays level with its tree phase.
+- DONE Posterasure as the window's first phase (`-Yflat-posterasure`, `-Yflat-window7`, `ports/posterasure-port.md`): types mapped through a per-type cache as the export writes them, casts and unboxes removed in the members that have one; byte-identical on Pekko, the library and the compiler; the export moves from lambdalift's slot to posterasure's, which stays level with its tree phase.
 - TODO Fuse across the widened window; report scans per method.
-- DONE Unit-major order across the six- and seven-phase windows (`-Yflat-fused`, `PARALLEL.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 17 times fewer live rows, level to 8% faster.
-- TODO Unit-major as the window's default order.
+- DONE Unit-major order across the six- and seven-phase windows (`PARALLEL.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 17 times fewer live rows, level to 8% faster.
+- DONE Unit-major as the window's default order; `-Yflat-phase-major` for comparison.
 - PARKED Classes in parallel; threads axis: needs a thread-safe symbol table (`PARALLEL.md`).
 
 Future work, outside this rung: bytecode emission straight from chunks; the window moved back through erasure to pickler; a flat symbol and type table; the front-end census (how many method bodies can be typed against frozen signatures).
