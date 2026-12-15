@@ -78,7 +78,7 @@ import symtab.Flags._
   * which is called from the trait's mixin constructor, which is called from the subclass's constructor...),
   * and since Java 9 the JVM rejects writes to a final field outside <init>.
   */
-abstract class Fields extends InfoTransform with ast.TreeDSL with TypingTransformers with AccessorSynthesis {
+abstract class Fields extends InfoTransform with ast.TreeDSL with TypingTransformers with AccessorSynthesis with FlatFields {
   import global._
   import definitions._
 
@@ -86,6 +86,7 @@ abstract class Fields extends InfoTransform with ast.TreeDSL with TypingTransfor
   val phaseName: String = "fields"
 
   protected def newTransformer(unit: CompilationUnit): AstTransformer = new FieldsTransformer(unit)
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = if (flatFieldsOn) new FlatPhase(prev) else super.newPhase(prev)
   override def transformInfo(sym: Symbol, tp: Type): Type =
     if (sym.isJavaDefined || sym.isPackageClass || !sym.isClass) tp
     else synthFieldsAndAccessors(tp)

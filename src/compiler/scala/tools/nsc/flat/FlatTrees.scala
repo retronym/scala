@@ -94,6 +94,10 @@ abstract class FlatTrees {
       case c: ClassDef =>
         if (xInMember) classesInMembers += 1
         val i = b.leaf(CLASSDEF, c.symbol, c.tpe, c.name, c); exp(c.impl); b.size(i) = b.n - i
+      // Before fields: an object is a class row whose symbol is the module, until fields makes it its module class's.
+      case m: ModuleDef =>
+        if (xInMember) classesInMembers += 1
+        val i = b.leaf(CLASSDEF, m.symbol, m.tpe, m.name, m); exp(m.impl); b.size(i) = b.n - i
       case m: Template => expTemplate(b, m)
       case c: CaseDef  => val i = b.leaf(CASEDEF, null, c.tpe, null, c); exp(c.pat); exp(c.guard); exp(c.body); b.size(i) = b.n - i
       case f: Function => val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); b.size(i) = b.n - i
@@ -133,7 +137,7 @@ abstract class FlatTrees {
       while (!l.isEmpty) {
         val s = l.head
         m.init(b, b.n)
-        if (s.isInstanceOf[ClassDef]) exp(s) else { xInMember = true; exp(s); xInMember = false }
+        if (s.isInstanceOf[ClassDef] || s.isInstanceOf[ModuleDef]) exp(s) else { xInMember = true; exp(s); xInMember = false }
         l = l.tail
       }
     }
@@ -227,7 +231,12 @@ abstract class FlatTrees {
       case APPLYDYNAMIC => val t = o.asInstanceOf[ApplyDynamic]; copier.ApplyDynamic(t, child1, kids(after1, end))
       case ALTERNATIVE  => val t = o.asInstanceOf[Alternative]; copier.Alternative(t, kids(i + 1, end))
       case BIND       => val t = o.asInstanceOf[Bind]; copier.Bind(t, t.name, child1)
-      case CLASSDEF   => val t = o.asInstanceOf[ClassDef]; copier.ClassDef(t, t.mods, t.name, t.tparams, child1.asInstanceOf[Template])
+      case CLASSDEF   =>
+        o match {
+          case t: ClassDef => copier.ClassDef(t, t.mods, t.name, t.tparams, child1.asInstanceOf[Template])
+          case t: ModuleDef => copier.ModuleDef(t, t.mods, t.name, child1.asInstanceOf[Template])
+          case _ => unsupported
+        }
       case TEMPLATE   =>
         val t = o.asInstanceOf[Template]
         var c = i + 1; var k = b.n1(i); val ps = new ListBuffer[Tree]

@@ -168,6 +168,8 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
    * rows are read; an `APPLY` row's symbol is its function's.
    */
   private def keep(b: FlatBuf, from: Int, to: Int): Boolean = {
+    // A member an earlier phase of the window carried as a tree.
+    if (b.tag(from) == OPAQUE) return !b.orig(from).isInstanceOf[TypeDef]
     val tag = b.tag; val size = b.size; val sym = b.sym
     var sp = 0; var base = from; var visited = 0
     try {

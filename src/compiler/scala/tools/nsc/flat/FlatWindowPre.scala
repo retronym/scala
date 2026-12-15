@@ -12,6 +12,8 @@
 
 package scala.tools.nsc.flat
 
+import scala.reflect.internal.Flags
+
 /**
  * Measurement only (`-Yflat-window-pre`, system property `scalac.flat.windowpre`): a second window, in front of erasure,
  * over fields, tailcalls and explicitouter, with one export at the start of fields and one import at the end of the
@@ -29,6 +31,68 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
   override def fusedRequested: Boolean = on && (settings.YflatFused.value || FlatFused.sysprop)
   override protected def passesOver(ph: scala.tools.nsc.Phase): Boolean = ph.name == "specialize" && settings.nospecialization.value
 
+  /**
+   * For `-Yflat-check`: the flags in `mask` and the owners of the symbols recorded so far, as each was when first
+   * recorded, so the tree phase can run after the flat pass from the state the flat pass started in, and the two
+   * results be compared. `mask` holds the flags the tree phase writes; info transforms, which the flat pass may run in
+   * another order, write others.
+   */
+  final class SymStates(mask: Long) {
+    private[this] val initial = new java.util.IdentityHashMap[Symbol, (Long, Symbol)]
+    def record(sym: Symbol): Unit = if ((sym ne null) && (sym ne NoSymbol) && !initial.containsKey(sym)) initial.put(sym, (sym.rawflags & mask, sym.owner))
+    /** Records `sym` as it is now, even if it was recorded before: a symbol an info transform has just written to. */
+    def recordNow(sym: Symbol): Unit = initial.put(sym, (sym.rawflags & mask, sym.owner))
+    def recordRows(b: FlatBuf): Unit = { var i = 0; while (i < b.n) { b.sym(i) match { case s: Symbol => record(s) case _ => }; i += 1 } }
+    def current(): Map[Symbol, (Long, Symbol)] = { val m = Map.newBuilder[Symbol, (Long, Symbol)]; initial.forEach((s, _) => m += ((s, (s.rawflags & mask, s.owner)))); m.result() }
+    private def set(s: Symbol, st: (Long, Symbol)): Unit = { s.rawflags = (s.rawflags & ~mask) | st._1; if (s.owner ne st._2) s.owner = st._2 }
+    def restoreInitial(): Unit = initial.forEach((s, st) => set(s, st))
+    def restore(states: Map[Symbol, (Long, Symbol)]): Unit = states.foreach { case (s, st) => set(s, st) }
+    /** The first symbol whose flags or owner differ between `a` and `b`, owners created in the phase matched by `diff`, or null. */
+    def compare(a: Map[Symbol, (Long, Symbol)], b: Map[Symbol, (Long, Symbol)], diff: NewSymbolDiff): String =
+      a.collectFirst {
+        case (s, (f1, o1)) if b.get(s).exists { case (f2, o2) => f1 != f2 || !diff.sameSym(o1, o2) } =>
+          val (f2, o2) = b(s)
+          s"$s: flags ${Flags.flagsToString(f1)} owner $o1 after the flat pass, flags ${Flags.flagsToString(f2)} owner $o2 after the tree phase"
+      }.orNull
+  }
+
+  /** As `FlatTrees.diff`, but a symbol created in the phase matches the one in the same place by name, flags, owner, info and position. */
+  final class NewSymbolDiff(firstId: Int) {
+    private[this] val map = scala.collection.mutable.HashMap.empty[Symbol, Symbol]
+    private def isNew(s: Symbol) = s != null && s != NoSymbol && s.id >= firstId
+    def sameSym(x: Symbol, y: Symbol): Boolean = (x eq y) || isNew(x) && isNew(y) && (map.get(x) match {
+      case Some(z) => z eq y
+      case None =>
+        map(x) = y
+        x.name == y.name && x.flags == y.flags && sameSym(x.owner, y.owner) && sameType(x.info, y.info) && x.pos == y.pos
+    })
+    def sameType(x: Type, y: Type): Boolean = (x eq y) || x != null && y != null && ((x =:= y) || mentionsNew(x) && mentionsNew(y) && x.toString == y.toString)
+    private def mentionsNew(t: Type) = t.exists(p => isNew(p.typeSymbolDirect) || isNew(p.termSymbol))
+    def diff(a: Tree, b: Tree): String =
+      if (a eq b) null
+      else if (a.getClass ne b.getClass) s"${a.shortClass} vs ${b.shortClass}: $a vs $b"
+      else if (!sameSym(a.symbol, b.symbol)) s"symbol of ${a.shortClass}: ${a.symbol} vs ${b.symbol} in $a"
+      else if (!sameType(a.tpe, b.tpe)) s"type of ${a.shortClass}: ${a.tpe} vs ${b.tpe} in $a"
+      else if (a.pos != b.pos) s"position of ${a.shortClass}: ${a.pos} vs ${b.pos} in $a"
+      else {
+        val same = (a, b) match {
+          case (Literal(x), Literal(y)) => x == y
+          case (x: NameTree, y: NameTree) => x.name == y.name
+          case _ => true
+        }
+        if (!same) s"$a vs $b"
+        else {
+          var as = a.children; var bs = b.children
+          while (!as.isEmpty && !bs.isEmpty) {
+            val d = diff(as.head, bs.head)
+            if (d != null) return d
+            as = as.tail; bs = bs.tail
+          }
+          if (as.isEmpty && bs.isEmpty) null else s"arity of ${a.shortClass}: $a vs $b"
+        }
+      }
+  }
+
   override def report(): String = {
     import stats._
     def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
@@ -39,6 +103,6 @@ abstract class FlatWindowPre extends FlatWindow with FlatFused {
 }
 
 object FlatWindowPre {
-  private val phases = List("tailcalls")
+  private val phases = List("fields", "tailcalls")
   private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.windowpre")
 }
