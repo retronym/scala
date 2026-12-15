@@ -60,63 +60,34 @@ sbt> bench/Jmh/runMain scala.tools.nsc.transform.FlatCleanUpCheck <pk-srcs.txt> 
 
 The forks get `-Xms4G -Xmx4G -Xss4M` from `@Fork`; the compile needs the 4M stack. Each fork compiles the corpus in setup, about 30 s for Pekko.
 
-## Smoke numbers
+## Numbers (m4 spike)
 
-These are smoke numbers from the laptop while other builds ran (load average 15 to 28): they show the harness works and the order of magnitude, not results. Several are inconsistent with each other (`scanInPlace` above `rewrite`, which includes it; `treeWalkNoop` above `treeCleanup` in the natural layout), and the errors are wide. Use perflab on m4 for numbers.
+A spike, not a result: one fork per benchmark and layout, one round, on m4 (Apple M4, MacBook Air) through perflab, campaign `m4-flat-cleanup-pekko-spike` in the scala2 lab. Patched JDK 26 (26.0.2.1-internal, the lab's integration build), `-Xms4G -Xmx4G -Xss4M -Xmn1536m -XX:-G1UseAdaptiveIHOP`, `-bm avgt -tu ms -wi 12 -w 1s -i 6 -r 1s`. Built once by perflab with release optimizer settings (`SCALA_RELEASE_OPT=1`), so the flat and tree benchmarks share one build. Pekko, 386 flat units, 834,661 rows (344,064 for `importTrees`). Errors are JMH's 99.9% intervals over the 6 iterations of the one fork.
 
-JDK 21.0.12 (Temurin), `-Xms4G -Xmx4G -Xss4M`, one fork per benchmark and layout, `-bm avgt -tu ms -wi 12 -w 1s -i 8 -r 1s`; warmup from a one-fork pilot of 15 one-second iterations, where every benchmark had settled by its 11th or 12th. Pekko, 386 flat units. Errors are JMH's 99.9% intervals over the 8 iterations.
+Every benchmark is flat from its first or second warmup iteration except `treeCleanup` (about 5). The machine ran at thermal state "fair" throughout, at 3.40 GHz (natural) and 3.28 GHz (gcShuffled); an earlier natural fork at nominal thermal state and 3.97 GHz measured every benchmark 15 to 25% faster, with the same ordering. Compare ratios within a layout, not absolute times across runs.
 
-| Benchmark | layout | ms/op | nodes | ns/node |
+| Benchmark | ms/op natural | ns/node natural | ms/op gcShuffled | ns/node gcShuffled |
 |---|---|---|---|---|
-| export | natural | 12.42 ± 1.85 | 834,476 | 14.9 ± 2.2 |
-| scanInPlace | natural | 12.81 ± 1.16 | 834,476 | 15.4 ± 1.4 |
-| scanNoHooks | natural | 1.11 ± 0.07 | 834,476 | 1.3 ± 0.1 |
-| rewrite | natural | 6.86 ± 1.10 | 834,476 | 8.2 ± 1.3 |
-| importTrees | natural | 0.71 ± 0.12 | 343,988 | 2.1 ± 0.4 |
-| treeCleanup | natural | 12.65 ± 0.97 | 834,476 | 15.2 ± 1.2 |
-| treeWalkNoop | natural | 19.92 ± 7.75 | 834,476 | 23.9 ± 9.3 |
-| export | gcShuffled | 18.15 ± 3.26 | 834,476 | 21.8 ± 3.9 |
-| scanInPlace | gcShuffled | 10.87 ± 2.44 | 834,476 | 13.0 ± 2.9 |
-| scanNoHooks | gcShuffled | 1.93 ± 0.14 | 834,476 | 2.3 ± 0.2 |
-| rewrite | gcShuffled | 12.10 ± 2.21 | 834,476 | 14.5 ± 2.7 |
-| importTrees | gcShuffled | 0.65 ± 0.13 | 343,988 | 1.9 ± 0.4 |
-| treeCleanup | gcShuffled | 24.67 ± 20.89 | 834,476 | 29.6 ± 25.0 |
-| treeWalkNoop | gcShuffled | 7.85 ± 0.84 | 834,476 | 9.4 ± 1.0 |
+| export | 10.83 ± 0.44 | 12.97 ± 0.53 | 10.85 ± 0.52 | 12.99 ± 0.62 |
+| scanInPlace | 6.24 ± 0.82 | 7.47 ± 0.98 | 6.67 ± 0.83 | 7.99 ± 0.99 |
+| scanNoHooks | 1.44 ± 0.10 | 1.72 ± 0.12 | 3.38 ± 0.22 | 4.05 ± 0.27 |
+| rewrite | 7.09 ± 1.09 | 8.50 ± 1.31 | 7.40 ± 0.73 | 8.87 ± 0.87 |
+| importTrees | 0.32 ± 0.01 | 0.93 ± 0.03 | 0.34 ± 0.02 | 1.00 ± 0.06 |
+| treeCleanup | 16.23 ± 1.68 | 19.44 ± 2.01 | 17.03 ± 1.14 | 20.40 ± 1.37 |
+| treeWalkNoop | 6.96 ± 1.10 | 8.34 ± 1.32 | 7.60 ± 0.81 | 9.10 ± 0.97 |
 
-`nodes` is the exported rows, the same denominator for the flat and the tree benchmarks; for `importTrees` it is the rows of the 88 units imported, most of which import as the trees they came from.
+- Per node, the flat scan with cleanup's hooks (7.5) costs about the same as a no-op tree walk (8.3) and 0.38 of scalac's tree cleanup (19.4).
+- The driver's floor (`scanNoHooks`) is 1.7 ns/node in compile order and 4.1 shuffled: the one benchmark the order of the units moves, since the hooks' work hides it in `scanInPlace`.
+- Export is 13 ns/node, more than the scan; import is under 1 ns per row of the units it imports.
+- `rewrite` (8.5) is above `scanInPlace` (7.5), as it must be.
+- The tree baselines move by 5 to 9% from natural to gcShuffled, within the error of one fork and of the clock difference between the two cells.
+
+`nodes` is the exported rows, the same denominator for the flat and the tree benchmarks; for `importTrees` it is the rows of the 88 units imported.
 
 ## Under perflab
 
-The scala2 lab (`labs/scala2` in jvm-perf-lab, `perflab.toml` there) builds its own benchmarks in `src/` against the library, reflect and compiler of the checkout named by `SCALA_CHECKOUT`; it does not compile the checkout's `test/benchmarks`. To queue this benchmark one of two changes to the lab is needed, neither made here:
+The scala2 lab compiles the checkout's own benchmark sources named by `SCALA_CHECKOUT_SOURCES` (paths relative to the checkout, separated by `:`), so this benchmark is built with the branch it measures. Its `@Fork` options must be `jvmArgsAppend`, not `jvmArgs`: with `jvmArgs` the forks lose the launching JVM's options, and perflab rejects the cell because they no longer name the build's snapshot. The spike ran from a local branch with that one change.
 
-- the lab build adds the checkout's `test/benchmarks/src/main/{java,scala}/scala/tools/nsc/transform/{FlatNodes.java,FlatCleanUpBenchmark.scala}` as unmanaged sources when they exist, so the benchmark travels with the branch it measures (preferred: it uses `private[nsc]` accessors that only this branch has, so a copy in the lab's `src/` would break the lab's build for every other checkout);
-- or a copy in the lab's `src/` under `scala.tools.nsc.transform`, built only against this branch.
+The Pekko sources and jars are passed as `-Dflatbench.sources` (the lab corpus directory `scala-lab-corpora-pekko/c1/pekko/latest`) and `-Dflatbench.classpath` (the four jars of its `deps.txt`, from the Coursier cache) in the spec's `jvmArgs`; a worker copies paths under the coordinator's home that it lacks. The spec is `labs/scala2/campaigns/m4-flat-cleanup-pekko-spike.json` in jvm-perf-lab. perflab's campaign summary and API report the first benchmark of a cell (`export`); the others are in the cell's `result.json`.
 
-The lab's Pekko corpus is a directory (`$COMPILER_BENCHMARK`-style `<corpora>/pekko/latest`, at `/Users/jzaugg-virtus/code/scala-lab-corpora-pekko/c1/pekko/latest` here), which `sources` accepts as it is; its jars are the four in that directory's `deps.txt`, which the lab downloads into `compilerlab.deps` (`labs/scala2/target/deps`), so `classpath` can name that directory.
-
-A campaign would be, in the lab's format:
-
-```json
-{
-  "name": "m4-flat-cleanup-parts-pekko",
-  "benchmark": "transform.FlatCleanUpBenchmark",
-  "testbed": "m4",
-  "jvm": "<patched JDK 26>/bin/java",
-  "jvmArgs": "-Xms4G -Xmx4G -Xss4M -Xmn1536m -XX:-G1UseAdaptiveIHOP",
-  "builds": { "flat": { "checkout": "<this branch's worktree>", "env": { "SCALA_CHECKOUT": "{checkout}", "SCALA_RELEASE_OPT": "1" } } },
-  "rounds": 3,
-  "loadgate": { "maxCores": 2.0, "quietSecs": 30 },
-  "corpora": {
-    "pekko": "-f 1 -bm avgt -tu ms -wi 12 -w 1s -i 10 -r 1s -p sources=/Users/jzaugg-virtus/code/scala-lab-corpora-pekko/c1/pekko/latest -p classpath=<lab>/target/deps"
-  },
-  "variants": { "natural": "-p layout=natural", "gcShuffled": "-p layout=gcShuffled" }
-}
-```
-
-- The score is avgt in ms/op; the secondary result `nodes` is ms per node (times 10^6 for ns per node), with its own error.
-- `jvmArgs` are the lab's fixed settings sized to a 4 GB heap (young generation 3/8 of it, no adaptive IHOP) plus the compile's 4M stack. The live set is about 0.3 GB, so 4 GB is ample; the young generation matters only for where the setup compile leaves the trees (see below).
-- `-wi 12` comes from the laptop pilot, where every benchmark had settled by its 11th or 12th one-second iteration; re-pilot on m4 before a long campaign. Each fork also spends 15 to 30 s compiling Pekko in setup.
-- Selecting benchmarks is by the regexp after the options (`FlatCleanUpBenchmark.(scanInPlace|treeCleanup)`), if a campaign wants fewer than all seven.
-- Release optimizer settings (`SCALA_RELEASE_OPT=1`) as for every other compiler campaign, since the kernel and the hooks are compiled code under test.
-
-The tree benchmarks are sensitive to where the setup compile left the trees. With the lab's 1.5 GB young generation a Pekko compile sees few young collections, so the trees stay close to allocation order; with a small young generation, young collections copy them into reference order, which made the post-typer phases' L1D misses 24% lower in the young-generation campaign. A `-Xmn256m` variant beside the lab's setting would show how much of the tree baselines' cost is that layout, and `layout=gcShuffled` how much is the order of the units.
+The tree benchmarks are sensitive to where the setup compile left the trees. With the lab's 1.5 GB young generation a Pekko compile sees few young collections, so the trees stay close to allocation order; with a small young generation, young collections copy them into reference order, which made the post-typer phases' L1D misses 24% lower in the young-generation campaign. A `-Xmn256m` variant beside the lab's setting would show how much of the tree baselines' cost is that layout.
