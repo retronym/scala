@@ -74,7 +74,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
   /** Measurement only: `scalac.mixin.old` selects the member stage without its shortcuts, for comparisons in one JVM. */
   private[this] val oldMemberStage = java.lang.Boolean.getBoolean("scalac.mixin.old")
   private[transform] object mixinStats {
-    var genericClones, erasedInfos, unshadowed, fullChecks, competingSkipped = 0
+    var genericClones, erasedInfos, sameInfo, unshadowed, fullChecks, competingSkipped = 0
   }
 
 
@@ -198,7 +198,9 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
           else erasedInterfaceInfos.getOrElseUpdate(mixinMember, { mixinStats.erasedInfos += 1; erasureMap(mixinMember.info) })
         val specificForwardInfo       = (clazz.thisType baseType mixinClass) memberInfo mixinMember
         val forwarderInfo =
-          if (erasureMap(specificForwardInfo) =:= erasedInterfaceInfo)
+          // A member whose info does not change as seen from `clazz` erases as the interface method does.
+          if (!oldMemberStage && (specificForwardInfo eq mixinMember.info)) { mixinStats.sameInfo += 1; specificForwardInfo }
+          else if (erasureMap(specificForwardInfo) =:= erasedInterfaceInfo)
             specificForwardInfo
           else {
             erasedInterfaceInfo
@@ -226,6 +228,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
   // of the mixin forwarder
   private def avoidTypeParamShadowing(forwarder: Symbol): Unit = {
     def isForwarderTparam(sym: Symbol) = sym.owner == forwarder
+    if (!oldMemberStage && forwarder.typeParams.isEmpty) return
 
     val symTparams: mutable.Map[Name, Symbol] = mutable.Map.from(forwarder.typeParams.iterator.map(t => (t.name, t)))
     forwarder.info.foreach {

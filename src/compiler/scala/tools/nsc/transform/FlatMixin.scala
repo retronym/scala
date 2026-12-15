@@ -124,7 +124,7 @@ trait FlatMixin { self: Mixin =>
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       lines += s"mixin new definitions: $forwardersAsRows forwarders written as rows, ${forwardersBuilt.values.sum} forwarders built" +
         forwardersBuilt.map { case (r, n) => s" ($n $r)" }.mkString
-      locally { import mixinStats._; lines += s"mixin member stage: $genericClones forwarders from generic traits ($erasedInfos interface infos erased), $unshadowed unshadowed, $fullChecks full checks, $competingSkipped competing checks skipped" }
+      locally { import mixinStats._; lines += s"mixin member stage: $genericClones forwarders from generic traits ($erasedInfos interface infos erased, $sameInfo with the trait's info), $unshadowed unshadowed, $fullChecks full checks, $competingSkipped competing checks skipped" }
       window.log(lines.toList)
     }
   }
