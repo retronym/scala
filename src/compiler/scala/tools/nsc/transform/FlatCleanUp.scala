@@ -64,15 +64,17 @@ trait FlatCleanUp { self: CleanUp =>
   private lazy val conversions = perRunCaches.newMap[(Symbol, Name), Apply]()
   private lazy val classOfs = perRunCaches.newMap[Symbol, Tree]()
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends Phase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
       if (flatCleanupOn) flatApply(unit, this) else { if (window.on) window.release(unit); newTransformer(unit).transformUnit(unit) }
       flatStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       if (flatCleanupOn) { mini = new CleanUpMini; driver = new Driver(mini); driver.fallback = memberFallback }
-      super.run()
+    }
+    def end(): Unit = {
       import flatStats._
       mini = null; driver = null
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"

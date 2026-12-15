@@ -308,6 +308,8 @@ trait ScalaSettings extends StandardScalaSettings with Warnings { _: MutableSett
   val YflatPosterasure = BooleanSetting  ("-Yflat-posterasure", "Measurement only: run posterasure over flat trees; with -Yflat-check, also run the tree posterasure and compare.")
   val YflatWindow7    = BooleanSetting    ("-Yflat-window7", "Measurement only: export each unit once before flat posterasure and import it once after flat delambdafy, keeping the flat form between; implies the seven flat phases.")
                          .withPostSetHook { s => if (s.value) { YflatPosterasure.value = true; YflatWindow6.value = true } }
+  val YflatFused      = BooleanSetting    ("-Yflat-fused", "Measurement only: with -Yflat-window6, run the window's phases unit by unit rather than phase by phase.")
+  val YflatFusedBatch = IntSetting        ("-Yflat-fused-batch", "Measurement only: with -Yflat-fused, units taken through each phase of the window before the next phase.", 1, Some((1, 1000000)), _ => None)
   val YnoInlineInfo   = BooleanSetting    ("-Yno-inline-info", "Do not emit the ScalaInlineInfo attribute; classfiles from this compile cannot be inlined from by the optimizer.")
   val YdeadWeight     = BooleanSetting    ("-Ydead-weight", "Measurement only: -no-specialization -Xno-forwarders -Yno-generic-signatures -Yno-inline-info -Yno-case-extras -Xmixin-force-forwarders:false.")
                          .withPostSetHook { s => if (s.value) {
