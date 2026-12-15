@@ -284,7 +284,8 @@ Each step ends byte-identical on Pekko and committed.
 - DONE One export across all six phases (`-Yflat-window6`, `WINDOW.md`): byte-identical on Pekko, the library and the compiler, partest with the check; 19 to 25% faster than the six tree phases with `-Yflatten-skip-types`, with lambdalift's slot level with its tree phase.
 - TODO Lambdalift without trees in the window: its analysis on rows, proxies written as rows, and constructors reading rows, so the adoption after lambdalift goes.
 - TODO The overlay: each phase's symbol writes moved into it.
-- TODO Export buffers sized exactly; mixin's new definitions written as rows rather than built, typed and exported.
+- TODO Export buffers sized exactly.
+- DONE Mixin's forwarders written as rows rather than built, typed and exported (`ports/mixin-port.md`).
 - DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases; scalac still builds each lambda's factory call and bridge.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.

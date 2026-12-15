@@ -68,6 +68,15 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
    */
   private val treatedClassInfos = perRunCaches.newMap[Symbol, Type]() withDefaultValue NoType
 
+  /** Per member of a generic trait: its info entering erasure, erased as the interface method's. */
+  private val erasedInterfaceInfos = perRunCaches.newMap[Symbol, Type]()
+
+  /** Measurement only: `scalac.mixin.old` selects the member stage without its shortcuts, for comparisons in one JVM. */
+  private[this] val oldMemberStage = java.lang.Boolean.getBoolean("scalac.mixin.old")
+  private[transform] object mixinStats {
+    var genericClones, erasedInfos, sameInfo, unshadowed, fullChecks, competingSkipped = 0
+  }
+
 
 // --------- helper functions -----------------------------------------------
 
@@ -183,10 +192,15 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       if (mixinClass.typeParams.isEmpty) mixinMember cloneSymbol clazz
       else {
         val erasureMap = erasure.erasure(mixinMember)
-        val erasedInterfaceInfo: Type = erasureMap(mixinMember.info)
+        mixinStats.genericClones += 1
+        val erasedInterfaceInfo: Type =
+          if (oldMemberStage) erasureMap(mixinMember.info)
+          else erasedInterfaceInfos.getOrElseUpdate(mixinMember, { mixinStats.erasedInfos += 1; erasureMap(mixinMember.info) })
         val specificForwardInfo       = (clazz.thisType baseType mixinClass) memberInfo mixinMember
         val forwarderInfo =
-          if (erasureMap(specificForwardInfo) =:= erasedInterfaceInfo)
+          // A member whose info does not change as seen from `clazz` erases as the interface method does.
+          if (!oldMemberStage && (specificForwardInfo eq mixinMember.info)) { mixinStats.sameInfo += 1; specificForwardInfo }
+          else if (erasureMap(specificForwardInfo) =:= erasedInterfaceInfo)
             specificForwardInfo
           else {
             erasedInterfaceInfo
@@ -214,6 +228,7 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
   // of the mixin forwarder
   private def avoidTypeParamShadowing(forwarder: Symbol): Unit = {
     def isForwarderTparam(sym: Symbol) = sym.owner == forwarder
+    if (!oldMemberStage && forwarder.typeParams.isEmpty) return
 
     val symTparams: mutable.Map[Name, Symbol] = mutable.Map.from(forwarder.typeParams.iterator.map(t => (t.name, t)))
     forwarder.info.foreach {
@@ -278,8 +293,20 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
     def mixinTraitForwarders(mixinClass: Symbol): Unit = {
       def isMemberOfClass(member: Symbol): Boolean =
         clazz.info.findMember(member.name, 0, 0L, stableOnly = false).alternatives.contains(member)
+      // The base classes of `clazz` before `mixinClass`, `clazz` first.
+      var before: List[Symbol] = null
+      // A concrete member that no class in `before` declares a member of the same name for is not overridden in `clazz`
+      // and is a member of it: the two tests below without matching any types.
+      def unshadowed(member: Symbol): Boolean = !oldMemberStage && !member.isDeferred && {
+        if (before eq null) before = clazz.baseClasses.takeWhile(_ ne mixinClass)
+        val name = member.name
+        var bcs = before
+        while (!bcs.isEmpty && (bcs.head.info.decls.lookupEntry(name) eq null)) bcs = bcs.tail
+        bcs.isEmpty
+      }
       for (member <- mixinClass.info.decls)
-        if (isImplementedStatically(member) && member.overridingSymbol(clazz) == NoSymbol && isMemberOfClass(member)) {
+        if (isImplementedStatically(member) &&
+            (unshadowed(member) && { mixinStats.unshadowed += 1; true } || { mixinStats.fullChecks += 1; member.overridingSymbol(clazz) == NoSymbol && isMemberOfClass(member) })) {
           def genForwarder(required: Boolean): Unit = {
             val owner = member.owner
             val isJavaInterface = owner.isJavaDefined && owner.isInterface
@@ -338,7 +365,13 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
             (member.name == nme.readResolve || member.name == nme.writeReplace) && member.info.paramss == ListOfNil
           }
 
-          if (existsCompetingMethod(clazz.baseClasses) || generateJUnitForwarder || generateSerializationForwarder)
+          // Whether the forwarder is required only decides whether its absence is an error, for a Java interface
+          // that `clazz` does not extend directly.
+          if (!oldMemberStage && settings.mixinForwarderChoices.isTruthy && !(member.owner.isJavaDefined && member.owner.isInterface)) {
+            mixinStats.competingSkipped += 1
+            genForwarder(required = false)
+          }
+          else if (existsCompetingMethod(clazz.baseClasses) || generateJUnitForwarder || generateSerializationForwarder)
             genForwarder(required = true)
           else if (settings.mixinForwarderChoices.isTruthy)
             genForwarder(required = false)
@@ -572,16 +605,22 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
       newDefs ::: stats1.filter(_ ne null)
     }
 
+    private class MixinAccessorSynth(clazz: Symbol) extends UncheckedAccessorSynth(clazz) {
+      /** Adds a definition made elsewhere, typed, in its place among the new definitions. */
+      def addMade(tree: Tree): Unit = _newDefs += tree
+    }
+
     /**
      * The steps of `addNewDefs`, reported against `stats`: the definitions to prepend, and for each statement its
-     * replacement, the same tree when unchanged, or null when it is dropped.
+     * replacement, the same tree when unchanged, or null when it is dropped. `forwarder`, if given, is asked first
+     * for each forwarder's definition, and the tree phase's is built where it gives null.
      */
-    private[transform] def templateEdits(clazz: Symbol, stats: List[Tree]): (List[Tree], List[Tree]) = {
-      val accessorSynth = new UncheckedAccessorSynth(clazz)
+    private[transform] def templateEdits(clazz: Symbol, stats: List[Tree], forwarder: Symbol => Tree = null): (List[Tree], List[Tree]) = {
+      val accessorSynth = new MixinAccessorSynth(clazz)
       import accessorSynth._
 
       // for all symbols `sym` in the class definition, which are mixed in by mixinTraitMembers
-      for (sym <- clazz.info.decls ; if sym hasFlag MIXEDIN) {
+      clazz.info.decls.foreach { sym => if (sym hasFlag MIXEDIN) {
         // if current class is a trait, add an abstract method for accessor `sym`
         // ditto for a super accessor (will get an RHS in completeSuperAccessor)
         if (clazz.isTrait || sym.isSuperAccessor) addDefDef(sym)
@@ -596,9 +635,11 @@ abstract class Mixin extends Transform with ast.TreeDSL with AccessorSynthesis w
         else if (!sym.isMacro) { // forwarder
           assert(sym.alias != NoSymbol, (sym, sym.debugFlagString, clazz))
           // debuglog("New forwarder: " + sym.defString + " => " + sym.alias.defString)
-          addDefDef(sym, Apply(SuperSelect(clazz, sym.alias), sym.paramss.head.map(Ident(_))))
+          val made = if (forwarder eq null) null else forwarder(sym)
+          if (made ne null) addMade(made)
+          else addDefDef(sym, Apply(SuperSelect(clazz, sym.alias), sym.paramss.head.map(Ident(_))))
         }
-      }
+      }}
 
       val newDefs = accessorSynth.newDefs
       val implementedAccessors = implementWithNewDefs(stats).drop(newDefs.length)

@@ -37,9 +37,72 @@ trait FlatMixin { self: Mixin =>
   private object flatStats {
     var flatUnits, fallbackUnits, mismatches, classes = 0
     var inserted, removed, replaced, lazyRedone, parentsSet, entriesRead = 0
+    var forwardersAsRows = 0
+    val forwardersBuilt = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     var flatRows, fallbackRows, newRows = 0L
     var exportNs, memberStageNs, buildNs, editNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+  }
+
+  /** Measurement only: `scalac.flat.mixin.builtForwarders` builds every forwarder as the tree phase does. */
+  private[this] val builtForwarders = java.lang.Boolean.getBoolean("scalac.flat.mixin.builtForwarders")
+
+  /** Row starts of the forwarders of the class at hand written as rows, in the order `templateEdits` asked for them. */
+  private[this] var made = new Array[Int](64)
+  private[this] var madeCount = 0
+
+  /**
+   * The forwarder `sym` of `clazz` as rows in `out`, as the tree phase's `addDefDef` builds and types it:
+   * `def f(x1, .., xn): R = super[T].f(x1, .., xn)` with the `Super` typed as the alias's owner. Returns a placeholder
+   * for `templateEdits` to hold its place among the new definitions, or null to have the tree built.
+   */
+  private def forwarderRows(clazz: Symbol)(sym: Symbol): Tree = {
+    import flatStats._
+    def built(why: String): Tree = { forwardersBuilt(why) += 1; null }
+    val alias = sym.alias
+    if (alias.isStable) return built("stable alias")
+    val paramss = sym.paramss
+    if (paramss.isEmpty || !paramss.tail.isEmpty) return built("not one parameter list")
+    val params = paramss.head
+    val mods = Modifiers(sym.flags)
+    if (sym.typeParams.nonEmpty) return built("type parameters")
+    // After erasure `asSeenFrom` from a class other than `Array` is the identity, so a member type is the member's type.
+    assert(phase.erasedTypes, phase)
+    val resTpe = sym.tpeHK.finalResultType
+    val superTpe = alias.owner.tpe
+    val selTpe = alias.tpeHK
+    val appTpe = selTpe match {
+      case mt: MethodType if sameLength(mt.params, params) => mt.resultType
+      case _ => return built("alias is not a method of that arity")
+    }
+    val o = out
+    val at = o.n
+    val pos = if (sym.pos == NoPosition) clazz.pos else sym.pos
+    o.open(Tags.DEFDEF, sym, NoType, sym.name, new NewDef(mods, pos))
+    o.leaf(Tags.TYPETREE, resTpe.typeSymbol, resTpe, null, sym.pos.focus)
+    var ps = params
+    while (!ps.isEmpty) {
+      val p = ps.head
+      val ptpe = p.tpe.finalResultType
+      o.open(Tags.VALDEF, p, NoType, p.name, new NewDef(Modifiers(p.flags), p.pos))
+      o.leaf(Tags.TYPETREE, ptpe.typeSymbol, ptpe, null, p.pos.focus)
+      o.leaf(Tags.EMPTY, null, null, null, EmptyTree)
+      o.close()
+      ps = ps.tail
+    }
+    o.open(Tags.APPLY, alias, appTpe, null, null)
+    o.open(Tags.SELECT, alias, selTpe, alias.name, null)
+    o.open(Tags.SUPER, clazz, superTpe, null, null)
+    o.leaf(Tags.THIS, clazz, clazz.thisType.underlying, clazz.name, null)
+    o.close(); o.close()
+    ps = params
+    while (!ps.isEmpty) { val p = ps.head; o.leaf(Tags.IDENT, p, p.tpeHK, p.name, null); ps = ps.tail }
+    o.close()
+    o.close()
+    if (madeCount == made.length) made = java.util.Arrays.copyOf(made, madeCount * 2)
+    made(madeCount) = at; madeCount += 1
+    forwardersAsRows += 1
+    Ident(sym.name) setSymbol sym
   }
 
   /** Per run: whether a trait declares a parameter accessor or an early definition, which the tree phase rewrites references to. */
@@ -61,6 +124,9 @@ trait FlatMixin { self: Mixin =>
         s"export ${ms(exportNs)}, member stage ${ms(memberStageNs)}, definitions built ${ms(buildNs)}, table edits and chunk export ${ms(editNs)}, import ${ms(importNs)}, tree mixin of fallback units ${ms(fallbackNs)}" +
         (if (window.checkOn) s"; tree mixin of the flat units ${ms(treeNs)}; $mismatches mismatches" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      lines += s"mixin new definitions: $forwardersAsRows forwarders written as rows, ${forwardersBuilt.values.sum} forwarders built" +
+        forwardersBuilt.map { case (r, n) => s" ($n $r)" }.mkString
+      locally { import mixinStats._; lines += s"mixin member stage: $genericClones forwarders from generic traits ($erasedInfos interface infos erased, $sameInfo with the trait's info), $unshadowed unshadowed, $fullChecks full checks, $competingSkipped competing checks skipped" }
       window.log(lines.toList)
     }
   }
@@ -194,7 +260,8 @@ trait FlatMixin { self: Mixin =>
             c += 1
           }
           val old = stats
-          val (newDefs, aligned) = tr.templateEdits(clazz, old)
+          madeCount = 0
+          val (newDefs, aligned) = tr.templateEdits(clazz, old, if (builtForwarders) null else forwarderRows(clazz))
           val t3 = System.nanoTime
           buildNs += t3 - t2
           var k = m.count - 1
@@ -205,8 +272,12 @@ trait FlatMixin { self: Mixin =>
             else if (a ne o) { m.set(k, out, exportChunk(a)); replaced += 1 }
             as = as.tail; os = os.tail; k -= 1
           }
-          var j = 0
-          newDefs.foreach { d => m.insert(j, out, exportChunk(d)); j += 1 }
+          var j = 0; var r = 0
+          newDefs.foreach { d =>
+            // A placeholder stands for a forwarder already written as rows.
+            val at = d match { case _: Ident => r += 1; made(r - 1) case _ => exportChunk(d) }
+            m.insert(j, out, at); j += 1
+          }
           inserted += j
           if (clazz.isTrait) markStaticImpls(newDefs ::: aligned.filter(_ ne null))
           editNs += System.nanoTime - t3
