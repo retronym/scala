@@ -665,6 +665,11 @@ class Global(var currentSettings: Settings, reporter0: Reporter)
     val global: Global.this.type = Global.this
   } with scala.tools.nsc.flat.FlatWindow with scala.tools.nsc.flat.FlatFused
 
+  /** Measurement only: the flat form kept across fields, tailcalls and explicitouter (`-Yflat-window-pre`). */
+  object flatWindowPre extends {
+    val global: Global.this.type = Global.this
+  } with scala.tools.nsc.flat.FlatWindowPre
+
   // phaseName = "constructors"
   object constructors extends {
     val global: Global.this.type = Global.this

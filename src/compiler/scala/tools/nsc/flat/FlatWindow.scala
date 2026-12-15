@@ -152,10 +152,17 @@ abstract class FlatWindow {
    */
   def endsAfter(ph: scala.tools.nsc.Phase): Boolean = {
     val i = phaseNames.indexOf(ph.name)
-    i < 0 || i == phaseNames.length - 1 || ph.next.name != phaseNames(i + 1) ||
-      settings.Xprint.containsPhase(ph) || settings.check.containsPhase(ph) || settings.browse.containsPhase(ph) ||
-      settings.Yvalidatepos.containsPhase(ph) || settings.Yshowsyms.value || reporter.hasErrors
+    def readsTrees(p: scala.tools.nsc.Phase) =
+      settings.Xprint.containsPhase(p) || settings.check.containsPhase(p) || settings.browse.containsPhase(p) || settings.Yvalidatepos.containsPhase(p)
+    var next = ph.next
+    var spanned = false
+    while (passesOver(next) && (next.next ne next)) { spanned ||= readsTrees(next); next = next.next }
+    i < 0 || i == phaseNames.length - 1 || next.name != phaseNames(i + 1) || spanned ||
+      readsTrees(ph) || settings.Yshowsyms.value || reporter.hasErrors
   }
+
+  /** A phase between two of the window's that reads and writes no tree, which the window spans: none by default. */
+  protected def passesOver(ph: scala.tools.nsc.Phase): Boolean = false
 
   /**
    * At the end of phase `ph` for `unit`: keeps the form for the next phase, or imports it if the window ends here. Returns

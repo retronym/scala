@@ -29,12 +29,14 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
 
   private object flatTrees extends FlatTrees { val global: self.global.type = self.global }
 
-  private[this] val in = new FlatBuf(1 << 14)
-  private[this] val store = new FlatBuf(1 << 10)
-  private[this] lazy val window: global.flatWindow.type = global.flatWindow
+  private[this] val ownIn = new FlatBuf(1 << 14)
+  private[this] val ownStore = new FlatBuf(1 << 10)
+  private[this] var in: FlatBuf = ownIn
+  private[this] var store: FlatBuf = ownStore
+  private[this] lazy val window: global.flatWindowPre.type = global.flatWindowPre
 
-  /** `-Yflat-tailcalls` and `-Yflat-check`, or the system properties `scalac.flat.tailcalls` and `scalac.flat.check` for test runners. */
-  protected def flatTailcallsOn: Boolean = settings.YflatTailcalls.value || java.lang.Boolean.getBoolean("scalac.flat.tailcalls")
+  /** `-Yflat-tailcalls` and `-Yflat-check`, or the system properties `scalac.flat.tailcalls` and `scalac.flat.check` for test runners; the pre-erasure window implies it. */
+  protected def flatTailcallsOn: Boolean = settings.YflatTailcalls.value || java.lang.Boolean.getBoolean("scalac.flat.tailcalls") || window.on
   private def flatCheckOn: Boolean = settings.YflatCheck.value || java.lang.Boolean.getBoolean("scalac.flat.check")
 
   private object flatStats {
@@ -52,16 +54,20 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
 
   override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = if (flatTailcallsOn) new FlatPhase(prev) else super.newPhase(prev)
 
-  class FlatPhase(prev: scala.tools.nsc.Phase) extends StdPhase(prev) {
+  class FlatPhase(prev: scala.tools.nsc.Phase) extends StdPhase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
       val t0 = System.nanoTime
-      flatApply(unit)
+      flatApply(unit, this)
       flatStats.phaseNs += System.nanoTime - t0
     }
-    override def run(): Unit = {
+    override def run(): Unit = window.runPhase(this)(super.run())
+    def begin(): Unit = {
       flatStats.reset()
       tailrecClass = TailrecClass
-      super.run()
+      if (window.on) window.startPhase(phaseName)
+    }
+    def end(): Unit = {
+      ownIn.clear(); ownStore.clear(); in = ownIn; store = ownStore
       import flatStats._
       def ms(ns: Long) = f"${ns / 1e6}%.1f ms"
       val lines = mutable.ListBuffer(s"tailcalls phase ${ms(phaseNs)}")
@@ -69,6 +75,7 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
         s"export ${ms(exportNs)}, scan ${ms(scanNs)}, redo of the kept members ${ms(redoNs)}, import ${ms(importNs)}, tree tailcalls of fallback units ${ms(fallbackNs)}" +
         (if (flatCheckOn) s"; tree tailcalls of the flat units ${ms(treeNs)}; $mismatches mismatches" else "")
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      if (window.on && window.isLast(phaseName)) lines += window.report()
       window.log(lines.toList)
     }
   }
@@ -76,15 +83,25 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
   private[this] var tailrecClass: Symbol = NoSymbol
   private[this] var transformer: TailCallElimination = null
   private[this] var unitChanged = false
+  private[this] var inWindow = false
 
-  private def flatApply(unit: CompilationUnit): Unit = {
+  private def flatApply(unit: CompilationUnit, ph: scala.tools.nsc.Phase): Unit = {
     import flatStats._
     val firstId = global.getCurrentSymbolIdCount + 1
     val t0 = System.nanoTime
+    var form: UnitForm = null
+    var undo: window.Snapshot = null
     try {
-      in.n = 0; store.n = 0
-      flatTrees.exportTree(unit.body, in)
-      if (!Driver.isStructural(in, 0)) throw new Unsupported("unit is not a package")
+      inWindow = window.on
+      if (inWindow) {
+        form = window.formOf(unit); in = form.buf; store = form.store
+        undo = new window.Snapshot(form)
+      } else {
+        in = ownIn; store = ownStore
+        in.n = 0; store.n = 0
+        flatTrees.exportTree(unit.body, in)
+        if (!Driver.isStructural(in, 0)) throw new Unsupported("unit is not a package")
+      }
       val t1 = System.nanoTime
       exportNs += t1 - t0
       transformer = null; unitChanged = false
@@ -92,26 +109,29 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
       structural(in, 0, unit)
       val t2 = System.nanoTime
       scanNs += (t2 - t1) - (redoNs - redo0)
-      val result = if (unitChanged) flatTrees.importTree(in, 0) else { sharedUnits += 1; unit.body }
+      val result =
+        if (form ne null) window.finish(unit, form, ph)
+        else if (unitChanged) flatTrees.importTree(in, 0) else { sharedUnits += 1; unit.body }
       importNs += System.nanoTime - t2
       flatUnits += 1; rows += in.n
       if (flatCheckOn) {
         val t4 = System.nanoTime
         val expected = newTransformer(unit).transform(unit.body)
         treeNs += System.nanoTime - t4
-        val d = new NewSymbolDiff(firstId).diff(result, expected)
+        val d = new NewSymbolDiff(firstId).diff(if (result ne null) result else unit.body, expected)
         if (d != null) { mismatches += 1; reporter.error(NoPosition, s"flat tailcalls mismatch in ${unit.source}: $d") }
       }
-      unit.body = result
+      if (result ne null) unit.body = result
     } catch {
       case u: Unsupported =>
         fallbackUnits += 1; reasons(u.reason) += 1
+        if (form ne null) { undo.restore(); window.release(unit) }
         val t = System.nanoTime
         newTransformer(unit).transformUnit(unit)
         fallbackNs += System.nanoTime - t
     } finally {
       transformer = null
-      in.clear(); store.clear()
+      if (!inWindow) { in.clear(); store.clear() }
     }
   }
 
@@ -179,7 +199,7 @@ trait FlatTailCalls extends Transform { self: TailCalls =>
 
   /** Runs the tree transformer over member `k` of `m`; if it changes the member, exports the result as its new chunk. */
   private def redo(m: Members, k: Int, b: FlatBuf, s: Int, owner: Symbol, unit: CompilationUnit): Unit = {
-    val tree = b.orig(s).asInstanceOf[Tree]
+    val tree = if (inWindow) window.currentTree(b, s) else b.orig(s).asInstanceOf[Tree]
     if (transformer == null) transformer = new TailCallElimination(unit)
     val t = transformer
     val result = t.atOwner(owner)(t.transform(tree))

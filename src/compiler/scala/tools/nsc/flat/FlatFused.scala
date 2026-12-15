@@ -86,6 +86,6 @@ trait FlatFused { self: FlatWindow =>
 }
 
 object FlatFused {
-  private val sysprop = java.lang.Boolean.getBoolean("scalac.flat.fused")
+  private[flat] val sysprop = java.lang.Boolean.getBoolean("scalac.flat.fused")
   private val batchProp = Integer.getInteger("scalac.flat.fused.batch", 0)
 }
