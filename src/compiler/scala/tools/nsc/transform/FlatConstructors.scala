@@ -14,6 +14,7 @@ package scala.tools.nsc
 package transform
 
 import scala.collection.mutable
+import scala.tools.nsc.Reporting.WarningCategory
 import scala.tools.nsc.flat._
 import Tags._
 
@@ -190,7 +191,9 @@ trait FlatConstructors { self: Constructors =>
 
   private final class UnitPass(unit: CompilationUnit) {
     val fallbacks = mutable.ArrayBuffer.empty[Fallback]
-    private[this] val flatClassDefs = mutable.ArrayBuffer.empty[ClassDef]
+    /** The flat classes, with their member tables as they were before the phase, for the uninitialised-read check. */
+    private[this] val flatClassDefs = mutable.ArrayBuffer.empty[Symbol]
+    private[this] val flatClassMembers = mutable.ArrayBuffer.empty[Members]
     var flatCount = 0
     var readsNs = 0L
 
@@ -285,13 +288,15 @@ trait FlatConstructors { self: Constructors =>
         val nested = countNested(b, i)
         ctorStats.treeClassCount += nested
         if (nested > 0) ctorStats.classReasons("nested in a class that falls back") += nested
+        // Under the window the class's rows may have changed since the export (lambdalift's rewrite), so its tree is imported.
+        val current = if (window.on) flatTrees.importTree(b, i).asInstanceOf[ClassDef] else cd
         val storeRow = store.leaf(OPAQUE, null, null, null, null)
         outer.set(k, store, storeRow)
-        fallbacks += new Fallback(unit, cd, frames, outer, k, storeRow)
+        fallbacks += new Fallback(unit, current, frames, outer, k, storeRow)
       } else {
+        if (!checkOn) { flatClassDefs += c.clazz; flatClassMembers += c.m.copy() }
         c.edit()
         ctorStats.flatClassCount += 1; flatCount += 1
-        flatClassDefs += cd
         // Classes nested in the template, as `Triage` reaches them: an interface is left alone with what it contains.
         val m = c.m
         var j = 0
@@ -325,13 +330,68 @@ trait FlatConstructors { self: Constructors =>
       n
     }
 
-    /** Warnings for reads of vals before their definition, read from the trees before the phase. */
+    /** Warnings for reads of vals before their definition, read from the rows before the phase. */
     def checkReads(): Unit = if (flatClassDefs.nonEmpty) {
       val t = System.nanoTime
-      val ct = new ConstructorTransformer(unit)
-      flatClassDefs.foreach(ct.checkUninitializedReads)
+      var k = 0
+      while (k < flatClassDefs.length) { checkUninitializedReads(flatClassDefs(k), flatClassMembers(k)); k += 1 }
       readsNs += System.nanoTime - t
     }
+
+    /**
+     * `ConstructorTransformer.checkUninitializedReads` over the class's member table, as it stood before the phase:
+     * the statements are its members and a reference is a `SELECT` row whose qualifier's symbol is the class.
+     */
+    private def checkUninitializedReads(clazz: Symbol, m: Members): Unit = {
+      def checkableForInit(sym: Symbol) =
+        (sym ne null) && (sym.isVal || sym.isVar) && !(sym hasFlag symtab.Flags.LAZY | symtab.Flags.DEFERRED | symtab.Flags.SYNTHETIC)
+      val uninitializedVals = mutable.Set.empty[Symbol]
+      var k = 0
+      while (k < m.count) {
+        val b = m.buf(k); val s = m.start(k)
+        if (b.tag(s) == VALDEF) { val vs = classOf(b, s); if (checkableForInit(vs)) uninitializedVals += vs.accessedOrSelf }
+        k += 1
+      }
+      if (uninitializedVals.size > 1)
+        log("Checking constructor for init order issues among: " + uninitializedVals.toList.map(_.name.toString.trim).distinct.sorted.mkString(", "))
+      def check(b: FlatBuf, from: Int, to: Int): Unit = {
+        var i = from
+        while (i < to) {
+          if (b.tag(i) == SELECT) {
+            val s = classOf(b, i)
+            if ((s ne null) && uninitializedVals(s.accessedOrSelf) && rowSymbol(b, i + 1) == clazz)
+              runReporting.warning(rowPos(b, i), s"Reference to uninitialized ${s.accessedOrSelf}", WarningCategory.Other, s)
+          }
+          i += 1
+        }
+      }
+      k = 0
+      while (uninitializedVals.nonEmpty && k < m.count) {
+        val b = m.buf(k); val s = m.start(k)
+        (b.tag(s): @annotation.switch) match {
+          case VALDEF =>
+            val vs = classOf(b, s)
+            uninitializedVals -= vs.accessedOrSelf
+            if (!vs.isLazy) { val rhs = s + 1 + b.size(s + 1); check(b, rhs, rhs + b.size(rhs)) }
+          case DEFDEF | CLASSDEF =>
+          case _ => check(b, s, s + b.size(s))
+        }
+        k += 1
+      }
+    }
+  }
+
+  /** `tree.symbol` of the tree at row `i` of `b`. */
+  private def rowSymbol(b: FlatBuf, i: Int): Symbol = b.sym(i) match {
+    case s: Symbol => s
+    case _ => b.orig(i) match { case t: Tree if b.tag(i) == OPAQUE => t.symbol case _ => null }
+  }
+
+  /** The position of the tree at row `i` of `b`: a row built after the export has its position as `orig`. */
+  private def rowPos(b: FlatBuf, i: Int): Position = b.orig(i) match {
+    case t: Tree => t.pos
+    case p: Position => p
+    case _ => flatTrees.importTree(b, i).pos
   }
 
   private final class ClassEdit(pass: UnitPass, cb: FlatBuf, ci: Int) {
@@ -908,7 +968,7 @@ trait FlatConstructors { self: Constructors =>
       if (nextSite == nSites || sites(nextSite) >= end) store.copySubtree(b, c)
       else if (sites(nextSite) == c) {
         val p = siteParams(nextSite); nextSite += 1
-        store.leaf(IDENT, p, p.tpeHK, p.name, b.orig(c).asInstanceOf[Tree].pos)
+        store.leaf(IDENT, p, p.tpeHK, p.name, rowPos(b, c))
       } else {
         val o = store.row(b, c)
         store.flags(o) = (store.flags(o) | FlatBuf.DIRTY).toByte

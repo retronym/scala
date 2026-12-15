@@ -129,14 +129,15 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
      */
     @tailrec
     private[transform] final def logicallyEnclosingMember(sym: Symbol): Symbol = {
-      if (sym.isLocalDummy) {
+      // A local dummy is neither a method nor a class; `isLocalDummy` compares names, so it is asked last.
+      if (sym.isMethod || sym.isClass || sym == NoSymbol) sym
+      else if (sym.isLocalDummy) {
         val enclClass = sym.enclClass
         if (enclClass.isSubClass(DelayedInitClass))
           delayedInitDummies.getOrElseUpdate(enclClass, enclClass.newMethod(nme.delayedInit))
         else
           enclClass.primaryConstructor
-      } else if (sym.isMethod || sym.isClass || sym == NoSymbol) sym
-      else logicallyEnclosingMember(sym.owner)
+      } else logicallyEnclosingMember(sym.owner)
     }
 
     private def isSameOwnerEnclosure(sym: Symbol) =
@@ -280,6 +281,9 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
               symSet(called, sym) += sym.owner
             }
             rhs match { case Block(Nil, _) if !sym.isConstructor => touch(FlatLambdaLift.TOUCHED) case _ => }
+          case ValDef(_, _, _, _) =>
+            // Boxed even if only closures, which are not lifted, capture it.
+            if (sym.isCapturedVariable) touch(FlatLambdaLift.TOUCHED)
           case Ident(name) =>
             if (sym == NoSymbol) {
               assert(name == nme.WILDCARD, name)
@@ -341,7 +345,180 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
      */
     private[transform] def computeFreeVars(): Unit = {
       freeVarTraverser.traverse(unit.body)
+      solveFreeVars()
+    }
 
+    /**
+     * For the flat rewrite: what `freeVarTraverser` records, read from the unit's export `b` instead of its trees, then
+     * `computeFreeVars`'s fixpoint, renaming and proxies. Symbols are met in the traverser's order with the same owners,
+     * so the fresh names and the order of proxies are the tree analysis's. In place of `touchedIn` and `touchedLocals`
+     * it fills `touchedRows`.
+     */
+    private[transform] def computeFreeVarsFromRows(b: scala.tools.nsc.flat.FlatBuf): Unit = {
+      touchedRows = new Array[Byte](b.n)
+      new RowFreeVars(b).visit(0)
+      solveFreeVars()
+    }
+
+    /**
+     * Per row of the export, after `computeFreeVarsFromRows`: in the low two bits the `FlatLambdaLift.TOUCHED` and
+     * `HAS_LOCAL_CLASS` bits of a template or package statement, as `touchedIn` has them; shifted by
+     * [[FlatLambdaLift.LOCAL_SHIFT]] those of a local definition, as `touchedLocals` has them.
+     */
+    private[transform] var touchedRows: Array[Byte] = null
+
+    /** `freeVarTraverser` over rows: the cases of its `traverse`, with the owners `Traverser.atOwner` would set. */
+    private final class RowFreeVars(b: scala.tools.nsc.flat.FlatBuf) {
+      import scala.tools.nsc.flat.Tags._
+      private[this] val tags = b.tag
+      private[this] val sizes = b.size
+      private[this] val syms = b.sym
+      private[this] val touched = touchedRows
+      /** `currentOwner`, and `logicallyEnclosingMember(currentOwner)` once asked for. */
+      private[this] var owner: Symbol = rootMirror.RootClass
+      private[this] var ownerLem: Symbol = null
+      // The statements and local definitions being traversed, outermost first: their rows, the bits recorded, the shift.
+      private[this] var lvRow = new Array[Int](16)
+      private[this] var lvBits = new Array[Int](16)
+      private[this] var lvShift = new Array[Int](16)
+      private[this] var depth = 0
+
+      private def sym(i: Int): Symbol = syms(i).asInstanceOf[Symbol]
+      private def lem: Symbol = { if (ownerLem eq null) ownerLem = logicallyEnclosingMember(owner); ownerLem }
+
+      private def push(row: Int, shift: Int): Unit = {
+        if (depth == lvRow.length) {
+          lvRow = java.util.Arrays.copyOf(lvRow, depth * 2); lvBits = java.util.Arrays.copyOf(lvBits, depth * 2)
+          lvShift = java.util.Arrays.copyOf(lvShift, depth * 2)
+        }
+        lvRow(depth) = row; lvBits(depth) = 0; lvShift(depth) = shift
+        depth += 1
+      }
+
+      /** As `touch`: records `bits` for the levels being traversed, innermost first, until one already has them. */
+      private def touch(bits: Int): Unit = {
+        var k = depth - 1
+        while (k >= 0) {
+          if ((lvBits(k) & bits) == bits) return
+          val nb = lvBits(k) | bits
+          lvBits(k) = nb
+          touched(lvRow(k)) = (touched(lvRow(k)) | (nb << lvShift(k))).toByte
+          k -= 1
+        }
+      }
+
+      private def children(from: Int, to: Int): Unit = {
+        var c = from
+        while (c < to) { visit(c); c += sizes(c) }
+      }
+
+      /** Visits the subtree at row `i` with `o` as the current owner. */
+      private def visitIn(o: Symbol, i: Int): Unit = {
+        val savedOwner = owner; val savedLem = ownerLem
+        owner = o; ownerLem = null
+        visit(i)
+        owner = savedOwner; ownerLem = savedLem
+      }
+
+      /** `traverseStats(stats, exprOwner)` for the statements in rows `[from, to)`, each a level. */
+      private def stats(from: Int, to: Int, exprOwner: Symbol): Unit = {
+        var c = from
+        while (c < to) {
+          push(c, 0)
+          if (exprOwner ne owner) visitIn(exprOwner, c) else visit(c)
+          depth -= 1
+          c += sizes(c)
+        }
+      }
+
+      def visit(i: Int): Unit = (tags(i): @annotation.switch) match {
+        case IDENT =>
+          val s = sym(i)
+          if (s eq NoSymbol) assert(b.aux(i) == nme.WILDCARD, b.aux(i))
+          else if (s.isLocalToBlock) {
+            val o = lem
+            if (s.isTerm && !s.isMethod) {
+              if (o != logicallyEnclosingMember(s.owner)) touch(FlatLambdaLift.TOUCHED)
+              markFree(s, o)
+            }
+            else if (s.isMethod) {
+              if (!s.isLabel) touch(FlatLambdaLift.TOUCHED)
+              markCalled(s, o)
+            }
+          } else if (s.isMethod && !s.isLabel) touch(FlatLambdaLift.TOUCHED)
+        case SELECT =>
+          val s = sym(i)
+          if (s.isConstructor && s.owner.isLocalToBlock) {
+            touch(FlatLambdaLift.TOUCHED)
+            markCalled(s, lem)
+          }
+          visit(i + 1)
+        case TYPETREE | LITERAL | THIS | EMPTY | OPAQUE =>
+        case DEFDEF =>
+          val s = sym(i)
+          val local = s.isLocalToBlock
+          if (local) {
+            renamable += s
+            s setFlag (PrivateLocal | FINAL)
+            touch(FlatLambdaLift.TOUCHED)
+          } else if (s.isPrimaryConstructor) {
+            symSet(called, s) += s.owner
+          }
+          val end = i + sizes(i)
+          var rhs = i + 1; while (rhs + sizes(rhs) < end) rhs += sizes(rhs)
+          if (tags(rhs) == BLOCK && sizes(rhs) == 1 + sizes(rhs + 1) && !s.isConstructor) touch(FlatLambdaLift.TOUCHED)
+          if (local) push(i, FlatLambdaLift.LOCAL_SHIFT)
+          val savedOwner = owner; val savedLem = ownerLem
+          owner = s; ownerLem = null
+          // The traverser's order: parameters, result type, right-hand side.
+          children(i + 1 + sizes(i + 1), rhs)
+          visit(i + 1)
+          visit(rhs)
+          owner = savedOwner; ownerLem = savedLem
+          if (local) depth -= 1
+        case VALDEF | FUNCTION =>
+          if (tags(i) == VALDEF && sym(i).isCapturedVariable) touch(FlatLambdaLift.TOUCHED)
+          val savedOwner = owner; val savedLem = ownerLem
+          owner = sym(i); ownerLem = null
+          children(i + 1, i + sizes(i))
+          owner = savedOwner; ownerLem = savedLem
+        case CLASSDEF =>
+          val s = sym(i)
+          liftedDefs(s) = Nil
+          val local = s.isLocalToBlock
+          if (local) {
+            renamable += s
+            touch(FlatLambdaLift.TOUCHED | FlatLambdaLift.HAS_LOCAL_CLASS)
+            push(i, FlatLambdaLift.LOCAL_SHIFT)
+          }
+          visitIn(s, i + 1)
+          if (local) depth -= 1
+        case TEMPLATE =>
+          var c = i + 1; var k = b.n1(i) + 1
+          while (k > 0) { visit(c); c += sizes(c); k -= 1 }
+          stats(c, i + sizes(i), sym(i))
+        case PACKAGEDEF =>
+          visit(i + 1)
+          val s = sym(i)
+          stats(i + 1 + sizes(i + 1), i + sizes(i), if (s eq NoSymbol) s else s.asModule.moduleClass)
+        case BLOCK =>
+          val end = i + sizes(i)
+          var c = i + 1
+          while (c + sizes(c) < end) {
+            tags(c) match {
+              case EMPTY => touch(FlatLambdaLift.TOUCHED)
+              case VALDEF => val s = sym(c); if (s.isLazy || s.isModuleVar) touch(FlatLambdaLift.TOUCHED)
+              case _ =>
+            }
+            c += sizes(c)
+          }
+          children(i + 1, end)
+        case _ =>
+          children(i + 1, i + sizes(i))
+      }
+    }
+
+    private def solveFreeVars(): Unit = {
       do {
         changedFreeVars = false
         for ((caller, callees) <- called ; callee <- callees ; fvs <- free get callee ; fv <- fvs)
@@ -593,19 +770,8 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
 
         case ValDef(mods, name, tpt, rhs) if sym.isCapturedVariable =>
           val tpt1 = TypeTree(sym.tpe) setPos tpt.pos
-          val refTypeSym = sym.tpe.typeSymbol
-          val factoryCall = typer.typedPos(rhs.pos) {
-            rhs match {
-              case EmptyTree =>
-                val zeroMSym   = refZeroMethod(refTypeSym)
-                gen.mkMethodCall(zeroMSym, Nil)
-              case arg =>
-                val createMSym = refCreateMethod(refTypeSym)
-                gen.mkMethodCall(createMSym, arg :: Nil)
-            }
-          }
-          if (settings.warnCaptured)
-            runReporting.warning(tree.pos, s"Modification of variable $name within a closure causes it to be boxed.", LintPerformance, sym)
+          val factoryCall = capturedInit(sym, rhs)
+          warnCaptured(tree)
           treeCopy.ValDef(tree, mods, name, tpt1, factoryCall)
         case ValDef(_, _, _, _) => tree
         case Return(expr) =>
@@ -627,12 +793,7 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
                 atPos(tree.pos)(proxyRef(sym))
               else tree
             else tree
-          if (sym.isCapturedVariable && !isBoxedRef)
-            atPos(tree.pos) {
-              val tp = tree.tpe
-              val elemTree = typer typed Select(tree1 setType sym.tpe, nme.elem)
-              if (elemTree.tpe.typeSymbol != tp.typeSymbol) gen.mkAttributedCast(elemTree, tp) else elemTree
-            }
+          if (sym.isCapturedVariable && !isBoxedRef) capturedElem(tree1, sym, tree.tpe, tree.pos)
           else tree1
         case Block(stats, expr0) =>
           val (lzyVals, rest) = partitionConserve(stats) {
@@ -645,6 +806,62 @@ abstract class LambdaLift extends InfoTransform with FlatLambdaLift {
           tree
       }
     }
+
+    /** The initialiser of the captured variable `sym` with initialiser `rhs`: a new `*Ref` holding it. */
+    private[transform] def capturedInit(sym: Symbol, rhs: Tree): Tree = {
+      val refTypeSym = sym.tpe.typeSymbol
+      typer.typedPos(rhs.pos) {
+        rhs match {
+          case EmptyTree =>
+            val zeroMSym   = refZeroMethod(refTypeSym)
+            gen.mkMethodCall(zeroMSym, Nil)
+          case arg =>
+            val createMSym = refCreateMethod(refTypeSym)
+            gen.mkMethodCall(createMSym, arg :: Nil)
+        }
+      }
+    }
+
+    private[transform] def warnCaptured(vd: Tree): Unit =
+      if (settings.warnCaptured)
+        runReporting.warning(vd.pos, s"Modification of variable ${vd.asInstanceOf[ValDef].name} within a closure causes it to be boxed.", LintPerformance, vd.symbol)
+
+    /**
+     * A reference to the captured variable `sym`, of type `tp` at `pos`, as `ref.elem`, where `ref`, the reference to
+     * the variable or its proxy, is given the variable's `*Ref` type.
+     */
+    private[transform] def capturedElem(ref: Tree, sym: Symbol, tp: Type, pos: Position): Tree =
+      atPos(pos) {
+        val elemTree = typer typed Select(ref setType sym.tpe, nme.elem)
+        if (elemTree.tpe.typeSymbol != tp.typeSymbol) gen.mkAttributedCast(elemTree, tp) else elemTree
+      }
+
+    /**
+     * For the flat rewrite: `memberRef`'s qualifier for a member of `clazz`, which is neither the current class `current`
+     * nor a static owner, from `current`: the outer path. `outerParamSym` is the outer parameter of the constructor
+     * being rewritten, if any, and `constructing` the classes whose self or super constructor call or early definition
+     * is being rewritten, innermost first. EmptyTree for a premature reference, which the tree rewrite reports.
+     */
+    private[transform] def outerQualifier(clazz: Symbol, current: Symbol, outerParamSym: Symbol, constructing: List[Symbol]): Tree =
+      if (constructing.contains(clazz)) EmptyTree
+      else {
+        val savedParam = outerParam
+        constructing.reverseIterator.foreach(selfOrSuperCalls.push)
+        outerParam = outerParamSym
+        try atOwner(EmptyTree, current) {
+          outerValue match {
+            case EmptyTree => EmptyTree
+            case o =>
+              outerPath(o, currentClass.outerClass, clazz) match {
+                case EmptyTree => EmptyTree
+                case path => if (path.tpe <:< clazz.tpeHK) path else gen.mkAttributedCast(path, clazz.tpeHK)
+              }
+          }
+        } finally {
+          outerParam = savedParam
+          constructing.foreach(_ => selfOrSuperCalls.pop())
+        }
+      }
 
     private def preTransform(tree: Tree) = super.transform(tree) setType lifted(tree.tpe)
 
