@@ -165,35 +165,40 @@ A macro that compiles a block of cases into one decision tree over tags is the f
 
 `-Yflat-cleanup` runs cleanup over flat trees for whole compilation units, between mixin and delambdafy; `-Yflat-check` also runs the tree cleanup and compares the two results node by node (class, symbol, type, position, name, constant).
 
-What it covers: the cleanup cases that create no symbols (`scala.Nil`, the `synchronized` TypeApply, `Seq()`, `List(a, b, c)` to a cons chain, `Array(e0, wrapXArray(...))`, Java entry points). A unit containing any other case (String switches, methods on boxed primitives, generic `Array.apply`, `classOf` a primitive, reflective calls, Symbol literals) takes the tree cleanup.
+What it covers: every cleanup case except reflective calls and a generic `Array.apply` with a class tag that is not materialised (both need fresh locals and a typer pass over a large synthesised tree). The String switch creates label symbols and draws their names in the order the tree cleanup does: before the switch's cases are transformed, and nested switches in the order the rewritten switch reaches their bodies, which is by hash, not source order. Names are drawn only in the copying scan, which runs once per member, so a member that restarts does not draw twice. The other cases stamp out a fragment typed once per run (a static call such as `java.lang.Double.isNaN(x)`, `java.lang.Integer.TYPE`) or assign the types themselves. A new row's position follows `atPos`: it is given at the root of what the tree cleanup positioned, and the importer positions the new tree bottom-up, so unpositioned new nodes take their position as the tree cleanup's would.
+
+A member the hooks cannot handle takes the tree cleanup on its own, in its class's typer context, and the static members it adds (the reflective-call caches) go to the front of the class's member table. The whole unit falls back only when the exporter cannot represent it (a `DefDef` without exactly one parameter list).
+
+`-Yflat-check` compares symbols created in the phase by where they occur (name, flags, owner, info), and runs the tree cleanup with the fresh-name counters reset to where the flat phase found them, so a difference in numbering shows as a mismatch. A mismatch is a compile error. The system properties `scalac.flat.cleanup`, `scalac.flat.check` and `scalac.flat.log` turn the phase and the check on, and send statistics to a file, for test runners that do not pass options through.
 
 On Pekko (423 Scala units, about 1.0M tree nodes):
 
-- 386 units (83% of nodes) go through the flat phase; 37 fall back, 23 of them for a String switch.
+- All 423 units go through the flat phase, with no member falling back.
 - The trees it produces match the tree cleanup's in every unit, and the classfiles are byte-identical.
 - Extractor patterns over value-class node indices compile to integer code with no allocation, as intended.
-- 298 of the 386 units need no rewrite at all, and there are 294 rewrites in the rest.
+- 299 units need no rewrite at all, and there are 433 rewrites in 382 members of the rest.
+
+On partest's `pos`, `run` and `jvm` categories with the phase and the check on, every test passes with no mismatch. Of 123k units compiled, 1,185 fall back whole for a `DefDef` the exporter does not take, and 485 members take the tree cleanup: 461 reflective calls, 22 generic `Array.apply` with a class tag, 2 String switches on a literal.
 
 Storage follows the design's chunks. The exporter writes a unit's rows contiguously, and each template outside a method gets a member table (`Members`) with one entry per statement, pointing at the statement's subtree: a chunk is a buffer and a row, so the exported rows serve as the initial chunks without a copy. The table, not the rows after the template's header, is the class body, so members are added, removed, replaced and reordered without touching any chunk. A nested class that is a member has its own table; a class inside a method body stays in the method's chunk.
 
 The driver walks packages and class headers itself and scans each member in place. When a hook replaces a node, the member alone is redone through a scratch buffer sized for one member and reused, the result is appended to a per-unit chunk store, and the member's table entry points at it. A mini-phase resets state that spans nodes in `startMember`, which runs before each member's scan and before its redo. Class and package rows are scanned in place and may not be rewritten. The importer rebuilds packages and templates from their tables and reuses the trees of unchanged members.
 
-Timing, in one JVM after three compiles, on the laptop with other builds running (indicative only: not a perflab measurement). Each row is the range over five compiles in the quietest of three alternating rounds of the two builds:
+Timing, in one JVM, compiles 4 to 12 of twelve, on the laptop with other builds running (indicative only: not a perflab measurement). Each row is the range in the quieter of two alternating rounds of the two settings:
 
 | | ms per compile |
 |---|---|
-| Tree cleanup, whole phase, all 423 units (an earlier session, not these rounds) | 22 to 30 |
-| Flat cleanup, whole phase | 33 to 39 |
+| Tree cleanup, whole phase, all 423 units (`-Yflat-check` alone) | 22 to 42 |
+| Flat cleanup, whole phase | 25 to 51 |
 
 | Part of the flat phase | ms | rows | ns per row |
 |---|---|---|---|
-| Export from trees, with member tables | 20 to 24 | 1.0M | 20 to 24 |
-| Scan in place with cleanup's hooks, all flat units | 6.5 to 7.5 | 834k | 8 to 9 |
-| Copying scan of the 275 members with a rewrite | 0.6 to 0.7 | 20k | 30 to 36 |
-| Import to trees | 0.5 to 0.6 | | |
-| Tree cleanup of the 37 fallback units | 5 to 6 | 169k | 30 to 35 |
+| Export from trees, with member tables | 13 to 39 | 1.0M | 13 to 39 |
+| Scan in place with cleanup's hooks, all units | 8.4 to 9.4 | 1.0M | 8 to 9 |
+| Copying scan of the 382 members with a rewrite | 1.6 to 2.5 | 31k | 50 to 80 |
+| Import to trees | 0.9 to 1.1 | | |
 
-Copying whole units instead of members, in the same rounds, took 6.5 to 7.5 ms for 344k rows, export without member tables 12 to 21 ms, and the whole phase 36 to 48 ms.
+Copying whole units instead of members, in an earlier session, took 6.5 to 7.5 ms for 344k rows, and export without member tables 12 to 21 ms.
 
 A CPU profile of the phase splits the in-place scan into 4.5 parts driver to 7.2 parts hooks, with another 1.6 for the Java entry-point check on each class.
 
@@ -238,7 +243,9 @@ Each step ends byte-identical on Pekko and committed.
 - DONE Attribute the scan's cost: hooks 4 to 6 ns per row, copying 22 to 31.
 - DONE Member tables and per-member chunks: only a member with a rewrite is copied, through a reused scratch buffer, and mini-phase state restarts at each member.
 - TODO Integer columns.
-- TODO The rest of cleanup's cases, which need the symbol overlay and typed fragments.
+- DONE The rest of cleanup's cases, natively or as one member through the tree cleanup; per-member fallback; partest with the check on.
+- TODO Reflective calls and a generic `Array.apply` with a class tag natively: static members, fresh locals, typed fragments.
+- TODO Export of a `DefDef` without exactly one parameter list, the last whole-unit fallback.
 - TODO Replayable dump and the JMH harness in perflab.
 - TODO Window widens to delambdafy, then mixin, flatten, constructors, lambdalift, with the overlay growing as each phase's writes move into it.
 - TODO Fuse across the widened window; report scans per method.
