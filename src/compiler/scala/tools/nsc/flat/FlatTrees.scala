@@ -31,6 +31,11 @@ final class AttrsOf(val tree: AnyRef)
 
 /** The `orig` of a new `DEFDEF` or `VALDEF` row: the definition's modifiers, and the position `atPos` gives it, or null. */
 final class NewDef(val mods: AnyRef, val pos: AnyRef)
+/**
+ * The `orig` of a row built in place of a tree scalac would build and position with `atPos(pos)`: the new tree also
+ * carries `attachment`, such as the lambda factory attachment the back end reads.
+ */
+final class PosAttachment(val pos: AnyRef, val attachment: AnyRef)
 
 /** Conversion between scalac's trees and a [[FlatBuf]], for a window of flat phases between two tree phases. */
 abstract class FlatTrees {
@@ -307,6 +312,9 @@ abstract class FlatTrees {
     o match {
       case pos: Position => atPos(pos)(t)
       case d: NewDef if d.pos != null => atPos(d.pos.asInstanceOf[Position])(t)
+      case a: PosAttachment =>
+        atPos(a.pos.asInstanceOf[Position])(t)
+        t.updateAttachment(a.attachment)(scala.reflect.ClassTag(a.attachment.getClass))
       case _ => t
     }
   }

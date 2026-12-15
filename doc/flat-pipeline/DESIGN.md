@@ -286,7 +286,7 @@ Each step ends byte-identical on Pekko and committed.
 - TODO The overlay: each phase's symbol writes moved into it.
 - TODO Export buffers sized exactly.
 - DONE Mixin's forwarders written as rows rather than built, typed and exported (`ports/mixin-port.md`).
-- DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases; scalac still builds each lambda's factory call and bridge.
+- DONE Delambdafy's body rewrites as one scan and its bridges as member-table insertions (`-Yflat-delambdafy`, `ports/delambdafy-port.md`): every Pekko unit flat and byte-identical, alone and with the other five flat phases, partest with the check; factory calls written as rows, scalac still builds each boxing bridge.
 - TODO Fuse across the widened window; report scans per method.
 - TODO Classes in parallel; threads axis.
 
