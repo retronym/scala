@@ -1,0 +1,197 @@
+# A flat, fused, per-class pipeline for scalac's late phases
+
+Status: design for review. No code yet.
+
+## Problem
+
+After the typer, scalac walks every tree about 17 times. On Pekko, with the dead-weight features off, those walks are 44% of compiler-thread cycles, and the slow ones are bound by L1D misses, not by instructions: each step of a walk loads a pointer whose address was produced by the previous load. An extra walk that changes nothing costs about 1% of the compile.
+
+Three measurements say what a different design could recover:
+
+- A pure-Java model of the walk (`~/code/scratch/tree-layout-bench`) runs 4x faster over flat pre-order arrays than over scattered objects, and 12x faster when four phases share one scan.
+- Running scalac's late phases one compilation unit at a time (PR 242 on the fork) cut their cycles by 14 to 41% and compile time by 2.2%, with identical output.
+- A rewrite over flat arrays costs 11 to 12 ns per node when its output stays in L1 (in place, or through a small per-method buffer), against 20 ns per node for one walk of scattered objects that rewrites nothing.
+
+None of these has been tried on real compiler phases, and none addresses parallelism: the late phases run on one thread because they read and write one global symbol table through phase travel.
+
+This experiment replaces a window of scalac's late phases with a pipeline built on those three ideas, on real code, and checks it against scalac's own output.
+
+## Goals
+
+- Learn whether flat storage and fusion keep their gains on real phases with real symbols and types, measured per node and per compile.
+- Learn what it takes for a class to be an independent task in the late phases: which reads and writes of the symbol table cross class boundaries, and what replaces them.
+- Keep the result checkable at every step: same classfiles as scalac, on Pekko and on partest.
+
+## Non-goals
+
+- The typer and the phases before erasure. They are 40% and more of the compile and need their own design (outline typing, then bodies in parallel); this experiment leaves them untouched.
+- A production back end. Compiler plugins that run after the window, `-Ycheck` and `-Xprint` inside the window, and `-opt` are out of scope until the design is proven.
+- A net compile-time win at this rung. The phases in the window are about 10% of compiler-thread cycles (lambdalift 2.9, constructors 1.1, flatten 1.7, mixin 1.8, cleanup 1.1, delambdafy 1.4 on Pekko), and unit-major order already recovers part of that. A pipeline three times cheaper would save about 6% before conversion costs. The rung is sized to test the design where it is cheapest to be wrong; the larger share is the phases between typer and erasure, which are the next rung.
+
+## Baseline and oracle
+
+The baseline is the tip of `scala2-perf-integration` on retronym/scala (5fc8192ff1 when this was written). Every timing compares against that tip built the same way (same `SCALA_RELEASE_OPT`, same JDK), on the m4 testbed, through perflab.
+
+The oracle is the same compiler without the experiment's flags. The classfiles must be byte-identical on Pekko, and partest's `run` and `jvm` categories must pass with the flags on. Where classfiles differ, trees are compared at the window's end, which localises a difference to a pass.
+
+## Key decisions
+
+### A movable window, not a new compiler
+
+`-Yflat-from:<phase>` and `-Yflat-until:<phase>` bound the phases the experiment owns. scalac runs as usual up to the window; an exporter lowers each class to the flat form; the experimental passes run; an importer rebuilds `Tree`s at the window's end and scalac continues, GenBCode included.
+
+Both ends move so that the window can start as one phase and widen one phase at a time, each step byte-identical before the next. The importer is throwaway work, but it removes the need for a new bytecode emitter before the first result and gives the tree-level comparison above. Emitting bytecode straight from the flat form is the last step, when the window reaches GenBCode.
+
+A class containing a tree shape the window does not yet handle goes down scalac's own phases. The share of Pekko's classes and nodes the window handles is a tracked number.
+
+### The unit of work is a top-level class
+
+A top-level class with everything nested in it is exported, transformed through every pass in the window and imported before the next class is touched. This is unit-major order one level finer, and it is the task boundary for parallelism: flatten and lambdalift move definitions between a class and the classes nested in it, and not across top-level classes.
+
+### Storage: one chunk per member, flat pre-order columns inside it
+
+A member (method, field, class header) is a chunk: parallel arrays indexed by pre-order number, holding a tag byte, a subtree size, and integer columns for symbol, type and position. Children follow their parent; the next sibling is at `i + size[i]`. This is TASTy's addressing scheme held in columns rather than a byte stream.
+
+Chunks rather than one array per class because the late phases mostly move and add members rather than edit them: constructors moves template statements into the constructor, flatten reparents classes, mixin and delambdafy add methods. With chunks those are edits to a class's member table, and a pass that does not touch a method shares its chunk with the previous pass.
+
+A pass rewrites a method through a scratch buffer sized for one method and reused, then copies the result to the method's chunk. The scratch buffer stays in L1 and L2, which is what made the rewrite cheap in the model.
+
+The tag set is erased Scala: about 25 tree kinds. Everything Pekko compiles reaches it.
+
+### Symbols and types: scalac's objects at first, class-local writes from the start
+
+Symbol and type columns index per-class tables of scalac's own `Symbol` and `Type` objects. This keeps export, import and the oracle comparison simple, and defers the question of a flat symbol table.
+
+What changes from the start is where the passes write. Lambdalift, flatten, mixin, constructors, cleanup and delambdafy create symbols, change owners and flags, and add or remove members. In the window those writes go to tables owned by the class being transformed: an overlay over the symbol table as it stood at the window's start. Nothing in the window reads a symbol's info through phase travel; a pass asks the overlay. The importer applies the overlay to the real symbol table at the window's end, in class order.
+
+This is the decision the parallelism result depends on. If the overlay is complete, classes are independent and the order of application is the only sequential step.
+
+### Reads that cross classes are published, not discovered
+
+Some late-phase facts about one class are read while transforming another: mixin reads the members of every trait a class inherits, including traits compiled in the same run, and a reference to a nested class needs its flattened name. Before the window is built, a census on Pekko (instrumenting scalac's own late phases) lists every read of a symbol owned by a different top-level class in the same run, by phase and kind.
+
+The expected answer is a small per-class summary (members visible to other classes after the window, flattened names) that can be computed from the class's export alone, in a first stage that runs for all classes before any body is transformed. If the census shows reads that depend on another class's transformed bodies, those passes stay sequential and the document is revised.
+
+### Fusion by pass shape
+
+The passes in the window are of three shapes, and they fuse differently:
+
+- Local rewrites (cleanup, most of delambdafy, the expression half of constructors and mixin) fuse into one scan with a dispatch on the tag byte, as Scala 3's MegaPhase does with its mini-phases. Each mini-phase sees a node after the earlier ones have rewritten it and its children.
+- Analyses (lambdalift's free variables, constructors' field usage) are read-only scans that fill side tables before a rewriting scan. Scans are cheap in this form, so an analysis is not a reason to avoid fusing the rewrites around it.
+- Member-table edits (flatten, adding forwarders and lifted methods) do not walk bodies at all.
+
+The target is two rewriting scans per method for the whole window where scalac has six walks. How far the six fuse is a result of the experiment, not an assumption: each fused group must reproduce the output of the phases it replaces.
+
+### A Java kernel under Scala mini-phases
+
+The pipeline's kernel (storage, scans, mini-phase dispatch) is Java in the compiler's source tree. The mini-phases, the exporter, the importer and the settings are Scala. The JIT's treatment of the hot loops is easier to inspect and to keep stable without Scala collections and closures in them, and the model the numbers come from is Java.
+
+## What a pass looks like
+
+Two cases from cleanup, as they are on the baseline and as a mini-phase in the window. The API names are a sketch.
+
+Today, each phase is a `Transformer` whose `transform` matches on tree objects, rebuilds through `treeCopy`, re-types what it builds and recurses:
+
+```scala
+def transformApply(tree: Apply, fun: Tree, args: List[Tree]): Tree = tree match {
+  // scala.Nil  ~>  a direct reference to the Nil module
+  case Apply(Select(qual, nm), Nil) if nm == nme.Nil && qual.symbol == ScalaPackageObject =>
+    typedWithPos(tree.pos)(gen.mkNil)
+
+  // Drop the TypeApply that erasure left around `synchronized`
+  case Apply(TypeApply(sync, _), _) if sync.symbol == Object_synchronized =>
+    treeCopy.Apply(tree, sync, args).transform(this)
+  ...
+}
+```
+
+In the window, a mini-phase declares the tags it handles and is called when a node of that tag is complete in the output buffer, its children already rewritten by this and the earlier mini-phases. It matches by reading tags and symbol ids at known offsets and edits the rows in place:
+
+```java
+final class CleanUpMini extends MiniPhase {
+  CleanUpMini() { handles(APPLY); }
+
+  @Override void leaveApply(Out o, int app) {
+    int fun = app + 1;                                   // first child follows its parent
+
+    // scala.Nil  ~>  a direct reference to the Nil module
+    if (o.tag[fun] == SELECT && o.name[fun] == names.Nil
+        && o.sym[fun + 1] == defs.ScalaPackageObject && o.size[app] == 1 + o.size[fun]) {
+      o.replace(app, IDENT, defs.NilModule, types.NilModuleRef, o.pos[app]);
+      return;
+    }
+
+    // Drop the TypeApply that erasure left around `synchronized`
+    if (o.tag[fun] == TYPE_APPLY && o.sym[fun + 1] == defs.Object_synchronized) {
+      int sync = fun + 1, targs = sync + o.size[sync];
+      o.delete(targs, fun + o.size[fun]);                // the type arguments
+      o.delete(fun, fun + 1);                            // the TypeApply row; `sync` is now the function
+    }
+  }
+}
+```
+
+What differs:
+
+- The driver owns the walk. A mini-phase has no `super.transform` and no recursion, so fusing phases is adding them to the driver's list for a tag; the scan visits each node once however many mini-phases handle it.
+- A pattern is a few loads from rows that share cache lines with the node: `tag[fun]`, `sym[fun + 1]`. The extractor version loads each child object's header and fields.
+- Edits are splices in the output buffer (`replace`, `delete`, `insert`), which holds one method and stays in L1. Sizes of enclosing nodes are written when they close, so a splice does not fix them up.
+- The mini-phase assigns the type of what it builds. There is no `typedWithPos`.
+- A rewrite that builds new structure around existing subtrees, such as cleanup's `List(a, b, c)` to a chain of `new ::`, moves the children's rows to make room for the new parents. It is the case where the flat form is clumsier than `foldRight(New(...))`, and a builder helper is needed for it.
+
+Readability is the cost of writing against the arrays directly: nested patterns become index arithmetic. Mini-phases are therefore written in Scala against extractors over node indices, and only the storage and the driver are Java:
+
+```scala
+final class CleanUpMini(o: Out) extends MiniPhase(o) { import o._
+  def leaveApply(tree: Node): Unit = tree match {
+    case Apply(Select(qual, nme.Nil), Args()) if qual.symbol == ScalaPackageObject =>
+      replace(tree)(Ident(NilModule))
+
+    case Apply(TypeApply(sync, _), args) if sync.symbol == Object_synchronized =>
+      replace(tree)(Apply(sync, args))
+
+    case _ =>
+  }
+}
+```
+
+`Node` is a value class over the row index, and each extractor is name-based (`isEmpty`, `get`, `_1`, `_2`) and returns a value class, so a pattern compiles to the same tag and offset reads as the hand-written version and allocates nothing. `args` is a range of rows, packed in a `Long`. On the right-hand side, `Apply(sync, args)` describes rows to write: the parent first, then the named subtrees moved into place.
+
+Two rules follow from indices standing in for objects. A bound name is a position in the buffer, so it is valid until the first edit: a case matches, then makes one `replace`. And the extractors belong to a buffer (`import o._`), which is how a one-field value class reaches the arrays.
+
+A macro that compiles a block of cases into one decision tree over tags is the fallback if the extractor chains do not inline to tight code; it is not the starting point, because the compiler cannot use a macro defined in its own module without another bootstrap stage. The cleanup step checks the generated bytecode and the JIT's output for allocation and for residual calls.
+
+## What is measured
+
+- Per pass, on a replayable dump of Pekko's exported classes under JMH: ns, instructions and L1D misses per node, against the same phases of the baseline measured with `-Yprofile-enabled`.
+- Whole compile on m4, paired against the tip, with export and import included and reported separately.
+- Scaling over a threads axis once the overlay is complete; output with N threads must equal output with one.
+- Coverage of Pekko by class and by node.
+
+## Risks
+
+- Conversion at both ends of a narrow window may cost more than the window saves. The replayable dump measures the passes without it; the whole-compile number says when the window is wide enough to pay for it.
+- The overlay may be large: code inside the window calls into scalac helpers (`TreeGen`, `Definitions`, `typer.typed`) that read and write the symbol table freely. Passes in the window assign types themselves, as one-pass erasure (upstream PR 11462) does, and do not call the typer.
+- Byte-identical output constrains member order, fresh-name numbering and symbol creation order. Fresh names need a per-class counter that reproduces scalac's sequence, or the oracle needs a normaliser; the first is preferred.
+- Symbols and types remain scattered objects, and the young-generation result suggests their locality matters as much as the trees'. If the passes' misses move to symbol and type loads, a flat symbol table becomes part of this rung rather than the next.
+
+## Prior art
+
+- Scala 3's MegaPhase: Petrashko, Lhoták and Odersky, "Miniphases: compilation using modular and efficient tree transformations" (PLDI 2017).
+- TASTy: flat pre-order trees addressed by offset, with subtree lengths and a shared name table.
+- Zig and Carbon: syntax and semantic IR as struct-of-arrays with integer references.
+- On the fork: unit-major order (PR 242), one-pass erasure without a typer (upstream PR 11462), the `claude/eraser-fusion` and `faster/erasure-fuse-mixin` branches, and the tree-layout model.
+
+## Plan
+
+Each step ends byte-identical on Pekko and committed.
+
+- TODO Census of cross-class symbol reads and of symbol-table writes in lambdalift..delambdafy on Pekko.
+- TODO Flat storage, exporter and importer with an empty window after cleanup: round trip only. Measures conversion cost and coverage.
+- TODO Window = cleanup, as fused mini-phases through the scratch buffer. First per-node numbers on a real phase.
+- TODO Replayable dump and the JMH harness in perflab.
+- TODO Window widens to delambdafy, then mixin, flatten, constructors, lambdalift, with the overlay growing as each phase's writes move into it.
+- TODO Fuse across the widened window; report scans per method.
+- TODO Classes in parallel; threads axis.
+
+Future work, outside this rung: bytecode emission straight from chunks; the window moved back through erasure to pickler; a flat symbol and type table; the front-end census (how many method bodies can be typed against frozen signatures).

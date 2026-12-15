@@ -19,7 +19,7 @@ import scala.collection.mutable, mutable.{Buffer, ListBuffer}
 import scala.tools.nsc.Reporting.WarningCategory
 import scala.util.chaining._
 
-abstract class CleanUp extends Statics with Transform with ast.TreeDSL {
+abstract class CleanUp extends Statics with Transform with ast.TreeDSL with FlatCleanUp {
   import global._
   import definitions._
   import CODE._
@@ -28,11 +28,14 @@ abstract class CleanUp extends Statics with Transform with ast.TreeDSL {
   val phaseName: String = "cleanup"
 
   /* used in GenBCode: collects ClassDef symbols owning a main(Array[String]) method */
-  private val entryPoints = perRunCaches.newSet[Symbol]() // : List[Symbol] = Nil
+  private[transform] val entryPoints = perRunCaches.newSet[Symbol]() // : List[Symbol] = Nil
   def getEntryPoints: List[String] = entryPoints.toList.map(_.fullName('.')).sorted
 
   protected def newTransformer(unit: CompilationUnit): AstTransformer =
     new CleanUpTransformer(unit)
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase =
+    if (settings.YflatCleanup.value) new FlatPhase(prev) else super.newPhase(prev)
 
   class CleanUpTransformer(unit: CompilationUnit) extends StaticsTransformer {
     private val newStaticMembers      = Buffer.empty[Tree]
