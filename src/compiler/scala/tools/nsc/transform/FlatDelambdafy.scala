@@ -164,47 +164,61 @@ trait FlatDelambdafy { self: Delambdafy =>
     private[this] val mini = new DelambdafyMini(this)
     private[this] val driver = new Driver(mini)
 
-    /** Whether each member method that is a lambda body or lifted was static at the phase's start. */
+    /**
+     * Under the check, whether each member method that is a lambda body or lifted was static at the phase's start, as
+     * the tree phase has run by the time the flat pass reads the flags. Without it, the flags read are those at the
+     * start: each is read before the pass writes it.
+     */
     private[this] val wasStaticAtStart = mutable.HashMap.empty[Symbol, Boolean]
-    private def wasStatic(d: Symbol): Boolean = wasStaticAtStart.getOrElse(d, d.hasFlag(STATIC))
+    private def wasStatic(d: Symbol): Boolean = if (check) wasStaticAtStart.getOrElse(d, d.hasFlag(STATIC)) else d.hasFlag(STATIC)
 
     // ---- Pre-scan: which methods refer to `this`, and the rows each member rewrites ----
 
     /**
      * The rows of each member's rewrites (a `FUNCTION`, or an `APPLY` whose outer argument is elided), in class,
-     * member and row order. Member `k` of table `m` has `sites(siteIndex(m)(k))` until `sites(siteIndex(m)(k + 1))`.
+     * member and row order. Member `k` of a class has `sites(siteIndex(k))` until `sites(siteIndex(k + 1))`.
      */
     private[this] var sites = new Array[Int](256)
     private[this] var nSites = 0
-    private[this] val siteIndex = new java.util.IdentityHashMap[Members, Array[Int]]
+    /** Per class, in `classRows` order: the index of each member's sites, and its kind. */
+    private[this] val siteIndexes = mutable.ArrayBuffer.empty[Array[Int]]
+    private[this] val memberKinds = mutable.ArrayBuffer.empty[Array[Byte]]
+    private[this] var visited = 0
 
     /**
      * One scan of every member, before any class is transformed: the snapshot of `STATIC` flags, the facts of
      * `ThisReferringMethodsTraverser` (from lambda bodies and lifted methods only, the members where it notes any) and
      * the rewrite sites. Only rows of the tags these need are visited.
      */
-    def prescan(classRows: mutable.ArrayBuffer[(Members, Int)]): Unit = classRows.foreach { case (pkg, k) =>
-      val m = Members.of(pkg.buf(k), pkg.start(k))
-      val idx = new Array[Int](m.count + 1)
-      var j = 0
-      while (j < m.count) {
-        idx(j) = nSites
-        val mb = m.buf(j); val s = m.start(j)
-        var cur: Symbol = null
-        if (mb.tag(s) == DEFDEF) {
-          val d = sym(mb, s)
-          val targetOrLifted = d.isDelambdafyTarget || d.isLiftedMethod
-          if (targetOrLifted) wasStaticAtStart(d) = d.hasFlag(STATIC)
-          if (d.hasFlag(SYNCHRONIZED)) refs += d
-          else if (targetOrLifted) cur = d
+    def prescan(classRows: mutable.ArrayBuffer[(Members, Int)]): Unit = {
+      visited = 0
+      classRows.foreach { case (pkg, k) =>
+        val m = Members.of(pkg.buf(k), pkg.start(k))
+        val n = m.count
+        val idx = new Array[Int](n + 1)
+        val kinds = new Array[Byte](n)
+        var j = 0
+        while (j < n) {
+          idx(j) = nSites
+          val mb = m.buf(j); val s = m.start(j)
+          var cur: Symbol = null
+          if (mb.tag(s) == DEFDEF) {
+            val d = sym(mb, s)
+            val kind = if (d.isDelambdafyTarget) TargetKind else if (d.isLiftedMethod) LiftedKind else 0
+            kinds(j) = kind.toByte
+            if (kind != 0 && check) wasStaticAtStart(d) = d.hasFlag(STATIC)
+            if (d.hasFlag(SYNCHRONIZED)) refs += d
+            else if (kind != 0) cur = d
+          }
+          scanMember(mb, s, cur)
+          if (idx(j) != nSites) membersWithSites += 1
+          j += 1
         }
-        scanMember(mb, s, cur)
-        members += 1
-        if (idx(j) != nSites) membersWithSites += 1
-        j += 1
+        idx(n) = nSites
+        siteIndexes += idx; memberKinds += kinds
+        members += n
       }
-      idx(m.count) = nSites
-      siteIndex.put(m, idx)
+      visitedRows += visited
     }
 
     private[this] final val SitesMask = 1 << FUNCTION | 1 << APPLY | 1 << DEFDEF
@@ -224,7 +238,7 @@ trait FlatDelambdafy { self: Delambdafy =>
           val i = base + java.lang.Long.numberOfTrailingZeros(bits)
           bits &= bits - 1
           if (i >= skipTo) {
-            visitedRows += 1
+            visited += 1
             (tag(i): @switch) match {
               case FUNCTION =>
                 // Not drilled into: its body is a call of the lambda body, and the tree phase replaces it whole.
@@ -294,7 +308,7 @@ trait FlatDelambdafy { self: Delambdafy =>
 
     /** scala/bug#9390: a lifted method that does not refer to `this` is static. Idempotent, as a redone member enters its definitions twice. */
     def lifted(d: Symbol): Unit =
-      if (d.isLiftedMethod && !d.isDelambdafyTarget && !wasStatic(d) && !refsThis(d)) {
+      if (!wasStatic(d) && d.isLiftedMethod && !d.isDelambdafyTarget && !refsThis(d)) {
         if (!check) { d.setFlag(STATIC); d.removeAttachment[mixer.NeedStaticImpl.type] }
         if (liftedMade.add(d)) liftedStatic += 1
       }
@@ -344,29 +358,37 @@ trait FlatDelambdafy { self: Delambdafy =>
 
     // ---- Per class ----
 
+    private[this] var classIndex = 0
+
+    /** Class `classRows(classIndex)`, at row `s` of `b`; called in `classRows` order. */
     def cls(b: FlatBuf, s: Int): Unit = {
       val clazz = sym(b, s)
       val m = Members.of(b, s)
-      // The template's lambda bodies become static before any member is transformed.
+      val idx = siteIndexes(classIndex); val kinds = memberKinds(classIndex)
+      classIndex += 1
+      val count = idx.length - 1
+      // The template's lambda bodies become static before any member is transformed. A lambda body that gets a
+      // `$this` parameter is redone by the mini-phase's hooks, as every row of it may change.
+      var redo: Array[Boolean] = null
       var k = 0
-      while (k < m.count) {
-        val mb = m.buf(k); val ms = m.start(k)
-        if (mb.tag(ms) == DEFDEF) {
-          val d = sym(mb, ms)
-          if (d.isDelambdafyTarget) { if (!wasStatic(d) && refsThis(d)) staticize(d) else makeStatic(d) }
+      while (k < count) {
+        if (kinds(k) == TargetKind) {
+          val d = sym(m.buf(k), m.start(k))
+          if (!wasStatic(d) && refsThis(d)) {
+            staticize(d)
+            if (redo eq null) redo = new Array[Boolean](count)
+            redo(k) = true
+          } else makeStatic(d)
         }
         k += 1
       }
       mini.startClass(clazz, sym(b, s + 1))
       localDummy = sym(b, s + 1)
-      val idx = siteIndex.get(m)
-      val count = m.count
       k = 0
       while (k < count) {
         val mb = m.buf(k); val ms = m.start(k)
-        val d = if (mb.tag(ms) == DEFDEF) sym(mb, ms) else null
-        if (d ne null) lifted(d)
-        if ((d ne null) && staticized.containsKey(d)) redoWithHooks(m, k, mb, ms)
+        if (kinds(k) == LiftedKind) lifted(sym(mb, ms))
+        if ((redo ne null) && redo(k)) redoWithHooks(m, k, mb, ms)
         else if (idx(k) < idx(k + 1)) copyMember(m, k, mb, ms, idx(k), idx(k + 1))
         k += 1
       }
@@ -555,6 +577,10 @@ trait FlatDelambdafy { self: Delambdafy =>
       }
     }
   }
+
+  /** Kinds of member, from the pre-scan: a lambda body, or a lifted method that is not one. */
+  private final val TargetKind = 1
+  private final val LiftedKind = 2
 
   private def lastChild(b: FlatBuf, i: Int): Int = { val e = i + b.size(i); var c = i + 1; var l = c; while (c < e) { l = c; c += b.size(c) }; l }
   /** The body of the FUNCTION at row `i`: its last child. */
