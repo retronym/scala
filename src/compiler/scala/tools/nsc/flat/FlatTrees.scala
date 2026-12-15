@@ -29,6 +29,12 @@ final class TransientPos(val pos: AnyRef)
 /** The `orig` of a row built in place of `tree`: the new tree takes `tree`'s attributes, as a tree copier's would. */
 final class AttrsOf(val tree: AnyRef)
 
+/**
+ * The `orig` of a row built in place of a tree scalac would build and position with `atPos(pos)`: the new tree also
+ * carries `attachment`, such as the lambda factory attachment the back end reads.
+ */
+final class PosAttachment(val pos: AnyRef, val attachment: AnyRef)
+
 /** Conversion between scalac's trees and a [[FlatBuf]], for a window of flat phases between two tree phases. */
 abstract class FlatTrees {
   val global: Global
@@ -293,7 +299,13 @@ abstract class FlatTrees {
     }
     if (b.sym(i) != null && t.hasSymbolField) t.setSymbol(b.sym(i).asInstanceOf[Symbol])
     if (b.tpe(i) != null) t.setType(b.tpe(i).asInstanceOf[Type])
-    o match { case pos: Position => atPos(pos)(t) case _ => t }
+    o match {
+      case pos: Position => atPos(pos)(t)
+      case a: PosAttachment =>
+        atPos(a.pos.asInstanceOf[Position])(t)
+        t.updateAttachment(a.attachment)(scala.reflect.ClassTag(a.attachment.getClass))
+      case _ => t
+    }
   }
 
   private[this] val transient = new ListBuffer[Tree]

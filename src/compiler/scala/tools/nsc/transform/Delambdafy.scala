@@ -73,7 +73,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
     private[this] lazy val methodReferencesThis: collection.Set[Symbol] =
       (new ThisReferringMethodsTraverser).methodReferencesThisIn(unit.body)
 
-    private def mkLambdaMetaFactoryCall(fun: Function, target: Symbol, functionalInterface: Symbol, samUserDefined: Symbol, userSamCls: Symbol, isSpecialized: Boolean, freeVars: collection.Set[Symbol]): Tree = {
+    private[transform] def mkLambdaMetaFactoryCall(fun: Function, target: Symbol, functionalInterface: Symbol, samUserDefined: Symbol, userSamCls: Symbol, isSpecialized: Boolean, freeVars: collection.Set[Symbol]): Tree = {
       /* user-defined SAM types should have gotten a class symbol made for them in `typer` */
       assert(isFunctionType(fun.tpe) || (samUserDefined.exists && userSamCls.isClass), s"$fun / ${fun.symbol} / ${fun.tpe}")
 
@@ -104,11 +104,7 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
       // We then apply this symbol to the captures.
       val apply = typedPos(pos)(Apply(Ident(msym), allCapturedArgRefs))
 
-      // TODO: this is a bit gross
-      val sam = samUserDefined orElse {
-        if (isSpecialized) functionalInterface.info.decls.find(_.isDeferred).get
-        else functionalInterface.info.member(nme.apply)
-      }
+      val sam = samUserDefined orElse builtinSam(functionalInterface, isSpecialized)
 
       // no need for adaptation when the implemented sam is of a specialized built-in function type
       val lambdaTarget = if (isSpecialized) target else createBoxingBridgeMethodIfNeeded(fun, target, functionalInterface, sam)
@@ -246,6 +242,15 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
 
     /** The lambda factory call for `originalFunction`, whose body calls `target` and whose free variables are `freeVars`. */
     private[transform] def transformFunction(originalFunction: Function, target: Symbol, freeVars: collection.Set[Symbol]): Tree = {
+      val (functionalInterface, isSpecialized, sam, synthCls) = lambdaInterface(originalFunction, target)
+      mkLambdaMetaFactoryCall(originalFunction, target, functionalInterface, sam, synthCls, isSpecialized, freeVars)
+    }
+
+    /**
+     * The functional interface the lambda factory call for `originalFunction` implements, whether it is a specialized
+     * one, and the user-defined SAM and its class or `NoSymbol`. Makes `target` non-private.
+     */
+    private[transform] def lambdaInterface(originalFunction: Function, target: Symbol): (Symbol, Boolean, Symbol, Symbol) = {
       assert(target.hasFlag(Flags.STATIC), "static")
       target.setFlag(notPRIVATE)
 
@@ -270,11 +275,10 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
           (functionalInterface, isSpecialized)
         }
 
-      val (sam, synthCls) = originalFunction.attachments.get[SAMFunction] match {
-        case Some(SAMFunction(_, sam, synthCls)) => (sam,      synthCls)
-        case None                                => (NoSymbol, NoSymbol)
+      originalFunction.attachments.get[SAMFunction] match {
+        case Some(SAMFunction(_, sam, synthCls)) => (functionalInterface, isSpecialized, sam,      synthCls)
+        case None                                => (functionalInterface, isSpecialized, NoSymbol, NoSymbol)
       }
-      mkLambdaMetaFactoryCall(originalFunction, target, functionalInterface, sam, synthCls, isSpecialized, freeVars)
     }
 
     // here's the main entry point of the transform
@@ -313,6 +317,19 @@ abstract class Delambdafy extends Transform with TypingTransformers with ast.Tre
       case _ => super.transform(tree)
     }
   } // DelambdafyTransformer
+
+  /** The abstract method of a built-in or specialized function interface. */
+  private[transform] def builtinSam(functionalInterface: Symbol, isSpecialized: Boolean): Symbol =
+    if (isSpecialized) functionalInterface.info.decls.find(_.isDeferred).get
+    else functionalInterface.info.member(nme.apply)
+
+  /** Whether `target` needs a boxing bridge to implement `sam` through `LambdaMetaFactory`. */
+  private[transform] def needsBoxingBridge(target: Symbol, sam: Symbol): Boolean = {
+    val (paramTpsOk, resTpOk) = erasure.lmfAdaptationOk(
+      exitingErasure(target.info.paramTypes), exitingErasure(target.info.resultType),
+      exitingErasure(sam.info.paramTypes), exitingErasure(sam.info.resultType))
+    !(paramTpsOk && resTpOk)
+  }
 
   private[transform] def shouldElideOuterArg(fun: Symbol, outerArg: Tree): Boolean =
     fun.isConstructor && treeInfo.isQualifierSafeToElide(outerArg) && fun.hasAttachment[OuterArgCanBeElided.type]

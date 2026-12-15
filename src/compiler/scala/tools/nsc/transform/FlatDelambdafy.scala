@@ -15,7 +15,7 @@ package transform
 
 import scala.annotation.switch
 import scala.collection.mutable
-import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, Unsupported}
+import scala.tools.nsc.flat.{AttrsOf, Driver, FlatBuf, FlatTrees, Members, MiniPhase, PosAttachment, Unsupported}
 import scala.tools.nsc.flat.Tags._
 import symtab.Flags._
 
@@ -32,8 +32,25 @@ trait FlatDelambdafy { self: Delambdafy =>
     val global: self.global.type = self.global
     /** As the tree phase, which rebuilds every template with `Template(parents, self, body)`: no symbol, type or position. */
     override def importTree(b: FlatBuf, i: Int): Tree =
-      if (b.tag(i) == TEMPLATE) { val t = super.importTree(b, i).asInstanceOf[Template]; Template(t.parents, t.self, t.body) }
+      if (b.tag(i) == TEMPLATE) {
+        val t = if (unchanged(b, i)) b.orig(i).asInstanceOf[Template] else super.importTree(b, i).asInstanceOf[Template]
+        Template(t.parents, t.self, t.body)
+      }
       else super.importTree(b, i)
+
+    /** Whether the template at row `i` is the tree it was exported from: its table and its header rows unchanged. */
+    private def unchanged(b: FlatBuf, i: Int): Boolean = b.aux(i) match {
+      case m: Members if !m.changed && b.orig(i).isInstanceOf[Template] && (b.flags(i) & FlatBuf.DIRTY) == 0 =>
+        var c = i + 1; var k = b.n1(i)
+        while (k >= 0) {
+          if ((b.flags(c) & FlatBuf.DIRTY) != 0 || !b.orig(c).isInstanceOf[Tree]) return false
+          c += b.size(c); k -= 1
+        }
+        var j = 0
+        while (j < m.count) { if (Driver.isStructural(m.buf(j), m.start(j))) return false; j += 1 }
+        true
+      case _ => false
+    }
   }
 
   private[this] val in = new FlatBuf(1 << 14)
@@ -46,13 +63,14 @@ trait FlatDelambdafy { self: Delambdafy =>
 
   private object dlStats {
     var flatUnits, fallbackUnits, classes, renamed, lambdas, bridges, targetsStatic, targetsSelf, liftedStatic, elided, retyped, copiedMembers, mismatches, writeMismatches = 0
-    var members, membersWithSites = 0
+    var members, membersWithSites, rowLambdas = 0
+    val lambdaReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     var flatRows, copiedRows, fallbackRows, visitedRows, blockRows, pathRows = 0L
     var exportNs, thisRefsNs, passNs, copyNs, lambdaNs, importNs, treeNs, fallbackNs, phaseNs = 0L
     val reasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
       flatUnits = 0; fallbackUnits = 0; classes = 0; renamed = 0; lambdas = 0; bridges = 0; targetsStatic = 0; targetsSelf = 0; liftedStatic = 0; elided = 0; retyped = 0; copiedMembers = 0; mismatches = 0; writeMismatches = 0
-      members = 0; membersWithSites = 0
+      members = 0; membersWithSites = 0; rowLambdas = 0; lambdaReasons.clear()
       flatRows = 0; copiedRows = 0; fallbackRows = 0; visitedRows = 0; blockRows = 0; pathRows = 0
       exportNs = 0; thisRefsNs = 0; passNs = 0; copyNs = 0; lambdaNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
       reasons.clear()
@@ -77,6 +95,7 @@ trait FlatDelambdafy { self: Delambdafy =>
         s"export ${ms(exportNs)}, pre-scan (this-reference analysis and sites) ${ms(thisRefsNs)}, flat pass ${ms(passNs)} (of which per class ${ms(passNs - copyNs)}, copying ${ms(copyNs)}, of which scalac building lambdas ${ms(lambdaNs)}), import ${ms(importNs)}, tree delambdafy of fallback units ${ms(fallbackNs)}" +
         (if (settings.YflatCheck.value) s"; tree delambdafy of the flat units ${ms(treeNs)}; $mismatches mismatches, $writeMismatches symbol writes that differ" else ""))
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => reporter.echo(s"  fallback: $n x $r") }
+      reporter.echo(s"flat delambdafy: $rowLambdas of $lambdas lambda factory calls written as rows" + lambdaReasons.toList.sortBy(-_._2).map { case (r, n) => s"; $n built by scalac: $r" }.mkString)
     }
   }
 
@@ -432,7 +451,7 @@ trait FlatDelambdafy { self: Delambdafy =>
       if (siteAt == siteEnd || sites(siteAt) >= end) { store.copy(b, c, end); blockRows += end - c }
       else if (sites(siteAt) == c) {
         siteAt += 1
-        if (b.tag(c) == FUNCTION) flatTrees.exportTree(buildLambda(b, c, owner), store)
+        if (b.tag(c) == FUNCTION) writeLambda(b, c, owner, store)
         else {
           // `new C(outer, ...)`  ~>  `new C(null, ...)`, the function and the other arguments as rewritten.
           store.reopen(b, c); pathRows += 1
@@ -476,7 +495,22 @@ trait FlatDelambdafy { self: Delambdafy =>
 
     // ---- Rewrites ----
 
-    /** `(args) => target(...)` at row `i` of `o`  ~>  the lambda factory call scalac builds, with free variables read from the rows. */
+    /** The rows of a lambda factory call written by `buildLambda`, rather than built as a tree by scalac. */
+    private[this] val lambdaBuf = new FlatBuf(64)
+    /** The abstract method of each built-in function interface. */
+    private[this] val sams = new java.util.IdentityHashMap[Symbol, Symbol]
+
+    /** Appends the lambda factory call for the `FUNCTION` at row `i` of `src` to `out`. */
+    private def writeLambda(src: FlatBuf, i: Int, owner: Symbol, out: FlatBuf): Unit = {
+      val t = buildLambda(src, i, owner)
+      if (t ne null) flatTrees.exportTree(t, out) else out.copy(lambdaBuf, 0, lambdaBuf.n)
+    }
+
+    /**
+     * `(args) => target(...)` at row `i` of `o`  ~>  the lambda factory call, with free variables read from the rows:
+     * written as rows in `lambdaBuf`, typed as scalac's `typedPos` types it, and null returned, when the lambda
+     * needs no boxing bridge and implements a built-in function interface; else the tree scalac builds.
+     */
     private def buildLambda(o: FlatBuf, i: Int, owner: Symbol): Tree = {
       val t0 = System.nanoTime
       val fun = o.orig(i).asInstanceOf[Function]
@@ -497,17 +531,63 @@ trait FlatDelambdafy { self: Delambdafy =>
         }
         r += 1
       }
-      val res = tr.atOwner(owner)(tr.transformFunction(fun, target, free))
+      val (functionalInterface, isSpecialized, samUserDefined, synthCls) = tr.lambdaInterface(fun, target)
+      val sam =
+        if (samUserDefined ne NoSymbol) NoSymbol
+        else {
+          var s = sams.get(functionalInterface)
+          if (s eq null) { s = builtinSam(functionalInterface, isSpecialized); sams.put(functionalInterface, s) }
+          s
+        }
+      val reason =
+        if (samUserDefined ne NoSymbol) "user-defined SAM type"
+        else if (!isSpecialized && needsBoxingBridge(target, sam)) "boxing bridge"
+        else if (free.exists(v => v.owner.isClass || v.owner.isStaticOwner)) "capture of a member"
+        else null
+      val res =
+        if (reason ne null) {
+          lambdaReasons(reason) += 1
+          tr.atOwner(owner)(tr.mkLambdaMetaFactoryCall(fun, target, functionalInterface, samUserDefined, synthCls, isSpecialized, free))
+        } else {
+          stampLambda(fun, target, functionalInterface, sam, free, owner)
+          rowLambdas += 1
+          null
+        }
       lambdas += 1
       lambdaNs += System.nanoTime - t0
       res
+    }
+
+    /** `mkLambdaMetaFactoryCall` for a built-in function interface and no boxing bridge, written to `lambdaBuf`. */
+    private def stampLambda(fun: Function, target: Symbol, functionalInterface: Symbol, sam: Symbol, free: collection.Set[Symbol], owner: Symbol): Unit = {
+      val pos = fun.pos
+      def isSelfParam(p: Symbol) = p.isSynthetic && p.name == nme.SELF
+      val hasSelfParam = isSelfParam(target.firstParam)
+      val captures = if (hasSelfParam) free.toList else free.iterator.filterNot(isSelfParam).toList
+      var enclMethod = owner
+      while (!(enclMethod.isMethod || enclMethod == NoSymbol)) enclMethod = enclMethod.owner
+      val thisClass = if (hasSelfParam && !enclMethod.hasFlag(STATIC)) fun.symbol.enclClass else null
+      val captureTypes = captures.map(_.tpeHK)
+      val meth = owner.newMethod(nme.ANON_FUN_NAME, pos, ARTIFACT)
+      val capturedParams = meth.newSyntheticValueParams(if (thisClass ne null) thisClass.thisType :: captureTypes else captureTypes)
+      meth.setInfo(MethodType(capturedParams, fun.tpe))
+      val lmf = LambdaMetaFactoryCapable(target, fun.vparams.length, functionalInterface, sam, Nil, isSerializable = true)
+      val o = lambdaBuf
+      o.reset()
+      // The call and its function are positioned as `atPos` positions them; the captures have the position already.
+      val app = o.leaf(APPLY, meth, fun.tpe, null, new PosAttachment(pos, lmf))
+      o.leaf(IDENT, meth, meth.info, nme.ANON_FUN_NAME, null)
+      if (thisClass ne null) o.leaf(THIS, thisClass, thisClass.thisType, null, pos)
+      var cs = captures
+      while (!cs.isEmpty) { val v = cs.head; o.leaf(IDENT, v, v.tpeHK, v.name, pos); cs = cs.tail }
+      o.size(app) = o.n - app
     }
 
     /** The mini-phase's rewrite of the `FUNCTION` at row `i` of the output, the last subtree there. */
     def lambda(o: FlatBuf, i: Int, owner: Symbol): Unit = {
       val res = buildLambda(o, i, owner)
       o.detach(i)
-      flatTrees.exportTree(res, o)
+      if (res ne null) flatTrees.exportTree(res, o) else o.copy(lambdaBuf, 0, lambdaBuf.n)
     }
 
     /** The lambda body at row `i` made static: `$this` first among its parameters. */
