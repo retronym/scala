@@ -531,8 +531,14 @@ trait FlatUnCurry { self: UnCurry =>
       ownN = n0
     }
     def restoreAll(): Unit = { restoreFrom(0); restoreSyms(0); restoreOwners(0) }
-    /** Under the check: the owners as they were before lambda lifting on rows, and as it left them. */
-    def ownersBefore(): Unit = { var k = ownN - 1; while (k >= 0) { ownS(k).owner = ownO(k); k -= 1 } }
+    /**
+     * Under the check: the owners as they were before lambda lifting on rows, and as the flat uncurry left them, which
+     * for a definition in a subtree the transformer redid inside a lifted lambda is a symbol the transformer made.
+     */
+    def ownersBefore(): Unit = {
+      var k = 0; while (k < ownN) { ownNew(k) = ownS(k).owner; k += 1 }
+      k = ownN - 1; while (k >= 0) { ownS(k).owner = ownO(k); k -= 1 }
+    }
     def ownersAfter(): Unit = { var k = 0; while (k < ownN) { ownS(k).owner = ownNew(k); k += 1 } }
     private[this] val keepOwners = window.checkOn
     private def retype(t: Tree): Unit = {
@@ -564,10 +570,11 @@ trait FlatUnCurry { self: UnCurry =>
      * Whether `t`, which needs the tree transformer for `why`, is left to it alone: else the member is redone. A subtree
      * that holds a `return` is not, as a non-local return changes the method it returns from.
      */
-    private def subtree(t: Tree, why: String, isFun: Boolean): Boolean =
-      if (census || !inMember || inCtor || isFun || hasReturn(t)) { redo(why); false }
-      else if (nFrames > 0) throw new LambdaFallback(why + " inside")
+    private def subtree(t0: Tree, why: String, isFun: Boolean): Boolean =
+      if (census || !inMember || inCtor || isFun || hasReturn(t0)) { redo(why); false }
       else {
+        // Inside a lambda being lifted, the transformer gets a copy with the lifting's replacements made.
+        val t = if (nFrames > 0) liftedCopy(t0) else t0
         if (nSub == subRow.length) {
           val c = nSub * 2
           subRow = java.util.Arrays.copyOf(subRow, c); subTree = java.util.Arrays.copyOf(subTree, c)
@@ -787,10 +794,10 @@ trait FlatUnCurry { self: UnCurry =>
             val di = b.leaf(DEFDEF, dd.symbol, dd.tpe, dd.name, dd)
             window.trees.exportTree(dd.tpt, b)
             dd.vparamss.head.foreach(p => window.trees.exportTree(p, b))
-            // The typer adapts the lifted method's body to its result type, which skolemizes an existential type.
+            // The typer adapts the lifted method's body to its result type, as it did the stand-in: it skolemizes an
+            // existential type, for one. The tree phase adapts the body with the parameters replaced.
             if (stub.tpe ne f.body.tpe) {
-              if (!f.body.tpe.isInstanceOf[ExistentialType] || (f.body.tpe.substSym(f.vparams.map(_.symbol), dd.vparamss.head.map(_.symbol)) ne f.body.tpe))
-                fallbackLambda("body type adapted")
+              if (f.body.tpe.substSym(f.vparams.map(_.symbol), dd.vparamss.head.map(_.symbol)) ne f.body.tpe) fallbackLambda("body type adapted")
               setType(f.body, stub.tpe)
             }
             val bodyRow = b.n
@@ -809,7 +816,6 @@ trait FlatUnCurry { self: UnCurry =>
         }
       } catch {
         case e: LambdaFallback =>
-          if (fr0 > 0) throw e
           b.abandon(n0); restoreFrom(l0); restoreSyms(s0); restoreOwners(o0)
           var k = nSub - 1; while (k >= k0) { subTree(k) = null; subOwner(k) = null; k -= 1 }; nSub = k0
           while (nFrames > fr0) popFrame()
@@ -841,6 +847,17 @@ trait FlatUnCurry { self: UnCurry =>
       if (frMoved(k) ne null) new InvalidateTypeCaches(frMoved(k)).invalidate(frTypes(k))
       frFrom(k) = null; frTo(k) = null; frOld(k) = null; frNew(k) = null; frModules(k) = null; frSubst(k) = null; frMoved(k) = null; frTypes(k) = null
       nFrames = k
+    }
+
+    /** A copy of `t`, a subtree of a lambda body being lifted, with the lifting frames' replacements made. */
+    private def liftedCopy(t: Tree): Tree = {
+      object replace extends Transformer {
+        override def transform(x: Tree): Tree = {
+          val y = inLifted(x)
+          if ((y ne x) && x.isInstanceOf[This]) y else super.transform(y)
+        }
+      }
+      replace.transform(duplicateAndKeepPositions(t))
     }
 
     /** The trees under `t`, not written, with the lifting frames' replacements made, as for a lambda's parameters. */

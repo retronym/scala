@@ -184,4 +184,25 @@ class FlatUnCurryTest {
       |}
       |trait T { def ts = List(1).map(_ + 1) }
       |""".stripMargin)
+
+  /** Lambdas lifted on rows holding what scalac's transformer still rewrites: by-name and varargs arguments, by-name references, a lifted try, and lambdas it expands or unwraps. */
+  @Test def lambdaPlaceholdersInside(): Unit = same(
+    """object O {
+      |  def lzy(x: => Int) = x
+      |  def all(xs: Int*) = xs.sum
+      |  def byName(xs: List[Int]) = xs.map { x => val y = x + 1; lzy { val z = y + x; z + this.hashCode } }
+      |  def varargs(xs: List[Int]) = xs.map(x => all(x, x + 1, O.hashCode))
+      |  def nestedByName(xs: List[Int]) = xs.map(x => lzy(xs.map(y => lzy(x + y)).sum))
+      |  def ref(t: => Int) = List(1).map(x => () => t).map(f => lzy(f()))
+      |  def tries(xs: List[String]) = xs.map(s => s.length + (try s.toInt catch { case _: NumberFormatException => 0 }))
+      |  def sam(xs: List[Int]) = xs.map { x => val r: Runnable = () => println(x); r }
+      |  def seq(xs: List[Int]) = xs.map(x => all(xs.map(_ + x): _*))
+      |}
+      |class C(k: Int) {
+      |  def lzy(x: => Int) = x
+      |  def inner(xs: List[Int]) = xs.map { x => object L { def v = lzy(x + k) }; class K { def w = lzy(x) }; L.v + new K().w }
+      |  def defs(xs: List[Int]) = xs.map { x => def d(i: Int) = i + x; lzy(d(k)) }
+      |  def eta(t: => String) = List(1).map(_ => t)
+      |}
+      |""".stripMargin)
 }
