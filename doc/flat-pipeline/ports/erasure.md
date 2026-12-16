@@ -1,6 +1,6 @@
 # Erasure over flat rows
 
-Status: a measurement and a reading of `transform/Erasure.scala`, no code. The question is whether erasure could run on the flat form, so that the phases before it (uncurry to explicitouter) and the six-phase window after it (lambdalift to delambdafy) become one window, and what that would save.
+Status: measured, and not worth porting at this rung. The question is whether erasure could run on the flat form, so that the window before it (`-Yflat-window-pre`, uncurry to explicitouter) and the window after it (`-Yflat-window7`, posterasure to delambdafy) become one, and what that would save. A census of the rows erasure would start from, and a row typer that types the members erasure only retypes, both under the system property `scalac.flat.erasure.census` (`transform/FlatErasure.scala`, off by default, measurement only), show that typing rows instead of trees saves little: for the members it can take, the row typer is within a few milliseconds of the tree erasure once each pays for the infos it forces, and a joined window would save 5 to 15 ms on Pekko against the 30 needed to justify it. Erasure stays on trees between the two windows.
 
 Erasure on this branch is the one-traversal erasure without a `Typer` (retronym/scala#256, #259, #268): `ErasureRetyper` is a `TypeAssigner` that pre-erases each tree as it enters it (`preEraseNode`), types it from the erased infos of its symbols and the types of its children, and adapts it to its expected type with `ErasureTypeAdapter` (box, unbox, cast). A `Typer` (`Eraser`) is only the fallback, and on Pekko and the standard library no tree reaches it. "The Eraser's typing" below is therefore the type assigner's typing.
 
@@ -10,7 +10,8 @@ Pekko (423 units) and the standard library sources, compiled by the quick compil
 
 - CPU profile: async-profiler (retronym's build), 200 µs, Java stacks, over compiles 7 to 16 of 16 in one JVM, each to `-Ystop-after:posterasure`; samples are attributed to erasure by the stack and split by the innermost erasure frame and by the innermost frame of the symbol, type, tree or collection code below it. An allocation profile of compiles 5 to 9 is split the same way.
 - Per-phase wall time and allocation from `-Yprofile-enabled`, medians of compiles 5 to 16: erasure 327 ms and 89 MB, posterasure 82 ms and 7 MB, explicitouter 113 ms and 32 MB, uncurry 203 ms, refchecks 283 ms. Erasure is 1.6 times uncurry here and 1.3 times on m4 (187 against 142 ms); the m4 figures below scale the laptop shares to m4's 187 ms.
-- Counters from a scratch patch (not committed): every original tree the retyper types, with its pre-erasure type, what `preErase` turned it into, its type before adaptation and the tree after it; every box, unbox and cast by the site that asked for it; bridges, double-definition checks, fallbacks; info transforms by the phase in which they run.
+- The census (`scalac.flat.erasure.census=full`): each unit exported at erasure's start as the joined window would hold it, the tree erasure run beside it with an observer, every row classified by what erasure did to its tree, and the row typer run over every member and compared with the tree erasure row by row. With `=time` only the time of each member's typing and of the row typer is recorded; with `-Dscalac.flat.erasure.rowsafter=true` the row typer runs after the tree erasure instead of before it.
+- Counters from an earlier scratch patch (not committed): every original tree the retyper types, with its pre-erasure type, what `preErase` turned it into, its type before adaptation and the tree after it; every box, unbox and cast by the site that asked for it; bridges, double-definition checks, fallbacks; info transforms by the phase in which they run.
 
 `-Ystop-after:explicitouter` and `-Ystop-after:erasure` fail on this branch with a null phase: uncurry's `lmfOverridesOk` and erasure's double-definition check travel to a phase the truncated run does not have. The measurements stop after posterasure instead.
 
@@ -138,21 +139,48 @@ A flat erasure changes where trees are built and walked, not the erasure rules:
 
 - Class level: per class, from its member table, scalac's double-definition check and `GenerateBridges` on symbols, unchanged; bridge definitions built by `makeBridgeDefDef`, typed by the type assigner as today, exported into the chunk store and appended to the table.
 - Pre-erasure as hooks: the reshapes are few and local (a type application dropped, `asInstanceOf` to `Typed`, extension calls, array accesses, `InjectDerivedValue`); `TypeTree` rows get their erased type through an identity cache; the cases that build trees through a `Typer` (generic array operations, intercepted methods) build them with scalac's code and export them as rows.
-- Typing: the type assigner's rules (`typedCore` and erasure's overrides) over rows, reading the symbol column and the children's type column, writing the type column in place. For 78% of members on Pekko only the type column changes.
+- Typing: the type assigner's rules (`typedCore` and erasure's overrides) over rows, reading the symbol column and the children's type column, writing the type column in place. For 83% of members on Pekko only the type column changes, but they hold only 45% of the member rows (below).
 - Adaptation: at a row whose erased type does not conform to its expected type, scalac's adapter builds the wrapper around a placeholder for the child, and the wrapper's rows are written around the child's rows. This needs a kernel operation that inserts parent rows around a subtree.
 - Posterasure folded in: `elimErasedValueType` on the distinct types of the type column, and its three rewrites applied at the box, unbox and cast rows the erasure inserted, rather than in a walk of every node.
 - Oracle: `-Yflat-check` runs the tree erasure on the window's tree at erasure's start and compares node by node (class, symbol, type, position, name, constant), and compares erasure's symbol writes: unlinked overridden members, bridges entered, `deconst` infos of constant vals, label symbols' infos changed by cast pushing, renamed members that clash with a bridge, and `requiredDirectInterfaces`. A looser first oracle compares after posterasure with casts stripped, plus identical classfiles.
 
+## Rows at erasure's start
+
+Pekko, one compile, `-no-specialization -Yflat-window-pre`: 854,742 rows, 32,500 members holding 832,056 of them.
+
+| Members | Count | Rows |
+|---|---|---|
+| No row changes | 9,365 | 49,713 |
+| Only types change, perhaps with a mechanical rewrite | 17,726 | 325,593 |
+| An adaptation or a reshape | 5,409 | 456,750 |
+
+The mechanical rewrites (in 4,984 of the type-only members) need no new rows: a type application dropped (13,454), a method's type parameters dropped (2,737), a class literal's constant erased (787), a selection redirected to another symbol (3,039). Adaptations: casts 4,124 (2,823 from `Object`), boxes of `Unit` 1,747 and of primitives 857, unboxes to `Unit` 732 and to primitives 192, value-class boxes 151; on qualifiers, 414 value-class boxes and 917 casts. Reshapes: applications rewritten 1,636 and turned into `Typed` 1,787 (`asInstanceOf` on a conforming type), match selectors typed 939, value-class constructions 59. The rows under an adapted or reshaped tree are 18% of member rows, so redoing only those subtrees would leave most rows of the big members on rows. Bridges: 1,570 in 944 of the 4,220 classes checked. The erasure of type-tree types hits a per-run identity cache 78% of the time.
+
+Erasure's slot, steady state (compiles 5 to 8, laptop, indicative): about 256 ms, of which typing members 175 to 182, the double-definition check 39 to 47 and bridges 28 to 29; exporting the unit at erasure's start would take 14 to 17 ms.
+
+## Typing rows
+
+The row typer (`RowTyper` in `FlatErasure.scala`) types a member's rows by `ErasureRetyper`'s rules: references from their symbols' erased infos as seen from the erased qualifier, applications from their function's erased method type, blocks, conditionals, labels, assignments, returns, `ValDef`s and `DefDef`s from their type trees and the result type erasure gives the method. It refuses a member, from tags and symbols alone, where `preErase` would rewrite something (primary constructors, casts and type tests, class literals, extension and array methods, members of `Any`, matches, lambdas, classes in the body), and while typing where an adaptation would be needed (a non-conforming argument or result, a boxed or cast qualifier).
+
+It takes 21,426 of the 32,500 members but only 185,157 rows (22% of member rows): mostly accessors and other small members. Every row it types gets the same type object as the tree erasure gives the tree, and it takes no member that the tree erasure adapts or reshapes. The members it refuses: primary constructors 2,482, casts and type tests 2,455, lambdas 1,235, matches 902, class literals 739, classes in members 544; after typing part of the member, boxed qualifiers 857, non-conforming arguments 746, `this` needing a cast 211, cast qualifiers 96.
+
+Time for the members it takes (laptop, load 25 to 36, compiles 6 to 8 of 8 in one JVM):
+
+| Order | Row typer | Tree erasure of the same members | Row typer on refused members, until it refuses |
+|---|---|---|---|
+| Row typer first | 25 to 48 ms | 22 to 32 ms | 10 to 16 ms |
+| Tree erasure first | 9 to 12 ms | 28 to 33 ms | 5 to 7 ms |
+
+Whichever runs first forces the erased infos of the symbols both read, and that is most of the cost. In the quietest compile of each run, with each paying for its own infos, the row typer takes 25 ms where the tree erasure takes 28; with the infos already forced, 9 against 22. The tree overhead on these members is at most 13 ms of the 28, about 70 ns a row, and the row typer spends 5 to 10 ms more on the members it then refuses. On the members erasure only retypes, typing is symbol and type work, not tree work.
+
 ## Estimate
 
-Time, on m4: about 110 to 120 ms of erasure's 187 ms is symbol and type work that stays. The flat parts would cost 20 to 30 ms (scan with hooks, type writes, copying changed members, wrapper rows). A flat erasure would take about 135 to 150 ms, saving 35 to 50 ms (20 to 27%) of its slot, under 1.5% of a Pekko compile. As a standalone flat phase it would pay its own export (11 to 22 ms for 1M rows) and import, which takes most of that saving away.
+A joined window in which the row typer's members stay on rows and every other member is erased by scalac's tree code and exported again: at most 3 to 13 ms saved in erasure's slot on the members taken, less the 5 to 10 ms spent on refusals; posterasure's export saved for the 22% of rows that stay (about 5 ms of 22); the pre-window's import saved (about 1 ms). About 5 to 15 ms on Pekko, under 1% of a compile and short of the 30 ms that would justify the port, the reworked posterasure entry and the window plumbing it needs.
 
-Joining the two windows through it would save beyond erasure's slot: one export and one import instead of two (about 15 to 25 ms), and most of posterasure (about 47 ms on m4 by the laptop's ratio to erasure), whose walk of every node to remove erased value types becomes a map over a few thousand distinct types and rewrites at the few hundred value-class rows; about 30 to 40 ms of it. That requires a window from uncurry to explicitouter, which does not exist yet and is not studied here (uncurry alone is 142 ms on m4).
+Bringing the adapted and reshaped members onto rows as well (adaptations as wrapper rows, the reshapes as hooks) would at best remove the same 70 ns a row of tree overhead from the other 650k member rows, about 45 ms, less 15 to 25 ms for copying the members with an adaptation and exporting the wrappers, plus the joined window's 15 to 20 ms: about 35 to 40 ms, for a port of all of erasure's adaptation and reshaping rules with an oracle on cast placement. That is the remaining upside, and it is an upper bound.
 
-Effort: the row typing rules (`typedCore` and erasure's overrides, about 25 tags), the pre-erasure hooks, adaptation with wrapper rows and a kernel insertion around a subtree, bridges as table insertions, the oracle with symbol writes. About as much as the lambdalift and delambdafy ports together, more if the oracle is node-by-node equality, since cast placement and label pushing must then follow scalac exactly.
+Effort for that full port: the row typing rules (`typedCore` and erasure's overrides, about 25 tags; the row typer covers the common ones), the pre-erasure hooks, adaptation with wrapper rows and a kernel insertion around a subtree, bridges as table insertions, the oracle with symbol writes, a posterasure that starts from a kept form rather than a fresh export, and an order in which every unit finishes explicitouter before any is erased (explicitouter's flag writes and name expansion feed the double-definition check and bridges) and every unit is erased before any reaches posterasure (bridges are entered into and overridden members unlinked from class scopes).
 
 ## Recommendation
 
-Leave erasure on trees for now and keep two windows. Port it only as part of a window that already reaches back to uncurry, and then in two steps: first the class-level parts as table operations and the type-only members (78% of members) typed in place by the type assigner's rules over rows, with members needing a reshape or an adaptation erased by scalac's tree code one member at a time; then pre-erasure hooks and wrapper rows, to bring the remaining members onto rows. Start with the looser oracle (trees equal after posterasure up to casts, identical classfiles) and tighten it later.
-
-Two costs found here do not depend on the flat form and are worth taking on trees first: the double-definition check and the bridges each build an overriding-pairs cursor per class over the same members (34% of the phase together, though most of it is info forcing that moves elsewhere), and `interceptedMethods` is a hash-set lookup on every argumentless call (about 3% of the phase).
+Keep erasure on trees between the two windows. The saving left is small, the work to get it is the largest of any port, and most of erasure's cost is symbol and type work that moves elsewhere rather than goes away. Two costs that do not depend on the flat form are worth taking on trees first: the double-definition check and the bridges each build an overriding-pairs cursor per class over the same members (about 28% of the slot together, though most of it is info forcing that moves elsewhere), and `interceptedMethods` is a hash-set lookup on every argumentless call (about 3% of the slot).

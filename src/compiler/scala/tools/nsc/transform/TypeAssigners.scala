@@ -144,8 +144,29 @@ trait TypeAssigners { self: TypingTransformers =>
     /** The function of an application. */
     protected final def typedFun(tree: Tree): Tree = typedMode(tree, WildcardType, qualMode = false, funMode = true)
 
+    /** Measurement only: a subclass that sets this is told of each tree it types ([[observeStart]], [[observe]]). */
+    protected[this] var observing = false
+    /** Measurement only, with [[observing]]: before typing `tree`. */
+    protected def observeStart(tree: Tree): Unit = ()
+    /** Measurement only, with [[observing]]: `orig`, of type `preTpe` before, entered as `entered`, typed as `typedNode` and adapted to `pt` as `res`. */
+    protected def observe(orig: Tree, preTpe: Type, entered: Tree, typedNode: Tree, res: Tree, pt: Type): Unit = ()
+
+    private def typedObserved(tree: Tree, pt: Type, qualMode: Boolean, funMode: Boolean): Tree = {
+      val preTpe = tree.tpe
+      observeStart(tree)
+      val tree0 = enter(tree)
+      val tree1 = if (tree0.tpe ne null) tree0 else typed1(tree0, pt, qualMode)
+      val res =
+        if (tree1.isEmpty) tree1
+        else if (!funMode && !phase.erasedTypes && tree1.tpe.isInstanceOf[OverloadedType]) fallback(tree1, pt, "overloaded-expr")
+        else adapt(tree1, pt, funMode)
+      observe(tree, preTpe, tree0, tree1, res, pt)
+      res
+    }
+
     /** A tree with a type is not retyped. */
     private def typedMode(tree: Tree, pt: Type, qualMode: Boolean, funMode: Boolean): Tree = {
+      if (observing) return typedObserved(tree, pt, qualMode, funMode)
       val tree0 = enter(tree)
       val tree1 = if (tree0.tpe ne null) tree0 else typed1(tree0, pt, qualMode)
       if (tree1.isEmpty) tree1
