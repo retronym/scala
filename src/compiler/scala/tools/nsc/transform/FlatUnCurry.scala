@@ -879,7 +879,8 @@ trait FlatUnCurry { self: UnCurry =>
       if (!vss.isEmpty && isDependent(sym.info)) redo("dependent parameter types")
       if (vss.forall(_.isEmpty)) {
         val info = sym.info
-        (if (one) info.resultType else info.finalResultType) match {
+        // Dealiased, as uncurry's info transform normalizes the result type the tree phase tests.
+        (if (one) info.resultType else info.finalResultType).dealias match {
           case FoldableConstantType(_) => redo("constant result")
           case _ =>
         }
