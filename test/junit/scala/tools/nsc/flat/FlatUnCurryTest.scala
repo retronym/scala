@@ -160,4 +160,28 @@ class FlatUnCurryTest {
       |}
       |object B { def p = A.res0; def q() = A.res0 }
       |""".stripMargin)
+
+  /** Lambdas whose bodies are lifted on rows: parameters swapped for the lifted method's, definitions moved to it, `this` of a static object replaced. */
+  @Test def lambdaShapes(): Unit = same(
+    """object O {
+      |  def arities(xs: List[Int]) = xs.map(x => x + 1).foldLeft(0)((a, b) => a + b) + (() => 3).apply()
+      |  def self(xs: List[Int]) = xs.map(x => x + this.hashCode + O.hashCode)
+      |  def owned(xs: List[Int]) = xs.filter { y => val z = y * 2; def g(q: Int) = q + z; lazy val l = g(y); l > 3 }
+      |  def nested(xss: List[List[Int]]) = xss.map(ys => ys.map(y => ys.size + y).map(z => (w: Int) => z + w))
+      |  def generic[A](xs: List[A]) = xs.map((a: A) => (a, a)).map { case (p, q) => p == q }
+      |  def objects(xs: List[Int]) = xs.map { x => object L { val v = x }; class K { def k = x }; L.v + new K().k }
+      |  def matches(xs: List[Option[Int]]) = xs.collect { case Some(x) if x > 0 => x }
+      |  def tries(xs: List[String]) = xs.map(s => try s.toInt catch { case _: NumberFormatException => 0 })
+      |}
+      |class C(k: Int) {
+      |  var count = 0
+      |  def outer(xs: List[Int]) = xs.map(x => x + k).foreach(x => count += x)
+      |  def sam: Runnable = () => println(k)
+      |  def specialized: Int => Int = i => i * k
+      |  def inner = { object Inner { val v = 1 }; (i: Int) => Inner.v + i }
+      |  def placeholders(xs: List[Int]) = xs.map(x => Option(x).getOrElse(k)).map(x => List(x, k))
+      |  def nonLocal(xs: List[Int]): Int = { xs.foreach(x => if (x > k) return x); 0 }
+      |}
+      |trait T { def ts = List(1).map(_ + 1) }
+      |""".stripMargin)
 }

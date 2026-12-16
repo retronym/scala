@@ -41,7 +41,9 @@ trait FlatUnCurry { self: UnCurry =>
   private[transform] def flatUncurryCensus: Boolean = FlatUnCurry.census
 
   private object uStats {
-    var flatUnits, fallbackUnits, mismatches, members, redone, opaque, units, subtrees = 0
+    var flatUnits, fallbackUnits, mismatches, members, redone, opaque, units, subtrees, lambdas = 0
+    var lambdaRows = 0L
+    val lambdaFallbacks = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     var rows, redoneRows, subtreeRows, wraps, paramLists, flattenedApplies, defaultsDropped, typeTrees, shells = 0L
     var typed, fast, hits, distinct, changedTypes, retyped = 0L
     var exportNs, redoNs, adoptNs, importNs, treeNs, fallbackNs, phaseNs = 0L
@@ -53,7 +55,7 @@ trait FlatUnCurry { self: UnCurry =>
     val subtreeReasons = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     val fallbacks = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
     def reset(): Unit = {
-      flatUnits = 0; fallbackUnits = 0; mismatches = 0; members = 0; redone = 0; opaque = 0; units = 0; subtrees = 0
+      flatUnits = 0; fallbackUnits = 0; mismatches = 0; members = 0; redone = 0; opaque = 0; units = 0; subtrees = 0; lambdas = 0; lambdaRows = 0; lambdaFallbacks.clear()
       rows = 0; redoneRows = 0; subtreeRows = 0; wraps = 0; paramLists = 0; flattenedApplies = 0; defaultsDropped = 0; typeTrees = 0; shells = 0
       typed = 0; fast = 0; hits = 0; distinct = 0; changedTypes = 0; retyped = 0
       exportNs = 0; redoNs = 0; adoptNs = 0; importNs = 0; treeNs = 0; fallbackNs = 0; phaseNs = 0
@@ -145,7 +147,7 @@ trait FlatUnCurry { self: UnCurry =>
       val types = s"types: $typed looked up, $fast plain, $hits cache hits, $distinct distinct of which $changedTypes changed, $retyped trees retyped"
       val edits = s"$wraps () added, $paramLists parameter lists made one, $defaultsDropped defaults dropped, $flattenedApplies applications flattened, $typeTrees type trees replaced, $shells definitions with new modifiers or type parameters"
       if (flatUncurryOn) {
-        lines += s"flat uncurry: $flatUnits units ($rows rows, $members members, $redone redone by the tree transformer ($redoneRows rows), $subtrees subtrees redone by it ($subtreeRows rows), $opaque carried as trees) flat, $fallbackUnits units fell back; $edits; $types; " +
+        lines += s"flat uncurry: $flatUnits units ($rows rows, $members members, $redone redone by the tree transformer ($redoneRows rows), $subtrees subtrees redone by it ($subtreeRows rows), $lambdas lambdas lifted on rows ($lambdaRows rows), $opaque carried as trees) flat, $fallbackUnits units fell back; $edits; $types; " +
           s"export ${ms(exportNs - redoNs)}, redo ${ms(redoNs)}, adopt ${ms(adoptNs)}, import ${ms(importNs)}, tree uncurry of fallback units ${ms(fallbackNs)}" +
           (if (window.checkOn) s"; tree uncurry for the check ${ms(treeNs)}; $mismatches mismatches" else "")
       } else {
@@ -155,6 +157,7 @@ trait FlatUnCurry { self: UnCurry =>
       }
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  redo: $n x $r" }
       subtreeReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  subtree: $n x $r" }
+      lambdaFallbacks.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  lambda left to the transformer: $n x $r" }
       fallbacks.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
       if (FlatUnCurry.lambdaCensus) {
         lStats.shapes.foreach { case (k, n) => lines += s"  lambda shape: $n x $k" }
@@ -187,7 +190,7 @@ trait FlatUnCurry { self: UnCurry =>
     try x.unitTree(unit.body, buf)
     catch {
       case u: Unsupported =>
-        x.restoreFrom(0)
+        x.restoreAll()
         fallback(unit, u.reason)
         return
     }
@@ -214,7 +217,10 @@ trait FlatUnCurry { self: UnCurry =>
       setFreshCounters(unit, counters0)
       val flatInfos = x.paramInfos.map { case (p, _) => (p, infoState(p)) }
       x.paramInfos.foreach { case (p, st) => setInfoState(p, st) }
+      // Lambda lifting on rows moved the definitions of lambda bodies to their lifted methods; the tree phase finds them where they were.
+      x.ownersBefore()
       val expected = newTransformer(unit).transform(before)
+      x.ownersAfter()
       flatInfos.foreach { case (p, st) => setInfoState(p, st) }
       setFreshCounters(unit, flatCounters)
       treeNs += System.nanoTime - t3
@@ -438,6 +444,8 @@ trait FlatUnCurry { self: UnCurry =>
 
   /** Thrown inside a member's export when the member needs scalac's transformer. */
   private object RedoMember extends scala.util.control.ControlThrowable
+  /** Thrown inside a lambda lifted on rows when it needs the tree transformer after all. */
+  private final class LambdaFallback(val why: String) extends scala.util.control.ControlThrowable
 
   /**
    * The exporter. Each tree's type is mapped as it is written, in place, and the old type logged, so a member that
@@ -493,6 +501,40 @@ trait FlatUnCurry { self: UnCurry =>
       while (k >= n0) { logT(k).setType(logP(k)); logT(k) = null; logP(k) = null; k -= 1 }
       logN = n0
     }
+
+    // The undo logs of lambda lifting on rows: symbols set on trees, and owners set on symbols.
+    private[this] var symT = new Array[Tree](64)
+    private[this] var symS = new Array[Symbol](64)
+    private[this] var symN = 0
+    private[this] var ownS = new Array[Symbol](64)
+    private[this] var ownO = new Array[Symbol](64)
+    private[this] var ownNew = new Array[Symbol](64)
+    private[this] var ownN = 0
+    private def setSymbol(t: Tree, sym: Symbol): Unit = {
+      if (symN == symT.length) { symT = java.util.Arrays.copyOf(symT, symN * 2); symS = java.util.Arrays.copyOf(symS, symN * 2) }
+      symT(symN) = t; symS(symN) = t.symbol; symN += 1
+      t.setSymbol(sym)
+    }
+    private def setOwner(sym: Symbol, o: Symbol): Unit = {
+      if (ownN == ownS.length) { ownS = java.util.Arrays.copyOf(ownS, ownN * 2); ownO = java.util.Arrays.copyOf(ownO, ownN * 2); ownNew = java.util.Arrays.copyOf(ownNew, ownN * 2) }
+      ownS(ownN) = sym; ownO(ownN) = sym.owner; ownNew(ownN) = o; ownN += 1
+      sym.owner = o
+    }
+    private def restoreSyms(n0: Int): Unit = {
+      var k = symN - 1
+      while (k >= n0) { symT(k).setSymbol(symS(k)); symT(k) = null; symS(k) = null; k -= 1 }
+      symN = n0
+    }
+    private def restoreOwners(n0: Int): Unit = {
+      var k = ownN - 1
+      while (k >= n0) { ownS(k).owner = ownO(k); ownS(k) = null; ownO(k) = null; ownNew(k) = null; k -= 1 }
+      ownN = n0
+    }
+    def restoreAll(): Unit = { restoreFrom(0); restoreSyms(0); restoreOwners(0) }
+    /** Under the check: the owners as they were before lambda lifting on rows, and as it left them. */
+    def ownersBefore(): Unit = { var k = ownN - 1; while (k >= 0) { ownS(k).owner = ownO(k); k -= 1 } }
+    def ownersAfter(): Unit = { var k = 0; while (k < ownN) { ownS(k).owner = ownNew(k); k += 1 } }
+    private[this] val keepOwners = window.checkOn
     private def retype(t: Tree): Unit = {
       val tp = t.tpe
       if (tp ne null) { val r = mapType(tp); if (r ne tp) { setType(t, r); retyped += 1 } }
@@ -524,6 +566,7 @@ trait FlatUnCurry { self: UnCurry =>
      */
     private def subtree(t: Tree, why: String, isFun: Boolean): Boolean =
       if (census || !inMember || inCtor || isFun || hasReturn(t)) { redo(why); false }
+      else if (nFrames > 0) throw new LambdaFallback(why + " inside")
       else {
         if (nSub == subRow.length) {
           val c = nSub * 2
@@ -695,11 +738,205 @@ trait FlatUnCurry { self: UnCurry =>
 
     private def exp(t: Tree): Unit = exp0(t, isFun = false)
 
-    private def exp0(t: Tree, isFun: Boolean): Unit = {
+    // ---- Lambda lifting on rows ----
+    //
+    // The tree phase lifts a lambda's body into a method in place: `{ def $anonfun$m(x') = body'; (x) => $anonfun$m(x) }`,
+    // where `body'` is the body with references to the lambda's parameters replaced by the method's, the definitions the
+    // lambda owned moved to the method, and `this` of an enclosing static object replaced by a reference to the object.
+    // Here scalac's transformer makes that block for the lambda with a stand-in body, which makes the method's symbol
+    // and tree, and the exporter writes the real body in place of the stand-in, making the three replacements as it
+    // walks it: one frame for each lambda being lifted, innermost last.
+
+    private[this] val lambdasOnRows = FlatUnCurry.lambdasOnRows
+    private[this] var nFrames = 0
+    private[this] var frFrom = new Array[List[Symbol]](8)
+    private[this] var frTo = new Array[List[Symbol]](8)
+    private[this] var frOld = new Array[Symbol](8)
+    private[this] var frNew = new Array[Symbol](8)
+    private[this] var frModules = new Array[List[Symbol]](8)
+    private[this] var frSubst = new Array[java.util.IdentityHashMap[Type, Type]](8)
+    private[this] var frMoved = new Array[mutable.HashSet[Symbol]](8)
+    private[this] var frTypes = new Array[mutable.ArrayBuffer[Type]](8)
+    private[this] val thisSubst = mutable.HashMap.empty[Symbol, java.util.IdentityHashMap[Type, Type]]
+
+    private def fallbackLambda(why: String): Nothing = throw new LambdaFallback(why)
+
+    /** Whether lambda `f` was written lifted; else nothing is written. */
+    private def liftLambda(f: Function, isFun: Boolean): Boolean = {
+      if (census || lenient || !inMember || inCtor || isFun) return false
+      def no(why: String) = { uStats.lambdaFallbacks(why) += 1; false }
+      if (f.vparams.isEmpty && isByNameRef(f.body.symbol) && f.attachments.get[SAMFunction].isEmpty) return no("eta-expanded by-name reference")
+      f.body match {
+        case Apply(target, _) if target.symbol.isArtifact && target.symbol.name.containsName(nme.ANON_FUN_NAME) && target.symbol.isLocalToBlock => return no("already lifted")
+        case _ =>
+      }
+      if (!f.body.pos.isDefined) return no("body without a position")
+      if (isSelfSynchronized(f.body)) return no("synchronized body")
+      if (tr.flatMustExpand(f)) return no("expanded to a class")
+      val n0 = b.n; val l0 = logN; val s0 = symN; val o0 = ownN; val k0 = nSub; val fr0 = nFrames
+      val saved = changed; val owner0 = owner; val lift0 = lift
+      try {
+        // The parameters' trees, as an enclosing lambda's replacements leave them.
+        if (nFrames > 0) f.vparams.foreach(substWalk)
+        val stub = Literal(Constant(())).setType(f.body.tpe)
+        val f2 = Function(f.vparams, stub).copyAttrs(f)
+        val r = if (owner ne tr.currentOwner) tr.atOwner(f, owner)(tr.flatTransform(f2, lift)) else tr.flatTransform(f2, lift)
+        r match {
+          case blk @ Block(List(dd: DefDef), fn: Function) if (dd.rhs eq stub) && (dd.vparamss.lengthCompare(1) == 0) =>
+            val bi = b.leaf(BLOCK, null, blk.tpe, null, blk)
+            val di = b.leaf(DEFDEF, dd.symbol, dd.tpe, dd.name, dd)
+            window.trees.exportTree(dd.tpt, b)
+            dd.vparamss.head.foreach(p => window.trees.exportTree(p, b))
+            // The typer adapts the lifted method's body to its result type, which skolemizes an existential type.
+            if (stub.tpe ne f.body.tpe) {
+              if (!f.body.tpe.isInstanceOf[ExistentialType] || (f.body.tpe.substSym(f.vparams.map(_.symbol), dd.vparamss.head.map(_.symbol)) ne f.body.tpe))
+                fallbackLambda("body type adapted")
+              setType(f.body, stub.tpe)
+            }
+            val bodyRow = b.n
+            pushFrame(f, dd)
+            owner = dd.symbol; lift = false
+            exp(f.body)
+            popFrame()
+            owner = owner0; lift = lift0
+            b.size(di) = b.n - di; b.flags(di) = (b.flags(di) | FlatBuf.DIRTY).toByte
+            window.trees.exportTree(fn, b)
+            b.size(bi) = b.n - bi; b.flags(bi) = (b.flags(bi) | FlatBuf.DIRTY).toByte
+            uStats.lambdas += 1; uStats.lambdaRows += b.n - bodyRow
+            changed = true
+            true
+          case _ => fallbackLambda("other result")
+        }
+      } catch {
+        case e: LambdaFallback =>
+          if (fr0 > 0) throw e
+          b.abandon(n0); restoreFrom(l0); restoreSyms(s0); restoreOwners(o0)
+          var k = nSub - 1; while (k >= k0) { subTree(k) = null; subOwner(k) = null; k -= 1 }; nSub = k0
+          while (nFrames > fr0) popFrame()
+          changed = saved; owner = owner0; lift = lift0
+          uStats.lambdaFallbacks(e.why) += 1
+          false
+      }
+    }
+
+    private def pushFrame(f: Function, dd: DefDef): Unit = {
+      if (nFrames == frFrom.length) {
+        val c = nFrames * 2
+        frFrom = java.util.Arrays.copyOf(frFrom, c); frTo = java.util.Arrays.copyOf(frTo, c); frOld = java.util.Arrays.copyOf(frOld, c)
+        frNew = java.util.Arrays.copyOf(frNew, c); frModules = java.util.Arrays.copyOf(frModules, c); frSubst = java.util.Arrays.copyOf(frSubst, c)
+        frMoved = java.util.Arrays.copyOf(frMoved, c); frTypes = java.util.Arrays.copyOf(frTypes, c)
+      }
+      val k = nFrames
+      frFrom(k) = f.vparams.map(_.symbol); frTo(k) = dd.vparamss.head.map(_.symbol)
+      frOld(k) = f.symbol; frNew(k) = dd.symbol
+      // As `substThisForModule` in `mkMethodForFunctionBody`, innermost first.
+      frModules(k) = dd.symbol.owner.ownersIterator.filter(x => !x.hasPackageFlag && x.isModuleClass && x.isStatic).toList
+      frSubst(k) = null; frMoved(k) = null; frTypes(k) = null
+      nFrames = k + 1
+    }
+
+    private def popFrame(): Unit = {
+      val k = nFrames - 1
+      // As `ChangeOwnerTraverser`: the caches of the types in the body that mention a definition moved to the method.
+      if (frMoved(k) ne null) new InvalidateTypeCaches(frMoved(k)).invalidate(frTypes(k))
+      frFrom(k) = null; frTo(k) = null; frOld(k) = null; frNew(k) = null; frModules(k) = null; frSubst(k) = null; frMoved(k) = null; frTypes(k) = null
+      nFrames = k
+    }
+
+    /** The trees under `t`, not written, with the lifting frames' replacements made, as for a lambda's parameters. */
+    private def substWalk(t: Tree): Unit = {
+      if (inLifted(t) ne t) fallbackLambda("replaced tree in a parameter")
+      t.children.foreach(substWalk)
+    }
+
+    /** Tree `t` of a lambda body being lifted, with each frame's replacements made in place, outermost frame first: the tree to write for it. */
+    private def inLifted(t: Tree): Tree = {
+      var r = t
+      var k = 0
+      while (k < nFrames) { r = inFrame(r, k); k += 1 }
+      r
+    }
+
+    private def inFrame(t: Tree, k: Int): Tree = {
+      // As `TreeSymSubstituter`
+      if (t.hasSymbolField) {
+        val sym = t.symbol
+        if ((sym ne null) && (sym ne NoSymbol)) {
+          var f = frFrom(k); var to = frTo(k)
+          while (!f.isEmpty) { if (sym eq f.head) { setSymbol(t, to.head); f = Nil } else { f = f.tail; to = to.tail } }
+          t match {
+            case d: MemberDef =>
+              def check(s: Symbol) = { val i = s.info; val i1 = substSym(i, k); if ((i1 ne i) && !(i1 =:= i)) fallbackLambda("definition whose type mentions a parameter") }
+              check(d.symbol); if (d.symbol.isModule) check(d.symbol.moduleClass)
+              if (!d.mods.annotations.isEmpty) fallbackLambda("annotated definition")
+            case d: DefTree =>
+              val i = d.symbol.info; val i1 = substSym(i, k); if ((i1 ne i) && !(i1 =:= i)) fallbackLambda("definition whose type mentions a parameter")
+            case _ =>
+          }
+        }
+      }
+      val tp = t.tpe
+      if (tp ne null) {
+        val tp1 = substThisAll(substSym(tp, k), k)
+        if (tp1 ne tp) setType(t, tp1)
+        if (frTypes(k) eq null) frTypes(k) = new mutable.ArrayBuffer[Type](64)
+        frTypes(k) += t.tpe
+      }
+      // As `ChangeOwnerTraverser`
+      t match {
+        case _: DefTree | _: Function =>
+          val sym = t.symbol
+          if ((sym ne null) && (sym ne NoSymbol) && (sym.owner eq frOld(k))) {
+            if (frMoved(k) eq null) frMoved(k) = mutable.HashSet.empty
+            setOwner(sym, frNew(k)); frMoved(k) += sym
+            if (sym.isModule) { setOwner(sym.moduleClass, frNew(k)); frMoved(k) += sym.moduleClass }
+          }
+        case _ =>
+      }
+      // `TreeSymSubstituter` rebuilds a reference with its symbol's name.
+      val t1 = t match {
+        case r: Ident if (r.symbol ne NoSymbol) && (r.name ne r.symbol.name) => treeCopy.Ident(r, r.symbol.name)
+        case r: Select if (r.symbol ne NoSymbol) && (r.name ne r.symbol.name) => treeCopy.Select(r, r.qualifier, r.symbol.name)
+        case _ => t
+      }
+      // As `ThisSubstituter`
+      t1 match {
+        case th: This if frModules(k).contains(th.symbol) => gen.mkAttributedIdent(th.symbol.sourceModule)
+        case _ => t1
+      }
+    }
+
+    private def substSym(tp: Type, k: Int): Type = tp match {
+      case r: TypeRef if plain(r) => tp
+      case m: MethodType if plainMethod(m) => tp
+      case _ =>
+        var c = frSubst(k)
+        if (c eq null) { c = new java.util.IdentityHashMap[Type, Type](16); frSubst(k) = c }
+        val h = c.get(tp)
+        if (h ne null) h
+        else { val r = tp.substSym(frFrom(k), frTo(k)); c.put(tp, r); r }
+    }
+
+    private def substThisAll(tp: Type, k: Int): Type = {
+      var r = tp
+      var l = frModules(k)
+      while (!l.isEmpty) {
+        val clazz = l.head
+        val c = thisSubst.getOrElseUpdate(clazz, new java.util.IdentityHashMap[Type, Type](64))
+        val h = c.get(r)
+        r = if (h ne null) h else { val x = r.substThis(clazz, gen.mkAttributedIdent(clazz.sourceModule).tpe); c.put(r, x); x }
+        l = l.tail
+      }
+      r
+    }
+
+    private def exp0(t0: Tree, isFun: Boolean): Unit = {
       val b = this.b
-      if (t eq EmptyTree) { b.leaf(EMPTY, null, null, null, t); return }
+      if (t0 eq EmptyTree) { b.leaf(EMPTY, null, null, null, t0); return }
+      val t = if (nFrames > 0) inLifted(t0) else t0
       val saved = changed
-      changed = false
+      // A replaced tree makes its parent's row dirty, so the importer builds the parent anew.
+      changed = t ne t0
       t match {
         case s: Select =>
           if (s.name.isTypeName) typeTree(s)
@@ -757,7 +994,7 @@ trait FlatUnCurry { self: UnCurry =>
         case m: ModuleDef => expClass(m, m.symbol, m.mods, Nil, m.impl)
         case c: CaseDef => retype(c); val i = b.leaf(CASEDEF, null, c.tpe, null, c); exp(c.pat); exp(c.guard); exp(c.body); fin(i)
         case f: Function =>
-          if (!subtree(f, "function", isFun)) { retype(f); val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); fin(i) }
+          if (!(lambdasOnRows && liftLambda(f, isFun)) && !subtree(f, "function", isFun)) { retype(f); val i = b.leaf(FUNCTION, f.symbol, f.tpe, null, f); exps(f.vparams); exp(f.body); fin(i) }
         case r: Throw => retype(r); val i = b.leaf(THROW, null, r.tpe, null, r); exp(r.expr); fin(i)
         case m: Match => retype(m); val i = b.leaf(MATCH, null, m.tpe, null, m); exp(m.selector); exps(m.cases); fin(i)
         case p: PackageDef => expPackage(p)
@@ -839,6 +1076,8 @@ trait FlatUnCurry { self: UnCurry =>
     private def newMods(mods: Modifiers): Modifiers = if (mods.annotations.isEmpty) mods else tr.transformModifiers(mods)
 
     private def expValDef(v: ValDef, dropRhs: Boolean): Unit = {
+      // A parameter is written here, not by `exp0`.
+      if (nFrames > 0 && dropRhs && (inLifted(v) ne v)) fallbackLambda("replaced parameter")
       if (v eq noSelfType) {
         val i = b.leaf(VALDEF, v.symbol, v.tpe, v.name, v); exp(v.tpt); exp(v.rhs); b.size(i) = b.n - i
         return
@@ -1011,10 +1250,11 @@ trait FlatUnCurry { self: UnCurry =>
       val saved = changed
       inMember = true; lift = false; changed = false; reason = null; owner = owner1; memberRoot = n0
       val nSites0 = nSites
+      val s0 = symN; val o0 = ownN
       try { exp(stat); if (nSub > 0) redoSubtrees(n0) }
       catch {
         case RedoMember =>
-          b.abandon(n0); restoreFrom(l0); clearSubtrees()
+          b.abandon(n0); restoreFrom(l0); restoreSyms(s0); restoreOwners(o0); clearSubtrees(); while (nFrames > 0) popFrame()
           if (census) {
             nSites = nSites0
             lenient = true; lift = false; changed = false; owner = owner1
@@ -1022,11 +1262,18 @@ trait FlatUnCurry { self: UnCurry =>
           }
           else redoMember(stat, exprOwner, owner1)
       } finally { inMember = false; changed = saved; owner = NoSymbol; inCtor = false }
+      dropSyms(s0); if (!keepOwners) dropOwners(o0)
       if (census && (reason ne null)) {
         redoMembers += 1; redoRows += b.n - n0; reasonsSeen(reason) += 1
         nSites = nSites0 // the tree transformer redoes this member, so its sites are not edits
       }
       reason = null
+    }
+
+    private def dropSyms(n0: Int): Unit = { java.util.Arrays.fill(symT.asInstanceOf[Array[AnyRef]], n0, symN, null); java.util.Arrays.fill(symS.asInstanceOf[Array[AnyRef]], n0, symN, null); symN = n0 }
+    private def dropOwners(n0: Int): Unit = {
+      java.util.Arrays.fill(ownS.asInstanceOf[Array[AnyRef]], n0, ownN, null); java.util.Arrays.fill(ownO.asInstanceOf[Array[AnyRef]], n0, ownN, null)
+      java.util.Arrays.fill(ownNew.asInstanceOf[Array[AnyRef]], n0, ownN, null); ownN = n0
     }
 
     private def redoMember(stat: Tree, exprOwner: Symbol, owner1: Symbol): Unit = {
@@ -1047,4 +1294,6 @@ trait FlatUnCurry { self: UnCurry =>
 object FlatUnCurry {
   private def census = java.lang.Boolean.getBoolean("scalac.flat.uncurry.census")
   private def lambdaCensus = java.lang.Boolean.getBoolean("scalac.flat.uncurry.lambdas.census")
+  /** `-Dscalac.flat.uncurry.lambdas=placeholder` leaves every lambda to scalac's transformer, as before lambda lifting on rows. */
+  private def lambdasOnRows = System.getProperty("scalac.flat.uncurry.lambdas", "") != "placeholder"
 }
