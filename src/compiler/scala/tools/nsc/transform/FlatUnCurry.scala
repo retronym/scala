@@ -434,8 +434,24 @@ trait FlatUnCurry { self: UnCurry =>
   private final class Exporter(unit: CompilationUnit, tr: FlatUnCurryTransformer, census: Boolean, store: FlatBuf) {
     private[this] var b: FlatBuf = _
     var classesInMembers = 0
-    /** Under the check: parameters of dependent methods and their types before the tree transformer packs them. */
+    /** Under the check: symbols whose types the tree transformer may update, with their types before it runs. */
     var paramInfos: mutable.ListBuffer[(Symbol, AnyRef)] = null
+
+    private def isDependent(mt: Type) = mt.isDependentMethodType && mexists(mt.paramss)(_.info exists (_.isImmediatelyDependent))
+
+    /**
+     * Under the check: when `t` holds a curried method whose parameter types depend on its own parameters, the types of
+     * every symbol `t` defines, as they are. The tree transformer gives such parameters packed types and substitutes
+     * them in the method's body, which updates the types of the definitions there.
+     */
+    private def saveParamInfos(t: Tree): Unit =
+      if ((paramInfos ne null) && t.exists { case d: DefDef => d.vparamss.lengthCompare(1) > 0 && isDependent(d.symbol.info) case _ => false })
+        t.foreach {
+          case d: DefTree if (d.symbol ne null) && (d.symbol ne NoSymbol) =>
+            paramInfos += ((d.symbol, infoState(d.symbol)))
+            if (d.symbol.isModule) paramInfos += ((d.symbol.moduleClass, infoState(d.symbol.moduleClass)))
+          case _ =>
+        }
     var redoNs = 0L
     // census
     var wrapping = true
@@ -525,6 +541,7 @@ trait FlatUnCurry { self: UnCurry =>
       var k = 0
       while (k < nSub) {
         val t = subTree(k); val o = subOwner(k)
+        saveParamInfos(t)
         val r = if (o ne tr.currentOwner) tr.atOwner(o)(tr.flatTransform(t, subLift(k))) else tr.flatTransform(t, subLift(k))
         val s0 = sb.n
         subStart(k) = s0
@@ -801,11 +818,7 @@ trait FlatUnCurry { self: UnCurry =>
       val one = !vss.isEmpty && vss.tail.isEmpty
       if (!one && !vss.isEmpty) {
         val mt = sym.info
-        if (mt.isDependentMethodType && mexists(mt.paramss)(_.info exists (_.isImmediatelyDependent))) {
-          // The tree transformer gives the parameters their packed types; the check restores these before it runs.
-          if (paramInfos ne null) vss.foreach(_.foreach(p => paramInfos += ((p.symbol, infoState(p.symbol)))))
-          redo("dependent parameter types")
-        }
+        if (isDependent(mt)) redo("dependent parameter types")
       }
       if (vss.forall(_.isEmpty)) {
         val info = sym.info
@@ -961,6 +974,7 @@ trait FlatUnCurry { self: UnCurry =>
     private def redoMember(stat: Tree, exprOwner: Symbol, owner1: Symbol): Unit = {
       val t0 = System.nanoTime
       uStats.redone += 1; uStats.reasons(reason) += 1
+      saveParamInfos(stat)
       val r = if (owner1 ne tr.currentOwner) tr.atOwner(owner1)(tr.transform(stat)) else tr.transform(stat)
       val n0 = b.n
       try window.trees.exportTree(r, b)
