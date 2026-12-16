@@ -156,8 +156,9 @@ abstract class FlatWindow {
       settings.Xprint.containsPhase(p) || settings.check.containsPhase(p) || settings.browse.containsPhase(p) || settings.Yvalidatepos.containsPhase(p)
     var next = ph.next
     var spanned = false
-    while (passesOver(next) && (next.next ne next)) { spanned ||= readsTrees(next); next = next.next }
-    i < 0 || i == phaseNames.length - 1 || next.name != phaseNames(i + 1) || spanned ||
+    // a run that stops early (`-Ystop-after`) has no phase after its last
+    while (next != null && passesOver(next) && (next.next ne next)) { spanned ||= readsTrees(next); next = next.next }
+    i < 0 || i == phaseNames.length - 1 || next == null || next.name != phaseNames(i + 1) || spanned ||
       readsTrees(ph) || settings.Yshowsyms.value || reporter.hasErrors
   }
 
