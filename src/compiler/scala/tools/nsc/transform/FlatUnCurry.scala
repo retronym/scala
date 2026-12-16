@@ -593,7 +593,8 @@ trait FlatUnCurry { self: UnCurry =>
         val t = subTree(k); val o = subOwner(k)
         saveParamInfos(t)
         val c0 = System.nanoTime
-        val r = if (o ne tr.currentOwner) tr.atOwner(o)(tr.flatTransform(t, subLift(k))) else tr.flatTransform(t, subLift(k))
+        // The owner is entered with the subtree as its tree: a context the transformer's typer makes needs one, as for a fresh name creator.
+        val r = if (o ne tr.currentOwner) tr.atOwner(t, o)(tr.flatTransform(t, subLift(k))) else tr.flatTransform(t, subLift(k))
         val c1 = System.nanoTime
         val s0 = sb.n
         subStart(k) = s0
@@ -1032,7 +1033,7 @@ trait FlatUnCurry { self: UnCurry =>
       val t0 = System.nanoTime
       uStats.redone += 1; uStats.reasons(reason) += 1
       saveParamInfos(stat)
-      val r = if (owner1 ne tr.currentOwner) tr.atOwner(owner1)(tr.transform(stat)) else tr.transform(stat)
+      val r = if (owner1 ne tr.currentOwner) tr.atOwner(stat, owner1)(tr.transform(stat)) else tr.transform(stat)
       val n0 = b.n
       try window.trees.exportTree(r, b)
       catch { case _: Unsupported => b.abandon(n0); b.leaf(OPAQUE, null, null, null, r); uStats.opaque += 1 }

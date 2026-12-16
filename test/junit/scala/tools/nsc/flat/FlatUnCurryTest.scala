@@ -7,17 +7,17 @@ import scala.tools.testkit.BytecodeTesting
 
 /** Uncurry on rows, as the first phase of `-Yflat-window-pre`: the same bytecode as the tree phase for each kind of rewrite, with the node-by-node check. */
 class FlatUnCurryTest {
-  def compile(code: String, flags: String) = {
+  def compile(code: String, flags: String, java: List[(String, String)] = Nil) = {
     val compiler = BytecodeTesting.newCompiler(extraArgs = flags)
-    compiler.compileToBytes(code, allowMessage = _.severity.toString != "ERROR")
+    compiler.compileToBytes(code, java, allowMessage = _.severity.toString != "ERROR")
       .sortBy(_._1).map { case (n, bs) => (n, bs.toList) }
   }
 
-  def same(code: String): Unit =
+  def same(code: String, java: List[(String, String)] = Nil): Unit =
     for (spec <- List("-no-specialization", "")) {
-      val tree = compile(code, spec)
-      for (f <- List("-Yflat-check", "-Yflat-window7 -Yflat-check", "-Yflat-window7 -Yflat-phase-major -Yflat-check", "-Yflat-window-pre-from:fields -Yflat-check"))
-        assertEquals(s"$spec $f", tree, compile(code, s"$spec -Yflat-window-pre $f"))
+      val tree = compile(code, spec, java)
+      for (f <- List("", "-Yflat-check", "-Yflat-window7 -Yflat-check", "-Yflat-window7 -Yflat-phase-major -Yflat-check", "-Yflat-window-pre-from:fields -Yflat-check"))
+        assertEquals(s"$spec $f", tree, compile(code, s"$spec -Yflat-window-pre $f", java))
     }
 
   @Test def curriedApplication(): Unit = same(
@@ -128,4 +128,13 @@ class FlatUnCurryTest {
       |  }
       |}
       |""".stripMargin)
+
+  /** A Java varargs call in a template expression's lambda: its array's class tag is found by a typer the redone subtree gets, as in pos/t2413. */
+  @Test def javaVarargsClassTag(): Unit = same(
+    """import pack.TestJava
+      |class Foo extends TestJava {
+      |  for (a <- 1 to 4; anotherVal = repeatParam("1", "2", "3")) yield anotherVal
+      |}
+      |""".stripMargin,
+    List(("package pack; public class TestJava { protected String repeatParam(String ... items) { return \"nothing\"; } }", "TestJava.java")))
 }
