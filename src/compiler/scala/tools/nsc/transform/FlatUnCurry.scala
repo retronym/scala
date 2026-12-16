@@ -74,6 +74,7 @@ trait FlatUnCurry { self: UnCurry =>
     if (tp eq null) return null
     tp match {
       case tr: TypeRef if plain(tr) => uStats.fast += 1; tp
+      case mt: MethodType if plainMethod(mt) => uStats.fast += 1; tp
       case _ if tp eq NoType => tp
       case _ =>
         val c = cache.get(tp)
@@ -87,10 +88,34 @@ trait FlatUnCurry { self: UnCurry =>
     }
   }
 
-  private def plain(tr: TypeRef): Boolean = tr.args.isEmpty && { val s = tr.sym; s.isClass && !s.isRefinementClass } && (tr.pre match {
-    case p: TypeRef => plain(p)
-    case p => p.isInstanceOf[ThisType] || (p eq NoPrefix)
-  })
+  /**
+   * Whether `uncurry` leaves `tr` as it is: a reference to a class, other than the classes of by-name and repeated
+   * parameters, or to an abstract type, whose arguments are again such references and whose prefix is a `this` type,
+   * none, or such a reference. Neither has an alias to expand.
+   */
+  private def plain(tr: TypeRef): Boolean = {
+    val s = tr.sym
+    ((s.isClass && !s.isRefinementClass && (tr.args.isEmpty || !isByNameOrRepeated(s))) || (s.isAbstractType && tr.args.isEmpty)) &&
+      plainArgs(tr.args) && (tr.pre match {
+        case p: TypeRef => plain(p)
+        case p => p.isInstanceOf[ThisType] || (p eq NoPrefix)
+      })
+  }
+  /** Whether `uncurry` leaves `mt` as it is: one parameter list, not implicit, whose parameter and result types are plain. */
+  private def plainMethod(mt: MethodType): Boolean = {
+    val ps = mt.params
+    (ps.isEmpty || !ps.head.isImplicit) && (mt.resultType match { case r: TypeRef => plain(r) case _ => false }) && {
+      var l = ps
+      while (!l.isEmpty) { l.head.info match { case a: TypeRef if plain(a) => case _ => return false }; l = l.tail }
+      true
+    }
+  }
+  private def plainArgs(as: List[Type]): Boolean = {
+    var l = as
+    while (!l.isEmpty) { l.head match { case a: TypeRef if plain(a) => case _ => return false }; l = l.tail }
+    true
+  }
+  private def isByNameOrRepeated(s: Symbol) = (s eq ByNameParamClass) || (s eq RepeatedParamClass) || (s eq JavaRepeatedParamClass)
 
   class FlatPhase(prev: scala.tools.nsc.Phase) extends InfoPhase(prev) with FusedPhase {
     override def apply(unit: CompilationUnit): Unit = {
@@ -101,7 +126,7 @@ trait FlatUnCurry { self: UnCurry =>
     override def run(): Unit = window.runPhase(this)(super.run())
     def begin(): Unit = {
       uStats.reset()
-      cache = new java.util.IdentityHashMap[Type, Type](1 << 12)
+      cache = new java.util.IdentityHashMap[Type, Type](1 << 16)
       if (flatUncurryOn) window.startPhase(phaseName)
     }
     def end(): Unit = {
