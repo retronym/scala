@@ -452,12 +452,12 @@ trait FlatUnCurry { self: UnCurry =>
     private def isDependent(mt: Type) = mt.isDependentMethodType && mexists(mt.paramss)(_.info exists (_.isImmediatelyDependent))
 
     /**
-     * Under the check: when `t` holds a curried method whose parameter types depend on its own parameters, the types of
+     * Under the check: when `t` holds a method whose parameter types are dependent, the types of
      * every symbol `t` defines, as they are. The tree transformer gives such parameters packed types and substitutes
      * them in the method's body, which updates the types of the definitions there.
      */
     private def saveParamInfos(t: Tree): Unit =
-      if ((paramInfos ne null) && t.exists { case d: DefDef => d.vparamss.lengthCompare(1) > 0 && isDependent(d.symbol.info) case _ => false })
+      if ((paramInfos ne null) && t.exists { case d: DefDef => !d.vparamss.isEmpty && isDependent(d.symbol.info) case _ => false })
         t.foreach {
           case d: DefTree if (d.symbol ne null) && (d.symbol ne NoSymbol) =>
             paramInfos += ((d.symbol, infoState(d.symbol)))
@@ -874,10 +874,9 @@ trait FlatUnCurry { self: UnCurry =>
       if (sym.hasAnnotation(VarargsClass)) redo("@varargs method")
       val vss = d.vparamss
       val one = !vss.isEmpty && vss.tail.isEmpty
-      if (!one && !vss.isEmpty) {
-        val mt = sym.info
-        if (isDependent(mt)) redo("dependent parameter types")
-      }
+      // As `dependentParamTypeErasure.isDependent`, for one parameter list too: a parameter type that mentions an
+      // enclosing method's parameter, or a skolem the uncurried signature does not, takes a new type and a cast.
+      if (!vss.isEmpty && isDependent(sym.info)) redo("dependent parameter types")
       if (vss.forall(_.isEmpty)) {
         val info = sym.info
         (if (one) info.resultType else info.finalResultType) match {

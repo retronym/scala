@@ -137,4 +137,16 @@ class FlatUnCurryTest {
       |}
       |""".stripMargin,
     List(("package pack; public class TestJava { protected String repeatParam(String ... items) { return \"nothing\"; } }", "TestJava.java")))
+
+  /** One parameter list whose type mentions an enclosing method's parameter: the tree phase gives it a new type and a cast, as in run/t7375b. */
+  @Test def dependentSingleParameterList(): Unit = same(
+    """import scala.reflect.macros.blackbox.Context
+      |object Macros {
+      |  def impl(c: Context) = {
+      |    import c.universe._
+      |    def test[T: c.TypeTag] = c.typeOf[T]
+      |    List(test[Int], test[String])
+      |  }
+      |}
+      |""".stripMargin)
 }
