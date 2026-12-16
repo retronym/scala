@@ -1,0 +1,117 @@
+package scala.tools.nsc.flat
+
+import org.junit.Assert._
+import org.junit.Test
+
+import scala.tools.testkit.BytecodeTesting
+
+/** Uncurry on rows, as the first phase of `-Yflat-window-pre`: the same bytecode as the tree phase for each kind of rewrite, with the node-by-node check. */
+class FlatUnCurryTest {
+  def compile(code: String, flags: String) = {
+    val compiler = BytecodeTesting.newCompiler(extraArgs = flags)
+    compiler.compileToBytes(code, allowMessage = _.severity.toString != "ERROR")
+      .sortBy(_._1).map { case (n, bs) => (n, bs.toList) }
+  }
+
+  def same(code: String): Unit =
+    for (spec <- List("-no-specialization", "")) {
+      val tree = compile(code, spec)
+      for (f <- List("-Yflat-check", "-Yflat-window7 -Yflat-check", "-Yflat-window7 -Yflat-phase-major -Yflat-check", "-Yflat-window-pre-from:fields -Yflat-check"))
+        assertEquals(s"$spec $f", tree, compile(code, s"$spec -Yflat-window-pre $f"))
+    }
+
+  @Test def curriedApplication(): Unit = same(
+    """class C {
+      |  def add(a: Int)(b: Int)(c: Int) = a + b + c
+      |  def use = add(1)(2)(3) + add(4)(5)(6)
+      |  def poly[T](t: T)(f: T => Int) = f(t)
+      |  def usePoly = poly("x")(_.length)
+      |}
+      |""".stripMargin)
+
+  @Test def byNameArgument(): Unit = same(
+    """class C {
+      |  def lzy(x: => Int) = x + x
+      |  def twice(n: Int)(x: => String) = x * n
+      |  var k = 0
+      |  def use = lzy { k += 1; k } + twice(2)("a").length
+      |  def forward(y: => Int) = lzy(y)
+      |}
+      |""".stripMargin)
+
+  @Test def byNameParameterField(): Unit = same(
+    """class C(thunk: => Int) { def get = thunk + 1 }
+      |class D(t: => String) { lazy val v = t; def again = t }
+      |""".stripMargin)
+
+  @Test def varargs(): Unit = same(
+    """class C {
+      |  def sum(xs: Int*) = xs.sum
+      |  def use = sum() + sum(1) + sum(1, 2, 3) + sum(List(4, 5): _*)
+      |  def gen[T](ts: T*) = ts.length
+      |  def useGen = gen("a", "b") + gen[Int]()
+      |  def java = String.format("%s %s", "a", "b")
+      |  @annotation.varargs def jv(xs: String*) = xs.mkString
+      |}
+      |""".stripMargin)
+
+  @Test def defaultArgument(): Unit = same(
+    """class C {
+      |  def f(a: Int = 1, b: String = "b")(c: Int = a + 1) = a + b + c
+      |  def use = f()() + f(b = "x")(3)
+      |}
+      |class D(val x: Int = 4, y: String = "y") { def g(z: Int = x) = z }
+      |""".stripMargin)
+
+  @Test def nullaryCall(): Unit = same(
+    """class C {
+      |  def n = 1
+      |  def e() = 2
+      |  object M { def m = 3 }
+      |  def use = n + e() + e + M.m + this.n
+      |  final val K = 5
+      |  def k: Int = 6
+      |  def poly[T]: List[T] = Nil
+      |  def usePoly = poly[Int].length
+      |}
+      |""".stripMargin)
+
+  @Test def localMethod(): Unit = same(
+    """class C {
+      |  def outer(i: Int) = {
+      |    def inner(j: Int)(k: Int) = i + j + k
+      |    def nullary = inner(1)(2)
+      |    lazy val z = nullary * 2
+      |    object L { def l = z }
+      |    inner(3)(4) + nullary + L.l
+      |  }
+      |}
+      |""".stripMargin)
+
+  @Test def lambda(): Unit = same(
+    """class C {
+      |  val f = (x: Int) => x + 1
+      |  def g(xs: List[Int]) = xs.map(_ * 2).filter(x => x > f(x)).foldLeft(0)(_ + _)
+      |  def nested = (a: Int) => (b: Int) => a + b
+      |  def sam: Runnable = () => println("r")
+      |  class Inner(h: Int => Int) { def this() = this(x => x * 3) }
+      |}
+      |""".stripMargin)
+
+  @Test def tryInArgumentPosition(): Unit = same(
+    """class C {
+      |  def f(a: Int, b: Int) = a + b
+      |  def use(s: String) = f(1, try s.toInt catch { case _: NumberFormatException => 0 })
+      |  def fin(s: String) = f(2, try s.length finally println("x"))
+      |  def lam = (s: String) => f(3, try s.toInt catch { case _: Exception => -1 })
+      |}
+      |""".stripMargin)
+
+  @Test def nonLocalReturn(): Unit = same(
+    """class C {
+      |  def find(xs: List[Int]): Int = { xs.foreach(x => if (x > 2) return x); -1 }
+      |  def local(xs: List[Int]): Int = { def g(y: Int): Int = { if (y > 0) return y; 0 }; xs.map(g).sum }
+      |  def byName(b: Boolean): Int = { Option(1).getOrElse(return 2) }
+      |}
+      |""".stripMargin)
+}

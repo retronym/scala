@@ -1,6 +1,6 @@
 # The phases before erasure: a second flat window
 
-Status: survey of uncurry, fields, tailcalls and explicitouter on Pekko; tailcalls ported as a standalone flat pass (`-Yflat-tailcalls`); `-Yflat-window-pre` runs fields, tailcalls and explicitouter over one export per unit, byte-identical on the four corpora and 29 ms faster at the median than the three tree phases on Pekko (laptop), with nothing visible in the whole compile. Specialization is out of scope: every measurement here is taken with `-no-specialization` on both sides; with specialization on, the window ends after tailcalls and explicitouter runs on trees. Erasure and posterasure are studied elsewhere and not touched.
+Status: survey of uncurry, fields, tailcalls and explicitouter on Pekko; tailcalls ported as a standalone flat pass (`-Yflat-tailcalls`); `-Yflat-window-pre` runs uncurry, fields, tailcalls and explicitouter, with uncurry writing the rows as its export (`uncurry-port.md`), byte-identical on the four corpora; on Pekko (laptop) the five slots uncurry to explicitouter take 174 ms against 245 for the tree phases and 221 for the window starting at fields (`-Yflat-window-pre-from:fields`), with nothing clearly visible in the whole compile. Specialization is out of scope: every measurement here is taken with `-no-specialization` on both sides; with specialization on, the window ends after tailcalls and explicitouter runs on trees. Erasure and posterasure are studied elsewhere and not touched.
 
 The question is structural: in a window of flat phases before erasure, where would trees still be built, walked and exported, and how much of each phase's time is walking and rebuilding trees, which rows replace, rather than scalac's symbol and typer work, which they do not.
 
@@ -162,7 +162,7 @@ Reference rows (`DESIGN.md`) would apply where a pass now copies a subtree into 
 
 ## What would fall back
 
-- uncurry: everything, at the exporter (`ModuleDef`, curried `DefDef`s).
+- uncurry: nothing at the exporter, which is uncurry itself; lambdas, by-name and varargs arguments and lifted `try`s take scalac's transformer per subtree, and 166 members on Pekko per member (`uncurry-port.md`).
 - fields: nothing on the four corpora; a member the exporter does not take after the transformer is carried as a tree.
 - tailcalls: nothing on Pekko or the compiler's own sources.
 - explicitouter: nothing at the exporter; outer tests of the pattern matcher (7 members on Pekko) and type arguments with an outer `this` (50) take the tree transformer per member.

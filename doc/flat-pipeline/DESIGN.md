@@ -1,6 +1,6 @@
 # A flat, fused, per-class pipeline for scalac's late phases
 
-Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), unit by unit, or phase by phase under `-Yflat-phase-major` (`PARALLEL.md`). Classes in parallel are parked until scalac's symbol table is thread-safe. `-Yflat-window-pre` adds a second window before erasure over fields, tailcalls and explicitouter (`ports/pre-erasure.md`).
+Status: design for review. Seven phases are ported (posterasure, lambdalift, constructors, flatten, mixin, cleanup, delambdafy; `ports/`); `-Yflat-window` runs the middle four over one export per unit, `-Yflat-window6` the last six and `-Yflat-window7` all seven (`WINDOW.md`), unit by unit, or phase by phase under `-Yflat-phase-major` (`PARALLEL.md`). Classes in parallel are parked until scalac's symbol table is thread-safe. `-Yflat-window-pre` adds a second window before erasure over uncurry, fields, tailcalls and explicitouter, whose export is uncurry (`ports/pre-erasure.md`, `ports/uncurry-port.md`).
 
 ## Problem
 
