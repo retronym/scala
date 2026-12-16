@@ -106,6 +106,8 @@ abstract class UnCurry extends InfoTransform
       !canUseLambdaMetaFactory
     }
 
+    private[transform] def flatMustExpand(fun: Function): Boolean = forceExpandFunction || mustExpandFunction(fun)
+
     /** Add a new synthetic member for `currentOwner` */
     private def addNewMember(t: Tree): Unit =
       newMembers.getOrElseUpdate(currentOwner, mutable.Buffer()) += t

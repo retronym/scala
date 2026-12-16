@@ -64,6 +64,14 @@ trait FlatUnCurry { self: UnCurry =>
     }
   }
 
+  /** Lambda census: shapes of the lambdas left to the transformer, and where its time goes. */
+  private object lStats {
+    val shapes = mutable.LinkedHashMap.empty[String, Int].withDefaultValue(0)
+    val ns = mutable.LinkedHashMap.empty[String, Long].withDefaultValue(0L)
+    val rows = mutable.LinkedHashMap.empty[String, Long].withDefaultValue(0L)
+    def reset(): Unit = { shapes.clear(); ns.clear(); rows.clear() }
+  }
+
   // ---- The type map, once per distinct type ----
 
   private[this] var cache: java.util.IdentityHashMap[Type, Type] = null
@@ -125,7 +133,7 @@ trait FlatUnCurry { self: UnCurry =>
     }
     override def run(): Unit = window.runPhase(this)(super.run())
     def begin(): Unit = {
-      uStats.reset()
+      uStats.reset(); lStats.reset()
       cache = new java.util.IdentityHashMap[Type, Type](1 << 16)
       if (flatUncurryOn) window.startPhase(phaseName)
     }
@@ -148,6 +156,10 @@ trait FlatUnCurry { self: UnCurry =>
       reasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  redo: $n x $r" }
       subtreeReasons.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  subtree: $n x $r" }
       fallbacks.toList.sortBy(-_._2).foreach { case (r, n) => lines += s"  fallback: $n x $r" }
+      if (FlatUnCurry.lambdaCensus) {
+        lStats.shapes.foreach { case (k, n) => lines += s"  lambda shape: $n x $k" }
+        lStats.ns.foreach { case (k, n) => lines += s"  subtree time: $k ${ms(n)}, ${lStats.rows(k)} rows" }
+      }
       if (flatUncurryOn && window.isLast(phaseName)) lines += window.report()
       window.log(lines.toList)
       if (mismatches > 0) reporter.error(NoPosition, s"flat uncurry: $mismatches mismatches")
@@ -519,11 +531,49 @@ trait FlatUnCurry { self: UnCurry =>
           subOwner = java.util.Arrays.copyOf(subOwner, c); subLift = java.util.Arrays.copyOf(subLift, c)
           subWhy = java.util.Arrays.copyOf(subWhy, c); subStart = java.util.Arrays.copyOf(subStart, c + 1)
         }
+        if (FlatUnCurry.lambdaCensus) lambdaShape(t, why)
         subRow(nSub) = b.leaf(OPAQUE, null, null, null, t); subTree(nSub) = t; subOwner(nSub) = owner; subLift(nSub) = lift; subWhy(nSub) = why
         nSub += 1
         changed = true
         true
       }
+
+    private def lambdaShape(t: Tree, why: String): Unit = {
+      import lStats.shapes
+      def inner(body: Tree) = {
+        var fns, byn, va, tries, defs, mods = 0
+        val fsym = t.symbol
+        body.foreach {
+          case _: Function => fns += 1
+          case a: Apply => checkArgs(a.fun.tpe) match { case "varargs" => va += 1 case null => case _ => byn += 1 }
+          case _: Try => tries += 1
+          case d: DefTree if (d.symbol ne null) && (d.symbol.owner eq fsym) => defs += 1
+          case th: This if th.symbol.isModuleClass && th.symbol.isStatic => mods += 1
+          case _ =>
+        }
+        if (fns > 0) shapes("with a nested lambda") += 1
+        if (byn > 0) shapes("with a by-name call inside") += 1
+        if (va > 0) shapes("with a varargs call inside") += 1
+        if (tries > 0) shapes("with a try inside") += 1
+        if (defs > 0) shapes("with definitions owned by the lambda") += 1
+        if (mods > 0) shapes("with a this of a static object") += 1
+      }
+      t match {
+        case f: Function =>
+          shapes("lambda") += 1
+          val sam = f.attachments.get[SAMFunction].isDefined
+          if (sam) shapes("SAM") += 1
+          if (f.vparams.isEmpty && isByNameRef(f.body.symbol) && !sam) shapes("eta of a by-name reference") += 1
+          if (tr.flatMustExpand(f)) shapes("expanded to a class") += 1
+          f.body match { case Apply(target, _) if target.symbol.isArtifact && target.symbol.name.containsName(nme.ANON_FUN_NAME) => shapes("already lifted") += 1 case _ => }
+          if (f.symbol.owner.ownersIterator.exists(o => !o.hasPackageFlag && o.isModuleClass && o.isStatic)) shapes("inside a static object") += 1
+          shapes(s"arity ${f.vparams.length}") += 1
+          inner(f.body)
+        case a: Apply =>
+          a.args.foreach(x => if (x.exists(_.isInstanceOf[Function])) shapes(s"$why with a lambda argument") += 1)
+        case _ =>
+      }
+    }
 
     private def hasReturn(t: Tree): Boolean = t match {
       case _: Ident | _: Select => false
@@ -542,19 +592,26 @@ trait FlatUnCurry { self: UnCurry =>
       while (k < nSub) {
         val t = subTree(k); val o = subOwner(k)
         saveParamInfos(t)
+        val c0 = System.nanoTime
         val r = if (o ne tr.currentOwner) tr.atOwner(o)(tr.flatTransform(t, subLift(k))) else tr.flatTransform(t, subLift(k))
+        val c1 = System.nanoTime
         val s0 = sb.n
         subStart(k) = s0
         try window.trees.exportTree(r, sb)
         catch { case _: Unsupported => sb.abandon(s0); sb.leaf(OPAQUE, null, null, null, r); uStats.opaque += 1 }
+        if (FlatUnCurry.lambdaCensus) {
+          lStats.ns(subWhy(k) + ": transformer") += c1 - c0; lStats.ns(subWhy(k) + ": export") += System.nanoTime - c1; lStats.rows(subWhy(k) + ": export") += sb.n - s0
+        }
         classesInMembers += window.trees.classesInMembers
         uStats.subtrees += 1; uStats.subtreeReasons(subWhy(k)) += 1
         k += 1
       }
       subStart(nSub) = sb.n
       uStats.subtreeRows += sb.n
+      val c2 = System.nanoTime
       val src = b.detach(n0)
       splice(src, 0, 0, n0)
+      if (FlatUnCurry.lambdaCensus) { lStats.ns("splice") += System.nanoTime - c2; lStats.rows("splice") += b.n - n0 }
       clearSubtrees()
       sb.clear()
       redoNs += System.nanoTime - t0
@@ -988,4 +1045,5 @@ trait FlatUnCurry { self: UnCurry =>
 
 object FlatUnCurry {
   private def census = java.lang.Boolean.getBoolean("scalac.flat.uncurry.census")
+  private def lambdaCensus = java.lang.Boolean.getBoolean("scalac.flat.uncurry.lambdas.census")
 }
