@@ -149,4 +149,15 @@ class FlatUnCurryTest {
       |  }
       |}
       |""".stripMargin)
+
+  /** A method whose result type is a constant type behind an alias gets a literal body, as in run/t10768. */
+  @Test def constantResultBehindAlias(): Unit = same(
+    """object A {
+      |  type Id[T] = T
+      |  def foo(x: Int): Id[x.type] = x
+      |  val res0 = foo(1)
+      |  def use = res0 + 1
+      |}
+      |object B { def p = A.res0; def q() = A.res0 }
+      |""".stripMargin)
 }
