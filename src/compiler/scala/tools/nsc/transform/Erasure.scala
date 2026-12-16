@@ -26,6 +26,7 @@ abstract class Erasure extends InfoTransform
                           with TypingTransformers
                           with ast.TreeDSL
                           with TypeAdaptingTransformer
+                          with FlatErasure
 {
   import global._
   import definitions._
@@ -39,6 +40,8 @@ abstract class Erasure extends InfoTransform
     new ErasureTransformer(unit)
 
   override def keepsTypeParams = false
+
+  override def newPhase(prev: scala.tools.nsc.Phase): StdPhase = if (flatErasureCensus) new CensusPhase(prev) else super.newPhase(prev)
 
 // -------- erasure on types --------------------------------------------------------
 
@@ -1397,9 +1400,18 @@ abstract class Erasure extends InfoTransform
           tree
 
         case Template(parents, self, body) =>
-          //Console.println("checking no dble defs " + tree)//DEBUG
-          checkNoDoubleDefs(tree.symbol.owner)
-          treeCopy.Template(tree, parents, noSelfType, addBridgesToTemplate(body, currentOwner))
+          val obs = erasureObserver
+          if (obs eq null) {
+            checkNoDoubleDefs(tree.symbol.owner)
+            treeCopy.Template(tree, parents, noSelfType, addBridgesToTemplate(body, currentOwner))
+          } else {
+            val t0 = System.nanoTime
+            checkNoDoubleDefs(tree.symbol.owner)
+            val t1 = System.nanoTime
+            val body1 = addBridgesToTemplate(body, currentOwner)
+            obs.classLevel(currentOwner, t1 - t0, System.nanoTime - t1, if (body1 eq body) 0 else body1.count(stat => !body.contains(stat)))
+            treeCopy.Template(tree, parents, noSelfType, body1)
+          }
 
         case Match(selector, cases) =>
           treeCopy.Match(tree, Typed(selector, TypeTree(selector.tpe)), cases)
@@ -1568,6 +1580,12 @@ abstract class Erasure extends InfoTransform
 
       def retype(tree: Tree): Tree = typed(tree, WildcardType)
 
+      private[this] val obs = erasureObserver
+      observing = obs ne null
+      override protected def observeStart(tree: Tree): Unit = obs.start(tree)
+      override protected def observe(orig: Tree, preTpe: Type, entered: Tree, typedNode: Tree, res: Tree, pt: Type): Unit =
+        obs.typed(orig, preTpe, entered, typedNode, res, pt)
+
       /** Every tree is visited once, by `typed`. A tree with a type is an original tree, pre-erased
        *  here on entry; after that, it has a type only if it must not be retyped (see
        *  `preEraseTree`). Trees synthesised by adaptation (box, unbox, cast) come back typed and
@@ -1616,6 +1634,7 @@ abstract class Erasure extends InfoTransform
             val sel1 = redirectAnyMember(sel)
             val qual1 = typedQualifier(sel1.qualifier)
             val sel2 = adaptQualifier(sel1, qual1)
+            if (observing && (sel2.qualifier ne qual1)) obs.qualifierAdapted(sel, qual1, sel2.qualifier)
             typedSelect(sel2, sel2.qualifier, qualMode, pt)
           }
 
