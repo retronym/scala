@@ -12,8 +12,17 @@ The flat uncurry is the window's exporter. It walks the trees uncurry receives a
 
 What the exporter does not rewrite goes to scalac's `UnCurryTransformer`, at the smallest unit it can take alone:
 
-- A subtree (a lambda, an application with a by-name or varargs argument, a by-name reference, a `_*` argument, a `try` that needs lifting) is written as a placeholder row. When the member is complete, each placeholder is replaced by the transformer's output for its subtree, in the order the tree phase meets them, so fresh names agree. Deferring to the end of the member keeps a member that turns out to need a full redo free of the transformer's side effects (lambda lifting changes symbol owners).
+- A lambda is lifted on rows (next section) unless it is one of the few kinds that still go to the transformer.
+- A subtree (a lambda that is not lifted on rows, an application with a by-name or varargs argument, a by-name reference, a `_*` argument, a `try` that needs lifting) is written as a placeholder row. When the member is complete, each placeholder is replaced by the transformer's output for its subtree, in the order the tree phase meets them, so fresh names agree. Deferring to the end of the member keeps a member that turns out to need a full redo free of the transformer's side effects (lambda lifting changes symbol owners).
 - A member is redone whole, at the point the tree phase reaches it, when the change is not local to a subtree: a constant result, a `synchronized` body, `@varargs`, dependent parameter types, a local type definition, a constructor (where `inConstructorFlag` matters), and any subtree holding a `return`, since a non-local return changes the method it returns from.
+
+## Lambdas
+
+The tree phase lifts a lambda's body into a method in place, `{ def $anonfun$m(x') = body'; (x) => $anonfun$m(x) }`, where `body'` is the body with references to the lambda's parameters replaced by the method's, the definitions the lambda owned moved to the method, and `this` of an enclosing static object replaced by a reference to the object. On rows, scalac's transformer is called on the lambda with a stand-in body, which makes the method's symbol and tree, the forwarding function and their types exactly as the tree phase does. The exporter writes the real body where the stand-in was and makes the three replacements as it walks it, one frame per lambda being lifted, so a body is walked once. Symbols set on trees and owners set on symbols are logged with the types, so a lambda or member handed to the transformer after all is undone. The body takes the type the typer gave the stand-in when it adapted it to the method's result type (an existential type is skolemized there).
+
+A subtree inside a lifted lambda that the transformer must rewrite (a by-name or varargs argument, a by-name reference, a `try` to lift, a lambda it expands) is a placeholder as anywhere else; the transformer gets a copy with the lifting's replacements made. Left whole to the transformer: a lambda whose body's adapted type mentions a parameter, one whose local definitions' types mention a parameter, one the transformer expands into a class or that eta-expands a by-name reference, and one whose transformed shape is not the expected block. `-Dscalac.flat.uncurry.lambdas=placeholder` sends every lambda to the transformer, for timing both in one JVM.
+
+Under `-Yflat-check`, the tree phase runs on a copy that shares symbols, so the owners the flat uncurry moved are put back for it and restored afterwards.
 
 Reference rows were measured as the alternative for the dominant edits (the `()` wraps): 35k edits on Pekko become 74k reference rows and 109k appended rows, 17 ms to write and 5 ms to compact, against 6 ms more for writing the wraps inline in the export (45 against 39 ms for a plain export). A masked scan over the form with reference rows takes 1.3 ms against 0.8 inline. Writing inline leaves no reference row, so fields, tailcalls and explicitouter need no `deref` and there is nothing to compact.
 
@@ -31,12 +40,24 @@ The type cache answers 93% of lookups without running the map: 55% are reference
 | defaults dropped | 1,696 |
 | applications flattened | 1,441 |
 | type trees replaced | 4,417 |
-| subtrees redone by the transformer | 2,967 (105k rows): 2,234 lambdas, 425 by-name arguments, 260 varargs, 38 by-name references, 10 lifted `try`s |
+| lambdas lifted on rows | 2,363 (74k rows) |
+| lambdas left to the transformer | 74: 54 with an adapted body type that mentions a parameter, 14 not the expected shape, 3 expanded to a class, 3 eta-expanded by-name references |
+| subtrees redone by the transformer | 854 (25k rows) |
 | members redone whole | 166 (2.3k rows): 117 constant results, 16 `@varargs`, 15 `synchronized`, 11 subtrees holding a `return` or inside a constructor, 4 type definitions, 3 dependent parameter types |
 
 ## Timing
 
-One JVM, Pekko to posterasure 12 times per setting alternating, compiles 4 to 12, `-no-specialization` everywhere, laptop load averages 6 to 16 (indicative), wall ms, median (min to max):
+Lambdas on rows against the placeholder path, one JVM, Pekko to posterasure 12 times per setting alternating, compiles 4 to 12, specialization on, laptop (indicative), median wall (cpu) ms:
+
+| | tree | window from uncurry, lambdas as placeholders | window from uncurry, lambdas on rows |
+|---|---|---|---|
+| uncurry slot | 115.2 (115.1) | 97.6 (94.6) | 95.0 (88.2) |
+| the five slots | 305.6 (304.9) | 250.3 (235.9) | 244.2 (231.8) |
+| uncurry allocation, MB | 58 | 108 | 107 |
+
+Lifting on rows takes the transformer's time from about 39 ms to 12, but the export grows from about 50 ms to 70: per lambda the transformer still makes the method and forwarder for the stand-in (about 9 ms in all, half of it `mkLiftedFunctionBodyMethod` and typing the new block), and the frame replacements and cache invalidation add about 3 ms. Allocation does not change.
+
+Earlier measurement, one JVM, Pekko to posterasure 12 times per setting alternating, compiles 4 to 12, `-no-specialization` everywhere, laptop load averages 6 to 16 (indicative), wall ms, median (min to max):
 
 | | tree | window from fields | window from uncurry |
 |---|---|---|---|
@@ -57,6 +78,6 @@ Uncurry runs over every unit before fields starts; fields, tailcalls and explici
 
 ## Remaining work
 
-- Lambda lifting on rows: the transformer's subtrees are 2,234 lambdas of 2,967, and lifting is two thirds of the redo time. It creates symbols and changes owners, so a row-side version would keep scalac's symbol work and write the lifted method and the forwarding function as rows.
+- Lambda lifting: the stand-in transform per lambda costs most of what lifting on rows saves. Making the method symbol and the two new trees directly, without the transformer and typer, is the next step if lambdas stay worth it.
 - Constant-result methods (117 members) could take a `LITERAL` row in place of the body.
 - Allocation: the rows and the type cache double the slot's allocation against the tree phase.
